@@ -175,6 +175,16 @@ export function runCleanup(s?: RetentionSettings, dryRun = false): CleanupReport
       params: [iso(cfg.cacheDays)],
       slice: true,
     },
+    {
+      label: "个人推送日志",
+      sql: "DELETE FROM user_push_logs WHERE created_at < ?",
+      params: [iso(cfg.pushLogDays)],
+    },
+    {
+      label: "个人投递记录",
+      sql: "DELETE FROM user_push_deliveries WHERE status != 'queued' AND COALESCE(sent_at, queued_at) < ?",
+      params: [iso(Math.max(cfg.pushLogDays, 2))],
+    },
   ];
 
   for (const p of plans) {
