@@ -1,6 +1,20 @@
 # 变更记录
 
 
+## 2026-12-05 · v1.3.2
+
+### 修复：FlareSolverr session 空闲超时太短，linux.do 采集永远在冷启动
+
+- `SESSION_IDLE_MS` 从 90 秒提到 15 分钟。session 复用下首个请求付一次 19-33 秒
+  CF 挑战，之后只要 0.6-1 秒；而 linux.do 福利羊毛源是 60 秒一轮，90 秒的空闲
+  超时让每次抓取都刚好赶上 session 已销毁，5 个源每轮要 165 秒
+- 症状：4 核小机上 session 反复重建、chromium 僵尸进程叠加，磁盘 IO 被打满
+  （PSI io 78%）、load 冲到 15、SSH 都连不进去，5 个 linux.do 源全部 failed
+- `docker-compose.yml` 里 flaresolverr 的 `mem_limit` 从 400m 提到 1280m：
+  400m 跑 Managed Challenge 会 tab crashed，然后无限重试
+
+实测：单次抓取 33 秒 → 0.55-0.96 秒，5 个 linux.do 源全部恢复 ok。
+
 ## 2026-12-05 · v1.3.1
 
 ### 修复：标价会员测评文被当成真福利
