@@ -1,5 +1,7 @@
 # ---- build ----
-FROM node:24-alpine AS build
+# 构建产物（dist/web）与架构无关，固定在构建机的原生架构上跑，
+# 多架构发布时只有 runtime 阶段的生产依赖安装需要走 QEMU。
+FROM --platform=$BUILDPLATFORM node:24-alpine AS build
 WORKDIR /app
 RUN npm i -g pnpm@10
 COPY package.json pnpm-lock.yaml ./
