@@ -20,6 +20,7 @@ import {
   reviewItems,
   saveAiSettings,
   testAiConnection,
+  listAvailableModels,
   type AiSettings,
 } from "./enrich/ai-settings.ts";
 
@@ -633,6 +634,6 @@ export async function runClassificationAudit(): Promise<void> {
   }
 }
 
-export { publicAiSettings, saveAiSettings, testAiConnection, DEFAULT_PROMPT, aiReady, getAiSettings, feedbackStats };
+export { publicAiSettings, saveAiSettings, testAiConnection, listAvailableModels, DEFAULT_PROMPT, aiReady, getAiSettings, feedbackStats };
 export { aiDedupStats as aiDedupClusterStats, runAiDedupBackfill } from "./enrich/ai-dedup.ts";
 export type { AiSettings };

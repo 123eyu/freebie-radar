@@ -81,6 +81,7 @@ import {
   reclassifyStoredItems,
   classificationAuditState,
   runClassificationAudit,
+  listAvailableModels,
   type AiSettings,
 type BackfillMode,
   aiDedupClusterStats,
@@ -1619,6 +1620,11 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   app.post("/api/ai/test", async (c) => {
     const draft = (await c.req.json().catch(() => ({}))) as Partial<AiSettings>;
     return c.json(await testAiConnection(draft));
+  });
+
+  app.post("/api/ai/models", async (c) => {
+    const draft = (await c.req.json().catch(() => ({}))) as Partial<AiSettings>;
+    return c.json(await listAvailableModels(draft));
   });
 
   app.post("/api/ai/backfill", async (c) => {
