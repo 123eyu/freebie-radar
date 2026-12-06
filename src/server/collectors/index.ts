@@ -76,7 +76,10 @@ export const SEEDS: SourceSeed[] = [
     enabled: true,
     intervalSec: 3600,
     config: {
-      kindHint: "freebie",
+      // 这条源报的是「额度变了」，不是「有个东西你能领」。默认按资讯走：
+      // 真该算福利的（新增免费层模型、送额度）由 AI 审核升回 freebie，
+      // 缩水通告（免费档不再含某项）则在规则侧就落不到真福利频道里。
+      kindHint: "info",
       categoryHint: "ai",
       feeds: [
         {
