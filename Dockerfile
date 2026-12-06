@@ -15,6 +15,11 @@ FROM node:24-alpine AS runtime
 WORKDIR /app
 ENV NODE_ENV=production
 ENV NODE_OPTIONS="--max-old-space-size=192"
+# 代码默认 HOST=127.0.0.1、DATABASE_PATH=./data/radar.db，那是给源码运行用的；
+# 容器里要监听所有网卡才能被 -p 映射到，库也要落在 VOLUME /data 里，否则删容器就丢数据。
+# compose 里同名变量照常覆盖这里。
+ENV HOST=0.0.0.0
+ENV DATABASE_PATH=/data/radar.db
 # curl + ca-certificates：部分源的 Cloudflare 对 Node undici TLS 指纹返回 403，
 # RSS/直连采集通过 curl 拿 200，可显著减少对 FlareSolverr 的依赖。
 RUN apk add --no-cache curl ca-certificates
