@@ -23,6 +23,7 @@ import { isBlocked, type BlockRule } from "./enrich/blocklist.ts";
 import { TitleDeduper, type DedupeEntry } from "./enrich/index.ts";
 import type { FreshItem } from "./collectors/index.ts";
 import { postWebhook as sendWebhook, validateWebhookUrl } from "./webhook.ts";
+import { buildCategoryMultipliers, reorderByPreference } from "./personalize.ts";
 
 /* ------------------------------------------------------------------ *
  * 个人推送配置
@@ -795,41 +796,43 @@ export async function pushUserDaily(): Promise<number> {
   return sent;
 }
 
-async function sendDailyDigest(user: ActiveUser): Promise<number> {
+/** 个人日报候选行：SQL 只按分数召回，偏好重排与个人过滤都发生在这一层。 */
+export type DailyDigestRow = {
+  id: number;
+  source_id: string;
+  title: string;
+  summary: string | null;
+  url: string;
+  category: string | null;
+  kind: string | null;
+  score: number;
+  codes: string;
+  price: number | null;
+  is_free: number;
+  obtain: string | null;
+  expires_at: string | null;
+  published_at: string | null;
+  ai: string | null;
+  canonical_id: number | null;
+};
+
+/**
+ * 个人日报选条：候选集先按个人偏好重排，再走原有的隐藏 / 屏蔽 / 推送过滤，
+ * 最后按原有上限截取。没有偏好时 reorderByPreference 原样返回，结果与改动前逐条一致；
+ * 重排不增删条目，block 与隐藏条目仍然在过滤阶段被丢弃。
+ */
+export function selectDailyDigestItems(
+  user: Pick<ActiveUser, "userId" | "settings" | "useGlobalBlocks">,
+  rows: readonly DailyDigestRow[],
+  budget: number,
+): { row: DailyDigestRow; item: FreshItem; subHits: string[] }[] {
   const s = user.settings;
-  const budget = Math.max(0, s.maxPerHour - sentLastHour(user.userId));
-  if (!s.enabled || !budget) return 0;
-  const since = new Date(Date.now() - 24 * 3_600_000).toISOString();
-  const rows = all<{
-    id: number;
-    source_id: string;
-    title: string;
-    summary: string | null;
-    url: string;
-    category: string | null;
-    kind: string | null;
-    score: number;
-    codes: string;
-    price: number | null;
-    is_free: number;
-    obtain: string | null;
-    expires_at: string | null;
-    published_at: string | null;
-    ai: string | null;
-    canonical_id: number | null;
-  }>(
-    `SELECT id, source_id, title, summary, url, category, kind, score, codes, price, is_free, obtain,
-            expires_at, published_at, ai, canonical_id
-       FROM items
-      WHERE status = 'active' AND COALESCE(published_at, first_seen_at) >= ?
-      ORDER BY score DESC LIMIT 120`,
-    since,
-  );
+  const ordered = reorderByPreference(rows, buildCategoryMultipliers(user.userId), (row) => row);
   const rules = loadUserBlockRules(user.userId, user.useGlobalBlocks);
   const subKeywords = loadUserSubscriptions(user.userId);
   const hidden = new Set(all<{ item_id: number }>("SELECT item_id FROM user_item_states WHERE user_id = ? AND hidden = 1", user.userId).map((r) => r.item_id));
-  const items: { row: (typeof rows)[number]; item: FreshItem; subHits: string[] }[] = [];
-  for (const r of rows) {
+  const items: { row: DailyDigestRow; item: FreshItem; subHits: string[] }[] = [];
+  for (const r of ordered) {
     if (hidden.has(r.id)) continue;
     if (isBlocked(r, rules)) continue;
     let codes: string[] = [];
@@ -861,6 +864,23 @@ async function sendDailyDigest(user: ActiveUser): Promise<number> {
     items.push({ row: r, item, subHits: matchUserSubscriptions(item, subKeywords) });
     if (items.length >= Math.min(12, budget)) break;
   }
+  return items;
+}
+
+async function sendDailyDigest(user: ActiveUser): Promise<number> {
+  const s = user.settings;
+  const budget = Math.max(0, s.maxPerHour - sentLastHour(user.userId));
+  if (!s.enabled || !budget) return 0;
+  const since = new Date(Date.now() - 24 * 3_600_000).toISOString();
+  const rows = all<DailyDigestRow>(
+    `SELECT id, source_id, title, summary, url, category, kind, score, codes, price, is_free, obtain,
+            expires_at, published_at, ai, canonical_id
+       FROM items
+      WHERE status = 'active' AND COALESCE(published_at, first_seen_at) >= ?
+      ORDER BY score DESC LIMIT 120`,
+    since,
+  );
+  const items = selectDailyDigestItems(user, rows, budget);
   if (!items.length) return 0;
   const lines = [`📰 资源雷达 · 个人日报（${new Date().toISOString().slice(0, 10)}，${items.length} 条）`];
   items.forEach((p, i) => {

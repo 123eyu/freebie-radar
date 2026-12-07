@@ -339,7 +339,7 @@ function buildPreferenceUser(prefix: string) {
   setState(userId, game[0]!, { starred: true });
   for (const id of game.slice(1)) setState(userId, id, { read: true });
   for (const id of ai) setState(userId, id, { read: true });
-  return { headers, game, ai, scope: `category=${gameCat},${aiCat}` };
+  return { userId, headers, game, ai, scope: `category=${gameCat},${aiCat}` };
 }
 
 test("API：非按分数排序下 personal=1 与不带参数逐条一致", async () => {
@@ -377,4 +377,99 @@ test("API：sort=score 时 personal=1 生效，且不改条数与分页语义", 
   const mergedPersonal = await itemIds(`/api/items?limit=50&sort=score&personal=1&${scope}`, headers);
   assert.equal(mergedPlain[0], ai[0], "合并路径纯按分数时首条是 ai");
   assert.equal(mergedPersonal[0], game[0], "合并路径同样要应用个性化重排");
+});
+
+/* ------------------------------------------------------------------ *
+ * 个人日报：候选集按偏好重排，条数 / 隐藏 / 屏蔽语义保持不变
+ * ------------------------------------------------------------------ */
+
+const { selectDailyDigestItems } = await import("../src/server/user-push.ts");
+const { DEFAULT_SETTINGS } = await import("../src/server/push.ts");
+
+/** 日报筛选全部放开，只留「候选集重排」这一条变量 */
+const digestSettings = {
+  ...DEFAULT_SETTINGS,
+  maxAgeHours: 0,
+  aiFallbackMode: "ignore_ai" as const,
+  kinds: [],
+  obtainModes: [],
+  categories: [],
+  maxPrice: null,
+  dedupeByTitle: false,
+};
+const digestUser = (userId: number) => ({ userId, settings: digestSettings, useGlobalBlocks: false });
+
+type DigestRow = {
+  id: number;
+  source_id: string;
+  title: string;
+  summary: string | null;
+  url: string;
+  category: string | null;
+  kind: string | null;
+  score: number;
+  codes: string;
+  price: number | null;
+  is_free: number;
+  obtain: string | null;
+  expires_at: string | null;
+  published_at: string | null;
+  ai: string | null;
+  canonical_id: number | null;
+};
+
+/** 与 user-push.ts 的候选查询同口径：按分数倒序召回 */
+function digestRows(ids: number[]): DigestRow[] {
+  return db.all<DigestRow>(
+    `SELECT id, source_id, title, summary, url, category, kind, score, codes, price, is_free, obtain,
+            expires_at, published_at, ai, canonical_id
+       FROM items WHERE id IN (${ids.map(() => "?").join(",")}) ORDER BY score DESC, id ASC`,
+    ...ids,
+  );
+}
+
+test("个人日报：无偏好时候选顺序与截取条数与改动前逐条一致", () => {
+  const user = makeUser();
+  const low = makeItems("digest-plain-low", 8, 80);
+  const high = makeItems("digest-plain-high", 8, 90);
+  const rows = digestRows([...low, ...high]);
+  const before = rows.map((row) => row.id);
+  const picked = selectDailyDigestItems(digestUser(user), rows, 8);
+  assert.deepEqual(picked.map((p) => p.row.id), before.slice(0, 8), "无偏好时必须保持原顺序原条数");
+  assert.equal(picked.length, 8);
+});
+
+test("个人日报：有偏好时按 score×倍数重排，条数不变且上限仍是 12", () => {
+  const { userId } = buildPreferenceUser("digest-personal");
+  const scopeRows = digestRows(db.all<{ id: number }>("SELECT id FROM items WHERE category LIKE 'digest-personal-%'").map((r) => r.id));
+  const picked = selectDailyDigestItems(digestUser(userId), scopeRows, 8);
+  const ids = picked.map((p) => p.row.id);
+  assert.equal(ids.length, 8, "重排不能改变条数");
+  assert.equal(new Set(ids).size, ids.length, "重排不能引入重复条目");
+  assert.ok(ids.every((id) => scopeRows.find((row) => row.id === id)?.category === "digest-personal-game"), "偏好分类（更低的原始分）必须整体前移");
+
+  const capped = selectDailyDigestItems(digestUser(userId), scopeRows, 50);
+  assert.equal(capped.length, 12, "候选集重排后仍按原来的 12 条上限截取");
+});
+
+test("个人日报：重排后隐藏与屏蔽条目仍被过滤", () => {
+  const user = makeUser();
+  const ids = makeItems("digest-filter", 12, 90);
+  const rows = digestRows(ids);
+  const hiddenId = rows[0]!.id;
+  const blockedId = rows[1]!.id;
+  setState(user, hiddenId, { hidden: true });
+  db.run(
+    "INSERT INTO user_block_rules (user_id, pattern, mode, scope, enabled, created_at) VALUES (?, ?, 'keyword', 'all', 1, ?)",
+    user,
+    rows[1]!.title,
+    new Date().toISOString(),
+  );
+
+  const picked = selectDailyDigestItems(digestUser(user), rows, 12);
+  const selected = picked.map((p) => p.row.id);
+  assert.equal(selected.includes(hiddenId), false, "隐藏条目不能被重排捞回来");
+  assert.equal(selected.includes(blockedId), false, "屏蔽条目不能被重排捞回来");
+  assert.equal(selected.length, 10, "过滤后只剩 12 - 2 条");
+  assert.deepEqual(selected, rows.map((row) => row.id).filter((id) => id !== hiddenId && id !== blockedId), "无偏好时过滤后的相对顺序也不变");
 });
