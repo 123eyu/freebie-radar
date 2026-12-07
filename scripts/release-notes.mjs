@@ -74,8 +74,12 @@ function nearestTag(ref) {
 }
 
 function repoSlug() {
-  const raw = process.env.GITHUB_REPOSITORY || git(["remote", "get-url", "origin"]);
-  const match = /github\.com[:/]+([^/]+)\/([^/]+?)(?:\.git)?$/i.exec(raw.trim());
+  const raw = (process.env.GITHUB_REPOSITORY || git(["remote", "get-url", "origin"]) || "").trim();
+  // Actions 里的 GITHUB_REPOSITORY 就是 owner/repo，不带主机名；先按这种裸形式认，
+  // 认不出再退回从 remote URL 里取 github.com 后面的路径。
+  const bare = /^([^/\s]+)\/([^/\s]+?)(?:\.git)?$/i.exec(raw);
+  if (bare) return { owner: bare[1], repo: bare[2] };
+  const match = /github\.com[:/]+([^/]+)\/([^/]+?)(?:\.git)?$/i.exec(raw);
   if (!match) die(`认不出 GitHub 仓库地址：${raw}`);
   return { owner: match[1], repo: match[2] };
 }
