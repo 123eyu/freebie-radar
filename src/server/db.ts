@@ -576,6 +576,24 @@ const MIGRATIONS: string[] = [
   );
   CREATE INDEX IF NOT EXISTS idx_blocked_items_rule ON blocked_items(rule_id);
   `,
+  /* v35：攒批推送队列落库。
+     以前 queue 是纯内存数组 + slice(-200)：进程重启丢队列，超限静默截断。
+     一条元素 = 一个条目（enqueue 按 item_id 去重，全局广播），所以 item_id 唯一即可；
+     面向单个用户的投递走 user_push_deliveries，不在这张表。
+     SQL 里没有外键：条目被 retention 删掉后待发行仍需保留（推送时二次回查发现条目没了会自行丢弃并删行），
+     这里加 CASCADE 反而会让「删了条目但推送记录丢失」变得更难排查。 */
+  `
+  CREATE TABLE IF NOT EXISTS push_pending (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id    INTEGER NOT NULL UNIQUE,
+    source_id  TEXT NOT NULL,
+    payload    TEXT NOT NULL,
+    attempts   INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_push_pending_created ON push_pending(created_at);
+  `,
 ];
 
 export function dbPath(): string {

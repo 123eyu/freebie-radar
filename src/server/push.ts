@@ -1,5 +1,5 @@
 import { config, pushEnabled } from "./config.ts";
-import { all, get, run } from "./db.ts";
+import { all, get, run, tx } from "./db.ts";
 import { matchesEntryNoise, shouldReview } from "./enrich/ai.ts";
 import { mergeKey, TitleDeduper, type DedupeEntry } from "./enrich/index.ts";
 import { hasValueSignal, URGENT } from "./enrich/noise.ts";
@@ -713,18 +713,132 @@ export function planInstant(instantCount: number, s: PushSettings, usedThisHour:
  * ------------------------------------------------------------------ */
 
 type QueueItem = { id: number; sourceId: string; item: FreshItem; subHits?: string[]; route?: PushRoute | null; reason?: string };
+/** 队列上限：原实现是 `slice(-200)` 静默截断，现在超限会删最旧的并打日志。 */
+const QUEUE_LIMIT = 200;
+/** 同一条最多重试几次：到顶后在 push_pending 里留 last_error，不再入队（避免打爆下游）。 */
+const MAX_SEND_ATTEMPTS = 8;
 let queue: QueueItem[] = [];
 let flushTimer: NodeJS.Timeout | null = null;
 let schedulerStarted = false;
+/** 防止定时器与手动「立即发送」并发跑两遍，把同一批发两次。 */
+let flushing = false;
 
 export function queueSize(): number {
   return queue.length;
 }
 
-function enqueue(entries: QueueItem[]): void {
+/**
+ * 队列落库（表 `push_pending`，迁移 v35）。
+ *
+ * 以前 `queue` 只是一个内存数组 + `slice(-200)`：进程重启就丢（用户收不到已承诺的推送），
+ * 超过 200 条静默截断、连日志都没有。现在每条入队都写一行，启动时按行恢复。
+ *
+ * 粒度说明：这个队列是**全局广播**队列，一条元素 = 一个条目（`enqueue` 按 item_id 去重），
+ * 所以 `UNIQUE(item_id)` 是正确的；面向单个用户的投递走 user-push 自己的
+ * `user_push_deliveries` 表（per user × item），不经过这里。
+ */
+type PendingRow = { row_id: number; item_id: number; source_id: string; payload: string; attempts: number };
+
+function insertPending(entry: QueueItem): void {
+  run(
+    "INSERT OR IGNORE INTO push_pending (item_id, source_id, payload, attempts, created_at) VALUES (?, ?, ?, 0, ?)",
+    entry.id,
+    entry.sourceId,
+    JSON.stringify({ item: entry.item, subHits: entry.subHits, route: entry.route ?? null, reason: entry.reason }),
+    new Date().toISOString(),
+  );
+}
+
+function removePending(itemIds: readonly number[]): void {
+  if (!itemIds.length) return;
+  const placeholders = itemIds.map(() => "?").join(",");
+  run(`DELETE FROM push_pending WHERE item_id IN (${placeholders})`, ...itemIds);
+}
+
+/** 发送失败：attempts + 1 并记 last_error；返回「还能继续重试」的 item id。 */
+function markPendingFailure(itemIds: readonly number[], error: string): Set<number> {
+  const retryable = new Set<number>();
+  for (const itemId of itemIds) {
+    run("UPDATE push_pending SET attempts = attempts + 1, last_error = ? WHERE item_id = ?", error.slice(0, 300), itemId);
+    const row = get<{ attempts: number }>("SELECT attempts FROM push_pending WHERE item_id = ?", itemId);
+    if ((row?.attempts ?? 0) < MAX_SEND_ATTEMPTS) retryable.add(itemId);
+  }
+  return retryable;
+}
+
+/**
+ * 启动时从表里恢复未发送项。已经重试到上限的行留在表里（带 last_error）供排查，但不再入队。
+ * 返回恢复条数与「已放弃」条数。
+ */
+export function restorePending(): { restored: number; givenUp: number } {
+  const rows = all<{ item_id: number; source_id: string; payload: string; attempts: number }>(
+    "SELECT item_id, source_id, payload, attempts FROM push_pending ORDER BY id ASC",
+  );
   const seen = new Set(queue.map((q) => q.id));
-  for (const e of entries) if (!seen.has(e.id)) queue.push(e);
-  if (queue.length > 200) queue = queue.slice(-200);
+  let restored = 0;
+  let givenUp = 0;
+  for (const row of rows) {
+    if (row.attempts >= MAX_SEND_ATTEMPTS) {
+      givenUp += 1;
+      continue;
+    }
+    if (seen.has(row.item_id)) continue;
+    try {
+      const parsed = JSON.parse(row.payload) as { item?: FreshItem; subHits?: string[]; route?: PushRoute | null; reason?: string };
+      if (!parsed?.item) throw new Error("payload 缺少 item");
+      seen.add(row.item_id);
+      queue.push({ id: row.item_id, sourceId: row.source_id, item: parsed.item, subHits: parsed.subHits, route: parsed.route ?? null, reason: parsed.reason });
+      restored += 1;
+    } catch (err) {
+      // 坏行直接剔掉，否则每次启动都会卡在它上面
+      console.error(`[push] push_pending 第 ${row.item_id} 条 payload 损坏，已删除:`, err instanceof Error ? err.message : String(err));
+      removePending([row.item_id]);
+    }
+  }
+  return { restored, givenUp };
+}
+
+/** 队列与库里的待发/放弃数量（面板/排查用）。 */
+export function pushPendingStats(): { pending: number; givenUp: number } {
+  const pending = get<{ n: number }>("SELECT COUNT(*) AS n FROM push_pending WHERE attempts < ?", MAX_SEND_ATTEMPTS)?.n ?? 0;
+  const givenUp = get<{ n: number }>("SELECT COUNT(*) AS n FROM push_pending WHERE attempts >= ?", MAX_SEND_ATTEMPTS)?.n ?? 0;
+  return { pending, givenUp };
+}
+
+/** 恢复用：清空内存队列（模拟进程重启），不动数据库。 */
+export function resetPushQueueForTests(): void {
+  queue = [];
+}
+
+function trimQueue(): void {
+  if (queue.length <= QUEUE_LIMIT) return;
+  const dropCount = queue.length - QUEUE_LIMIT;
+  // 丢最旧的：新条目更可能还值得推（协调者确认）
+  const dropped: QueueItem[] = queue.splice(0, dropCount);
+  removePending(dropped.map((entry) => entry.id));
+  console.warn(
+    `[push] 攒批队列超过上限 ${QUEUE_LIMIT}，丢弃最旧的 ${dropCount} 条（原因：攒批窗口内消化不完；` +
+      `可调大 maxPerBatch / maxPerHour 或缩短 batchIntervalMin）`,
+  );
+}
+
+/** 入队（导出供测试与运维排查使用）：先去重落库，再进内存队列，最后按上限裁掉最旧的。 */
+export function enqueue(entries: QueueItem[]): void {
+  const seen = new Set(queue.map((q) => q.id));
+  const added: QueueItem[] = [];
+  for (const e of entries) {
+    if (seen.has(e.id)) continue;
+    seen.add(e.id);
+    added.push(e);
+  }
+  if (added.length) {
+    // 先落库再进内存：落库失败的条目宁可不发，也不能出现「发了但没记录」/「重启后重复发」
+    tx(() => {
+      for (const entry of added) insertPending(entry);
+    });
+    queue.push(...added);
+    trimQueue();
+  }
   // 入队即确保有定时器在跑：否则攒批关闭后再打开、或调度器晚于入队启动时，队列会一直躺着
   scheduleFlush();
 }
@@ -753,6 +867,10 @@ export function startPushScheduler(): void {
   schedulerStarted = true;
   const s = getPushSettings();
   if (!s.enabled || !pushEnabled) return;
+  // 先把上次进程留下的未发送项读回来，再排定时器：否则重启等于把队列丢了
+  const { restored, givenUp } = restorePending();
+  if (restored) console.log(`[push] 从 push_pending 恢复 ${restored} 条待发条目`);
+  if (givenUp) console.log(`[push] ${givenUp} 条已超过重试上限（${MAX_SEND_ATTEMPTS} 次），保留在 push_pending 供排查，不再发送`);
   scheduleFlush();
   console.log("[push] 攒批调度已启动，间隔 " + s.batchIntervalMin + " 分钟");
 }
@@ -986,6 +1104,18 @@ published_at: string | null;
 
 export async function flushBatch(force = false): Promise<number> {
   if (!queue.length) return 0;
+  // 定时器与手动「立即发送」可能同时触发：同一时刻只允许一个 flush，否则同一批会被发两次
+  if (flushing) return 0;
+  flushing = true;
+  try {
+    return await flushBatchInner(force);
+  } finally {
+    flushing = false;
+  }
+}
+
+async function flushBatchInner(force: boolean): Promise<number> {
+  if (!queue.length) return 0;
   const s = getPushSettings();
   if (!s.enabled || !pushEnabled) return 0;
   if (!force && isQuietNow(s)) return 0;
@@ -1097,6 +1227,10 @@ status: string;
       console.log(`[push] 攒批 AI 语义去重拦截 ${intercepted.length} 条重复`);
     }
   }
+  // 这批里被二次回查 / 去重挡掉的条目不会再发：把它们的待发行删掉，别留在表里变成僵尸
+  const takeIds = new Set(take.map((q) => q.id));
+  const discarded = rawTake.filter((q) => !takeIds.has(q.id)).map((q) => q.id);
+  if (discarded.length) removePending(discarded);
   if (!take.length) return 0;
 
   const blocks: string[] = [];
@@ -1118,6 +1252,8 @@ status: string;
     for (const q of take) {
       run("UPDATE items SET pushed_at = ?, title_key = ? WHERE id = ?", now, titleKey(q.item.title), q.id);
     }
+    // 发成功了才删待发行：删早了会丢（发送失败就没得重试），删晚了会重复投递
+    removePending(take.map((q) => q.id));
     logPush("batch", take.map((q) => q.id), text, take.length, true, null, summarizeReasons(take.map((q) => q.reason)));
     console.log("[push] 攒批推送 " + take.length + " 条");
     return take.length;
@@ -1125,7 +1261,16 @@ status: string;
     const msg = err instanceof Error ? err.message : String(err);
     console.error("[push] 攒批推送失败:", msg);
     logPush("batch", take.map((q) => q.id), text, 0, false, msg, summarizeReasons(take.map((q) => q.reason)));
-    queue.unshift(...take);
+    // 失败：attempts + 1 并记 last_error；到上限的不再回队（那条留在表里供排查），其余照旧回队重试
+    const retryable = markPendingFailure(take.map((q) => q.id), msg);
+    const giveUp = take.filter((q) => !retryable.has(q.id));
+    if (giveUp.length) {
+      console.warn(
+        `[push] ${giveUp.length} 条连续失败 ${MAX_SEND_ATTEMPTS} 次，放弃重试（last_error 已记入 push_pending）: ` +
+          giveUp.map((q) => q.id).join(","),
+      );
+    }
+    queue.unshift(...take.filter((q) => retryable.has(q.id)));
     return 0;
   }
 }

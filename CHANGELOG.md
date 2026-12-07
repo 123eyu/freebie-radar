@@ -3,6 +3,17 @@
 
 ## 未发布
 
+### 修复：攒批推送队列落库，重启不丢、超限有日志
+
+- 攒批队列以前是纯内存数组 + `slice(-200)`：**进程重启即丢**（用户收不到已经承诺的推送），
+  超过 200 条静默截断、连一条日志都没有
+- 新增迁移 v35 `push_pending(item_id UNIQUE, source_id, payload, attempts, last_error, created_at)`：
+  入队即落库（`INSERT OR IGNORE`，同一条目天然不重复），启动时 `restorePending()` 把未发送项读回内存队列再排定时器
+- 超限（200 条）改为**丢最旧的并 `console.warn`**，日志写明丢弃条数与原因（攒批窗口内消化不完，可调大 maxPerBatch/maxPerHour）
+- 发送失败累计 `attempts` 并记 `last_error`；达到 8 次后不再回队、也不再恢复（保留行供排查），避免无限重试打爆下游
+- 发送成功才删行；被二次回查/去重挡掉的条目也会删行，不留僵尸
+- `flushBatch` 加并发互斥：定时器与手动「立即发送」不会把同一批发两遍
+
 ### 性能：正则屏蔽命中持久化，列表不再实时重算
 
 - 正则规则没法下推成 SQL，以前在列表请求里拉 `status='active'` 全表逐条跑 JS 正则，
