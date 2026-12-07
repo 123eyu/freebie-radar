@@ -11,7 +11,7 @@ const {
   updateCookieSettings,
   hasCookieConfiguredForSource,
 } = await import("../src/server/cookie-store.ts");
-const { DEFAULT_RETENTION, runCleanup } = await import("../src/server/retention.ts");
+const { DEFAULT_RETENTION, cleanupTables, runCleanup } = await import("../src/server/retention.ts");
 const {
   getBuildInfo,
   runUpdate,
@@ -41,19 +41,29 @@ test("S4-1 NGA Cookie 映射：nga-carpool 與 nga-trade 對應至 nga 站點鍵
   assert.equal(hasCookieConfiguredForSource("nga-trade"), true);
 });
 
-test("S4-2 資料保留清理：user_push_logs / user_push_deliveries 的 dryRun 統計與實刪", () => {
+test("S4-2 資料保留清理：user_push_logs 照常清理，投递记录（去重记忆）一律不清理", () => {
   const hoursAgo = (h: number) => new Date(Date.now() - h * 3_600_000).toISOString();
   const daysAgo = (d: number) => hoursAgo(d * 24);
   const nowIso = new Date().toISOString();
 
-  // 準備外鍵依賴：1 位使用者與 4 筆條目
+  // 清理清单自检：user_push_deliveries 不在清单里，任何一天数窗口都不行
+  const tables = cleanupTables();
+  assert.deepEqual(
+    [...new Set(tables)].sort(),
+    ["digests", "external_cache", "items", "push_log", "runs", "user_push_logs"],
+  );
+  assert.equal(tables.includes("user_push_deliveries"), false);
+  // 把 pushLogDays 调到最小（1 天）也不会冒出来
+  assert.equal(cleanupTables({ ...DEFAULT_RETENTION, pushLogDays: 1 }).includes("user_push_deliveries"), false);
+
+  // 準備外鍵依賴：1 位使用者與 5 筆條目
   run(
     `INSERT INTO users (id, linuxdo_id, username, rss_token, created_at, last_login_at)
      VALUES (1, 9001, 'alice', 'tok-alice', ?, ?)`,
     nowIso,
     nowIso,
   );
-  for (let id = 1; id <= 4; id += 1) {
+  for (let id = 1; id <= 5; id += 1) {
     run(
       `INSERT INTO items (id, source_id, external_id, url, url_key, title, first_seen_at, last_seen_at)
        VALUES (?, 'src-test', ?, ?, ?, ?, ?, ?)`,
@@ -71,15 +81,16 @@ test("S4-2 資料保留清理：user_push_logs / user_push_deliveries 的 dryRun
   run(`INSERT INTO user_push_logs (user_id, kind, created_at) VALUES (1, 'realtime', ?)`, daysAgo(5));
   run(`INSERT INTO user_push_logs (user_id, kind, created_at) VALUES (1, 'realtime', ?)`, hoursAgo(6));
 
-  // 2) user_push_deliveries（測試 pushLogDays = 1 時仍至少保留 2 天）：
-  //    - item 1: 36h 前已發送（> 1 天但 < 2 天）→ 必須保護！
-  //    - item 2: 3 天前已發送 → 應刪除
-  //    - item 3: sent_at=NULL，queued_at 3 天前，status='skipped' → 應刪除
-  //    - item 4: sent_at=NULL，queued_at 3 天前，status='queued' → 必須保護！
+  // 2) user_push_deliveries 是「这个人推过这条没有」的去重记忆，任何一筆都不能被清理：
+  //    - item 1: 400 天前已發送 → 遠超任何保留期，仍必須保留（否則這條福利會被重推）
+  //    - item 2: 3 天前已發送 → 保留
+  //    - item 3: sent_at=NULL，queued_at 3 天前，status='skipped' → 保留
+  //    - item 4: sent_at=NULL，queued_at 3 天前，status='queued' → 保留
+  //    - item 5: 36h 前已發送（> pushLogDays=1）→ 保留
   run(
     `INSERT INTO user_push_deliveries (user_id, item_id, status, queued_at, sent_at) VALUES (1, 1, 'sent', ?, ?)`,
-    hoursAgo(40),
-    hoursAgo(36),
+    daysAgo(400),
+    daysAgo(400),
   );
   run(
     `INSERT INTO user_push_deliveries (user_id, item_id, status, queued_at, sent_at) VALUES (1, 2, 'sent', ?, ?)`,
@@ -94,6 +105,11 @@ test("S4-2 資料保留清理：user_push_logs / user_push_deliveries 的 dryRun
     `INSERT INTO user_push_deliveries (user_id, item_id, status, queued_at, sent_at) VALUES (1, 4, 'queued', ?, NULL)`,
     daysAgo(3),
   );
+  run(
+    `INSERT INTO user_push_deliveries (user_id, item_id, status, queued_at, sent_at) VALUES (1, 5, 'sent', ?, ?)`,
+    hoursAgo(40),
+    hoursAgo(36),
+  );
 
   const settings = { ...DEFAULT_RETENTION, pushLogDays: 1 };
 
@@ -102,18 +118,22 @@ test("S4-2 資料保留清理：user_push_logs / user_push_deliveries 的 dryRun
   // dryRun 只統計不刪除
   const dry = runCleanup(settings, true);
   assert.equal(dry.deleted["个人推送日志"], 1);
-  assert.equal(dry.deleted["个人投递记录"], 2);
+  assert.equal("个人投递记录" in dry.deleted, false, "投递记录不该出现在清理报告里");
   assert.equal(count("user_push_logs"), 2);
-  assert.equal(count("user_push_deliveries"), 4);
+  assert.equal(count("user_push_deliveries"), 5);
 
-  // 實刪後數量與保護邊界驗證
+  // 實刪：只有日志少一行，去重记忆原样保留
   const real = runCleanup(settings, false);
   assert.equal(real.deleted["个人推送日志"], 1);
-  assert.equal(real.deleted["个人投递记录"], 2);
+  assert.equal("个人投递记录" in real.deleted, false);
 
   assert.equal(count("user_push_logs"), 1);
-  assert.equal(count("user_push_deliveries"), 2);
-  assert.equal(get<{ n: number }>(`SELECT COUNT(*) AS n FROM user_push_deliveries WHERE item_id IN (1, 4)`)?.n, 2);
+  assert.equal(count("user_push_deliveries"), 5);
+  assert.equal(
+    get<{ n: number }>(`SELECT COUNT(*) AS n FROM user_push_deliveries WHERE item_id = 1 AND status = 'sent'`)?.n,
+    1,
+    "400 天前的已发记录必须留下：它是去重记忆，删了这条福利会被重推",
+  );
 });
 
 test("S4-3 建置資訊快取：60s TTL 命中、過期重算與 runUpdate 成功後主動失效", async () => {

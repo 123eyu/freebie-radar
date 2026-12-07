@@ -101,6 +101,24 @@ Chat 固定 `temperature: 0`。变异验证 8 处（删 `validateTarget`、探�
 - 档案数值加上下界（防 1e21 与溢出）、档位行数封顶 20 行并改 Set 去重、
   档位名统一小写；探测列表封顶 500 条；请求体非对象时返回 400 而不是 500
 
+### 运维加固：NGA 源 Cookie 映射、个人推送日志清理、构建信息缓存（采纳 #14，作者 judragon005）
+
+- **NGA 源补上站点映射**：`nga-carpool` / `nga-trade` 与 `nga-deals` 一样映射到 `nga` 站点键。注意这条映射目前
+  **还没有生效路径**：`cookie-store.ts` 的 `siteKeyOfSource()` 只被 `kind = "ingest"` 的采集器与
+  `hasCookieConfiguredForSource()`（同样只作用于 ingest 源）使用，而 NGA 三个源是 `kind = "nga"`，
+  直接读 `getCookieSettings().sites.nga`。映射本身无害，等哪天这些源改走 Cookie 托管采集器或 UI 按映射
+  显示「是否已配 Cookie」才会真正用上
+- **个人推送日志参与保留策略**：`user_push_logs` 按 `pushLogDays`（默认 30 天）清理，它只是「某人什么时候收到过
+  什么」的展示日志，删了不影响推送判断
+- **`user_push_deliveries` 明确不参与清理**（#14 原本要按 `Math.max(pushLogDays, 2)` 天删这张表，采纳时删掉了这条）：
+  它是「这个人推过这条没有」的去重记忆，`user-push.ts` 的候选查询只看 `d.status = 'sent'`、**没有任何时间窗**，
+  行一删记忆就永久消失，同一条福利会重新进候选、再推一遍；而 `pushLogDays` 最小可配 1 天，任何按天数、
+  哪怕先兜到 2 天的窗口都小于去重视野。要清理它，必须先给去重查询加上时间窗，再让清理窗口严格大于该视野。
+  测试里锁住这一点：`cleanupTables()` 不含 `user_push_deliveries`，且 400 天前的 `sent` 行清理后仍在
+- **构建信息 60s 进程级缓存**：`getBuildInfo()` 以前每次请求都跑 `git rev-parse` / `git log`（`/health` 被前端轮询），
+  现在缓存 60 秒，`gitUpdate` / `webhookUpdate` 成功后才主动失效（失败不动缓存）。重启后是新进程、缓存天然为空，
+  `/health` 仍能立刻看到新 commit
+
 ### 修复：重建跨进程补算、推送窗口、重建上限反馈、周报热词可见性
 
 - **重建补算覆盖跨进程改动**（S1a）：换表之后除了「本进程写入路径记下的条目」，还会用

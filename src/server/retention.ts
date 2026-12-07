@@ -120,15 +120,12 @@ function deleteSliced(table: string, where: string, params: (string | number)[])
   return removed;
 }
 
-/** 执行一次清理，返回删了多少。dryRun 只统计不删。 */
-export function runCleanup(s?: RetentionSettings, dryRun = false): CleanupReport {
-  const cfg = s ?? getRetention();
-  const now = Date.now();
-  const iso = (days: number) => new Date(now - days * 86_400_000).toISOString();
-  const deleted: Record<string, number> = {};
+type CleanupPlan = { label: string; sql: string; params: (string | number)[]; slice?: boolean };
 
+/** 清理计划只此一份，runCleanup 与 cleanupTables 共用，避免清单视图漂移。 */
+function buildCleanupPlans(cfg: RetentionSettings, iso: (days: number) => string): CleanupPlan[] {
   // slice：天天涨的表按 rowid 分片删（见 deleteSliced），其它表一条 DELETE 就够
-  const plans: { label: string; sql: string; params: (string | number)[]; slice?: boolean }[] = [
+  return [
     {
       label: "过期非福利条目",
       sql: `DELETE FROM items
@@ -180,12 +177,31 @@ export function runCleanup(s?: RetentionSettings, dryRun = false): CleanupReport
       sql: "DELETE FROM user_push_logs WHERE created_at < ?",
       params: [iso(cfg.pushLogDays)],
     },
-    {
-      label: "个人投递记录",
-      sql: "DELETE FROM user_push_deliveries WHERE status != 'queued' AND COALESCE(sent_at, queued_at) < ?",
-      params: [iso(Math.max(cfg.pushLogDays, 2))],
-    },
+    // 这里刻意不清理 user_push_deliveries：它不是日志，而是「这个人推过这条没有」的去重记忆。
+    // user-push.ts 的候选查询用 `d.status = 'sent'` 判断跳过，全程没有任何时间窗；
+    // 行一旦被删，这条记忆就永久消失，同一条福利会重新进候选、再推一遍。
+    // pushLogDays 最小可配 1 天（numOr(..., 1, 3650)），按天数清理（哪怕先 Math.max 兜到 2 天）
+    // 的窗口永远小于去重视野（永久），兜不住。要清理它，必须先给去重查询加上时间窗（例如只回看 N 天），
+    // 再让这里的清理窗口严格大于 N；两件事必须同一个 commit 完成。
+    // 另外 status='sent' 的总量也会被这类删除抹平（/api/push/stats 的 sent 计数随之失真）。
   ];
+}
+
+/** 清理计划覆盖的表名（自检与测试用：从 SQL 里解析，不另存一份清单）。 */
+export function cleanupTables(cfg: RetentionSettings = getRetention()): string[] {
+  const iso = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
+  return buildCleanupPlans(cfg, iso)
+    .map((p) => /^DELETE FROM (\w+)/.exec(p.sql)?.[1] ?? "")
+    .filter((t) => t.length > 0);
+}
+
+/** 执行一次清理，返回删了多少。dryRun 只统计不删。 */
+export function runCleanup(s?: RetentionSettings, dryRun = false): CleanupReport {
+  const cfg = s ?? getRetention();
+  const now = Date.now();
+  const iso = (days: number) => new Date(now - days * 86_400_000).toISOString();
+  const deleted: Record<string, number> = {};
+  const plans = buildCleanupPlans(cfg, iso);
 
   for (const p of plans) {
     if (dryRun) {
