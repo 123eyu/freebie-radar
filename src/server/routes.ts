@@ -1811,8 +1811,13 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
       ids = [];
     }
     let text = "";
+    let archiveRange: string | undefined;
+    let archiveHotWords: string[] | undefined;
     try {
-      text = String((JSON.parse(row.payload) as { text?: string }).text ?? "");
+      const payload = JSON.parse(row.payload) as { text?: string; range?: unknown; hotWords?: unknown };
+      text = String(payload.text ?? "");
+      if (typeof payload.range === "string") archiveRange = payload.range;
+      if (Array.isArray(payload.hotWords)) archiveHotWords = payload.hotWords.filter((w): w is string => typeof w === "string");
     } catch {
       text = "";
     }
@@ -1859,6 +1864,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
         })),
         row.kind,
         row.date,
+        { range: archiveRange, hotWords: archiveHotWords },
       );
     }
     const subKeywords =

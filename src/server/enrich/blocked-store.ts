@@ -20,6 +20,8 @@ import { compileRule, loadActiveBlockRules, type BlockRule } from "./blocklist.t
 export const BLOCK_SCAN_BATCH = 500;
 /** 回填标记的 settings key：值 = 最近一次重建时的规则指纹。 */
 const BACKFILL_KEY = "blocklist_regex_backfill";
+/** 一次 drain 最多连跑几轮重建（R4）：规则被持续改动时不能无限重建。 */
+const MAX_REBUILD_PASSES = 3;
 
 export type BlockedCandidate = { id: number; source_id: string; title: string; summary: string | null };
 
@@ -56,11 +58,20 @@ function compiledRegexRules(rules: BlockRule[] = loadRegexRules()): { id: number
  * 读的是**当前启用规则**，所以重建窗口里新插入的条目也按新规则判定（不会被旧集合短路）。
  */
 export function syncBlockedForItems(rows: readonly BlockedCandidate[], rules?: BlockRule[]): number {
+  return applyBlockedRows(rows, rules, true);
+}
+
+/**
+ * 真正的写入。`track` 为 true 时把条目记进「重建期间被改写」的集合：
+ * 重建的换表是整表覆盖，这些写入会被抹掉，所以这一轮结束后要对它们补算。
+ */
+function applyBlockedRows(rows: readonly BlockedCandidate[], rules: BlockRule[] | undefined, track: boolean): number {
   if (!rows.length) return 0;
   const matchers = compiledRegexRules(rules);
   const now = new Date().toISOString();
   let blocked = 0;
   for (const row of rows) {
+    if (track && rebuildTouched) rebuildTouched.add(row.id);
     const ruleId = matchRegexRule(row, matchers);
     if (ruleId === null) {
       run("DELETE FROM blocked_items WHERE item_id = ?", row.id);
@@ -103,9 +114,10 @@ function markSignature(signature: string, blocked: number, scanned: number): voi
   );
 }
 
-export type RebuildResult = { scanned: number; blocked: number; tookMs: number; skipped?: boolean };
+export type RebuildResult = { scanned: number; blocked: number; patched?: number; tookMs: number; skipped?: boolean };
 
-/** 正在重建时置位，避免两次重建叠在一起（管理面板连续点两下）。 */
+/** 重建进行中被增量改写的条目：换表会整表覆盖，这一轮结束后必须对它们补算一次（R1）。 */
+let rebuildTouched: Set<number> | null = null;
 /** 正在重建时置位，避免两次重建叠在一起（管理面板连续点两下）。 */
 let rebuildActive = false;
 /** 重建期间又有新的重建请求（例如连着保存两条规则）：本轮结束后必须再跑一轮，用最新的规则集合。 */
@@ -143,14 +155,21 @@ export function rebuildRegexBlocked(): Promise<RebuildResult> {
   });
 }
 
-/** 串行执行重建，直到没有新的请求排队（每轮重新读一次「当前启用的全部规则」）。 */
+/**
+ * 串行执行重建，直到没有新的请求排队（每轮重新读一次「当前启用的全部规则」）。
+ *
+ * 有轮数上限（R4）：规则被持续改动时不能无限重建下去——超过上限就放弃本轮排队的请求、
+ * 留一条日志，等下一次规则变更再触发。
+ */
 async function drainRebuilds(): Promise<void> {
   rebuildActive = true;
   let last: RebuildResult | null = null;
   let failure: unknown = null;
+  let passes = 0;
   try {
     do {
       rebuildQueued = false;
+      passes += 1;
       try {
         last = await runRebuildPass();
         failure = null;
@@ -159,7 +178,13 @@ async function drainRebuilds(): Promise<void> {
         failure = err;
         break;
       }
-    } while (rebuildQueued);
+    } while (rebuildQueued && passes < MAX_REBUILD_PASSES);
+    if (rebuildQueued) {
+      rebuildQueued = false;
+      console.warn(
+        `[blocklist] 连续 ${MAX_REBUILD_PASSES} 轮重建后仍有新请求排队（规则被持续修改），本次放弃，等下次规则变更再触发`,
+      );
+    }
   } finally {
     rebuildActive = false;
     const waiters = rebuildWaiters;
@@ -181,44 +206,67 @@ async function runRebuildPass(): Promise<RebuildResult> {
   // 命中集合（id → 命中的第一条规则 id），全部在内存里攒好再一次性落库
   const matched: { id: number; ruleId: number }[] = [];
   let scanned = 0;
-  // 分批扫描：每批之间让出事件循环，5-6 秒的重算不再独占 CPU。
-  // 扫**全部**条目（不只 status='active'）：条目过期/被关闭时命中行要保留，重新激活时不用再判一次
-  // （否则「expired 时删掉 → 恢复 active 时没行」就会漏拦，正是 P2 报的那条）。
-  let afterId = 0;
-  for (;;) {
-    const batch = all<BlockedCandidate>(
-      "SELECT id, source_id, title, summary FROM items WHERE id > ? ORDER BY id LIMIT ?",
-      afterId,
-      BLOCK_SCAN_BATCH,
-    );
-    for (const row of batch) {
-      scanned += 1;
-      const ruleId = matchRegexRule(row, matchers);
-      if (ruleId !== null) matched.push({ id: row.id, ruleId });
-    }
-    if (batch.length < BLOCK_SCAN_BATCH) break;
-    afterId = batch[batch.length - 1]!.id;
-    await new Promise((resolve) => setImmediate(resolve));
-  }
-
-  // 短事务整体替换：只覆盖写，不覆盖上面的扫描（不会长时间持有写锁）。
-  // 指纹和换表在同一个事务里：要么都生效，要么都不生效——否则指纹先写成功、
-  // 换表失败，下次启动会认为「已经回填过」而不再重跑，命中集合就永久停在旧规则上。
-  const now = new Date().toISOString();
-  tx(() => {
-    run("DELETE FROM blocked_items");
-    for (const item of matched) {
-      run(
-        "INSERT OR REPLACE INTO blocked_items (item_id, rule_id, matched_at) VALUES (?, ?, ?)",
-        item.id,
-        String(item.ruleId),
-        now,
+  // 标记「重建进行中」：这期间通过 syncBlockedForItems 写的命中会被下面的换表整表覆盖，结束后要补算
+  const touched = (rebuildTouched = new Set<number>());
+  try {
+    // 分批扫描：每批之间让出事件循环，5-6 秒的重算不再独占 CPU。
+    // 扫**全部**条目（不只 status='active'）：条目过期/被关闭时命中行要保留，重新激活时不用再判一次
+    // （否则「expired 时删掉 → 恢复 active 时没行」就会漏拦，正是 P2 报的那条）。
+    let afterId = 0;
+    for (;;) {
+      const batch = all<BlockedCandidate>(
+        "SELECT id, source_id, title, summary FROM items WHERE id > ? ORDER BY id LIMIT ?",
+        afterId,
+        BLOCK_SCAN_BATCH,
       );
+      for (const row of batch) {
+        scanned += 1;
+        const ruleId = matchRegexRule(row, matchers);
+        if (ruleId !== null) matched.push({ id: row.id, ruleId });
+      }
+      if (batch.length < BLOCK_SCAN_BATCH) break;
+      afterId = batch[batch.length - 1]!.id;
+      await new Promise((resolve) => setImmediate(resolve));
     }
-    markSignature(signature, matched.length, scanned);
-  });
-  lastScanScanned = scanned;
-  return { scanned, blocked: matched.length, tookMs: Date.now() - started };
+
+    // 短事务整体替换：只覆盖写，不覆盖上面的扫描（不会长时间持有写锁）。
+    // 指纹和换表在同一个事务里：要么都生效，要么都不生效——否则指纹先写成功、
+    // 换表失败，下次启动会认为「已经回填过」而不再重跑，命中集合就永久停在旧规则上。
+    const now = new Date().toISOString();
+    tx(() => {
+      run("DELETE FROM blocked_items");
+      for (const item of matched) {
+        run(
+          "INSERT OR REPLACE INTO blocked_items (item_id, rule_id, matched_at) VALUES (?, ?, ?)",
+          item.id,
+          String(item.ruleId),
+          now,
+        );
+      }
+      markSignature(signature, matched.length, scanned);
+    });
+
+    // 补算（R1）：扫描期间被改写/新增的条目要以**最新内容**重新判定，
+    // 否则「已扫过的条目在扫描后被改了标题」会被换表抹掉，该拦的没拦。
+    // 用本轮同一份规则快照，保证与扫描结果口径一致；补算期间又有写入就再补一轮（最多 3 轮）。
+    let patched = 0;
+    for (let round = 0; round < MAX_REBUILD_PASSES && touched.size; round += 1) {
+      const ids = [...touched];
+      touched.clear();
+      const rows = all<BlockedCandidate>(
+        `SELECT id, source_id, title, summary FROM items WHERE id IN (${ids.map(() => "?").join(",")})`,
+        ...ids,
+      );
+      patched += applyBlockedRows(rows, rules, false);
+    }
+    if (touched.size) {
+      console.warn(`[blocklist] 重建期间的写入在 ${MAX_REBUILD_PASSES} 轮补算后仍在变化，剩余 ${touched.size} 条等下轮重建`);
+    }
+    lastScanScanned = scanned;
+    return { scanned, blocked: matched.length, patched, tookMs: Date.now() - started };
+  } finally {
+    rebuildTouched = null;
+  }
 }
 
 

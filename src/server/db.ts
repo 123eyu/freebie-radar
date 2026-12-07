@@ -593,6 +593,20 @@ const MIGRATIONS: string[] = [
     created_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_push_pending_created ON push_pending(created_at);
+  CREATE INDEX IF NOT EXISTS idx_push_pending_created ON push_pending(created_at);
+  `,
+  /* v37：推送待发行的「认领」记录（R2）。
+     claimPending 只做 SELECT 时，两个进程能同时读到同一条、各发一次；认领状态放独立表后，
+     用一条 INSERT … SELECT … ON CONFLICT DO UPDATE … RETURNING 就能原子地只交给一个连接。
+     独立表而不是给 push_pending 加列：`CREATE TABLE IF NOT EXISTS` 幂等，
+     老库重跑迁移（测试会回拨 user_version）不会撞 duplicate column。
+     租期到期（默认 5 分钟）后可被重新认领，进程崩溃不会永久卡住。 */
+  `
+  CREATE TABLE IF NOT EXISTS push_pending_claims (
+    item_id    INTEGER PRIMARY KEY,
+    claimed_at TEXT NOT NULL,
+    claimed_by TEXT NOT NULL
+  );
   `,
 ];
 

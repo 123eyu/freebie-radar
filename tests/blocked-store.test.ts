@@ -26,6 +26,7 @@ const {
   blockRebuildStats,
   ensureBlockedItemsBackfill,
   rebuildRegexBlocked,
+  syncBlockedForItems,
 } = await import("../src/server/enrich/blocked-store.ts");
 
 const app = new Hono();
@@ -387,4 +388,62 @@ test("指纹与换表同事务：任一侧失败都不能只生效一半", async
   const retry = await ensureBlockedItemsBackfill();
   assert.ok(retry, "规则变了必须重新回填");
   assert.deepEqual(blockedIds(), [], "新规则集合下没有命中");
+});
+
+/* ------------------------------------------------------------------ *
+ * R1 / R4：重建期间的写入要补算，重建循环要有轮数上限
+ * ------------------------------------------------------------------ */
+
+test("重建进行中改动的条目在换表后会被补算（命中不丢）", async () => {
+  db.run("DELETE FROM blocked_items");
+  db.run("DELETE FROM block_rules");
+  db.run("DELETE FROM items");
+  db.run("DELETE FROM settings WHERE key = 'blocklist_regex_backfill'");
+  db.run("INSERT INTO block_rules(pattern, mode, scope, enabled, created_at) VALUES(?, 'regex', 'all', 1, ?)", REGEX_MARKER, stamp);
+  // 1200 行 > 两批：重建会在批间让出，从而能「扫过之后再改」
+  const insert = db.getDb().prepare(
+    `INSERT INTO items(id, source_id, external_id, url, url_key, title, title_key, category, kind, score, is_free, obtain, status, summary, first_seen_at, last_seen_at, published_at)
+     VALUES(?, 'rss-nodeseek', ?, ?, ?, ?, ?, 'other', 'freebie', 60, 1, 'free', 'active', '', ?, ?, ?)`,
+  );
+  db.tx(() => {
+    for (let i = 1; i <= 1200; i += 1) {
+      insert.run(i, `r1-${i}`, `https://example.com/r1/${i}`, `example.com/r1/${i}`, `第 ${i} 条`, `r1-title-${i}`, stamp, stamp, stamp);
+    }
+  });
+
+  const pending = rebuildRegexBlocked(); // 不 await：停在批间让出点
+  // 第一批（id 1..500）已经扫过；此时按真实写入路径改一条已扫过的条目：
+  // 先 UPDATE items（采集重复命中时应该是这样），再 syncBlockedForItems 补写命中
+  await new Promise((resolve) => setImmediate(resolve));
+  db.run("UPDATE items SET title = ? WHERE id = 10", `改标题后命中 ${REGEX_MARKER}`);
+  syncBlockedForItems([{ id: 10, source_id: "rss-nodeseek", title: `改标题后命中 ${REGEX_MARKER}`, summary: "" }]);
+  assert.equal(blockedIds().includes(10), true, "前置条件：重建进行中这条已经被写成命中");
+  // 再改一条更靠后的（重建结束后才会被扫到，属于正常路径，一起钉住）
+  db.run("UPDATE items SET title = ? WHERE id = 1100", `另一条命中 ${REGEX_MARKER}`);
+  syncBlockedForItems([{ id: 1100, source_id: "rss-nodeseek", title: `另一条命中 ${REGEX_MARKER}`, summary: "" }]);
+  await pending;
+
+  assert.equal(blockedIds().includes(10), true, "已扫过的条目在重建期间被改，换表后必须补算（旧实现会丢）");
+  assert.deepEqual(blockedIds(), expectedBlocked(), "补算后的集合必须等于实时全量匹配");
+});
+
+test("重建循环有轮数上限：规则被持续修改时不会无限重建", async () => {
+  const warnings: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => { warnings.push(args.map(String).join(" ")); };
+  try {
+    const first = rebuildRegexBlocked();
+    const extra: Promise<unknown>[] = [];
+    for (let i = 0; i < 10; i += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+      extra.push(rebuildRegexBlocked()); // 每一轮都有人排队 → 逼到上限
+    }
+    await Promise.all([first, ...extra]);
+  } finally {
+    console.warn = originalWarn;
+  }
+  assert.ok(
+    warnings.some((line) => line.includes("连续 3 轮重建")),
+    "超过轮数上限要放弃并留日志：" + warnings.join(" | "),
+  );
 });

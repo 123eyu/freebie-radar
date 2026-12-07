@@ -717,6 +717,13 @@ type QueueItem = { id: number; sourceId: string; item: FreshItem; subHits?: stri
 const QUEUE_LIMIT = 200;
 /** 同一条最多重试几次：到顶后在 push_pending 里留 last_error，不再入队（避免打爆下游）。 */
 const MAX_SEND_ATTEMPTS = 8;
+/**
+ * 认领租期：认领后这么久还没发出去的，允许被别的进程重新认领。
+ * 取 5 分钟是为了「进程崩溃后不用人工捞」——正常一次 flush 在秒级完成，租期只兜崩溃。
+ */
+const CLAIM_TTL_MS = 5 * 60_000;
+/** 认领者标识：写进 push_pending_claims 便于排查是谁拿着。 */
+const CLAIM_OWNER = `pid-${process.pid}`;
 let queue: QueueItem[] = [];
 let flushTimer: NodeJS.Timeout | null = null;
 let schedulerStarted = false;
@@ -754,6 +761,15 @@ function removePending(itemIds: readonly number[]): void {
   if (!itemIds.length) return;
   const placeholders = itemIds.map(() => "?").join(",");
   run(`DELETE FROM push_pending WHERE item_id IN (${placeholders})`, ...itemIds);
+  // 认领行跟着走：否则同一 item id 再次入队时会被一条过期认领挡住（最多挡一个租期）
+  run(`DELETE FROM push_pending_claims WHERE item_id IN (${placeholders})`, ...itemIds);
+}
+
+/** 释放认领（发送失败要立刻让下一次 flush 能重试，不必等租期到期）。 */
+function releaseClaims(itemIds: readonly number[]): void {
+  if (!itemIds.length) return;
+  const placeholders = itemIds.map(() => "?").join(",");
+  run(`DELETE FROM push_pending_claims WHERE item_id IN (${placeholders})`, ...itemIds);
 }
 
 /** 发送失败：attempts + 1 并记 last_error；返回「还能继续重试」的 item id。 */
@@ -800,17 +816,44 @@ export function restorePending(): { restored: number; givenUp: number } {
 }
 
 /**
- * 从库里「认领」一批待发条目。
+ * 从库里「原子认领」一批待发条目。
  *
- * 关键：出队必须读库，不能只信启动时读进内存的那一份——否则进程 A 入库、进程 B 启动后
- * （或本进程关掉推送再打开）内存里没有这些行，`queue.splice()` 永远是空，实际一条都发不出去。
+ * 关键一：出队必须读库，不能只信启动时读进内存的那一份——否则进程 A 入库、进程 B 启动后
+ * （或本进程关掉推送再打开）内存里没有这些行，实际一条都发不出去。
+ *
+ * 关键二：必须是原子认领。只做 SELECT 的话两个进程能同时读到同一条、各发一次；
+ * 这里用一条 `INSERT … SELECT … ON CONFLICT DO UPDATE … RETURNING` 写认领表：
+ * 只要认领行不是「本进程刚写的」，另一个连接就选不到它。租期（CLAIM_TTL_MS）到期后
+ * 允许被重新认领，进程崩溃不会留下永久卡住的行。
  */
+export const PUSH_CLAIM_SQL = `INSERT INTO push_pending_claims (item_id, claimed_at, claimed_by)
+     SELECT p.item_id, ?, ? FROM push_pending p
+      WHERE p.attempts < ?
+        AND NOT EXISTS (
+          SELECT 1 FROM push_pending_claims c
+           WHERE c.item_id = p.item_id AND c.claimed_at > ?
+        )
+      ORDER BY p.id ASC
+      LIMIT ?
+     ON CONFLICT(item_id) DO UPDATE SET claimed_at = excluded.claimed_at, claimed_by = excluded.claimed_by
+     RETURNING item_id`;
+
 function claimPending(limit: number): QueueItem[] {
   if (limit <= 0) return [];
-  const rows = all<{ item_id: number; source_id: string; payload: string; attempts: number }>(
-    "SELECT item_id, source_id, payload, attempts FROM push_pending WHERE attempts < ? ORDER BY id ASC LIMIT ?",
+  const now = new Date().toISOString();
+  const staleBefore = new Date(Date.now() - CLAIM_TTL_MS).toISOString();
+  const claimedIds = all<{ item_id: number }>(
+    PUSH_CLAIM_SQL,
+    now,
+    CLAIM_OWNER,
     MAX_SEND_ATTEMPTS,
+    staleBefore,
     limit,
+  ).map((row) => row.item_id);
+  if (!claimedIds.length) return [];
+  const rows = all<{ item_id: number; source_id: string; payload: string; attempts: number }>(
+    `SELECT item_id, source_id, payload, attempts FROM push_pending WHERE item_id IN (${claimedIds.map(() => "?").join(",")}) ORDER BY id ASC`,
+    ...claimedIds,
   );
   const claimed: QueueItem[] = [];
   for (const row of rows) {
@@ -1310,6 +1353,8 @@ status: string;
           giveUp.map((q) => q.id).join(","),
       );
     }
+    // 释放认领：失败的下一次 flush 立刻能重试，不必等租期到期
+    releaseClaims(take.map((q) => q.id));
     queue.unshift(...take.filter((q) => retryable.has(q.id)));
     return 0;
   }

@@ -161,18 +161,39 @@ export function formatDigest(items: DigestItem[], date = new Date()): string {
 }
 
 
+/** 解析周报 key（`YYYY-MM-DD~MM-DD`，见 `weekKey`）的区间起点与终点。 */
+function parseWeeklyKey(key: string): { start: string; end: string } | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})~(\d{2})-(\d{2})$/.exec(key.trim());
+  if (!match) return null;
+  return { start: `${match[1]}-${match[2]}-${match[3]}`, end: `${match[1]}-${match[4]}-${match[5]}` };
+}
+
 /**
  * 按「当前可见的条目」重新生成日报/周报正文。
  *
  * 落库的 `payload.text` 是生成那一刻固化的，里面含当时的全部条目标题；公开站里隐藏分类
  * （版权敏感的网盘/网课）必须对游客一起隐掉，否则 `items` 数组过滤了、正文还漏。
  * 只在确实需要收紧的请求里调用（游客 + 公开站 + 配置了隐藏分类），登录用户与自建站沿用原文。
+ *
+ * 区间与热词一律取存档（`archive`）：周报 key 的**前一段是周初**，直接按它推算会把
+ * 11/03–11/09 显示成 10/28–11/03；实时热词更不能用，那是响应时刻的数据、不是这一期的。
  */
-export function formatDigestText(items: DigestItem[], kind: string | null, dateKey: string): string {
+export function formatDigestText(
+  items: DigestItem[],
+  kind: string | null,
+  dateKey: string,
+  archive?: { range?: string; hotWords?: string[] },
+): string {
+  if (kind === "weekly") {
+    const range = archive?.range ?? dateKey;
+    const parsed = parseWeeklyKey(range);
+    const when = parsed ? new Date(parsed.end + "T12:00:00") : new Date();
+    return formatWeekly(items, when, { range, hotWords: archive?.hotWords ?? [] });
+  }
   const dayIso = dateKey.slice(0, 10);
   const when = new Date(dayIso + "T12:00:00");
   const safe = Number.isNaN(when.getTime()) ? new Date() : when;
-  return kind === "weekly" ? formatWeekly(items, safe) : formatDigest(items, safe);
+  return formatDigest(items, safe);
 }
 export type DailyResult = { date: string; count: number; text: string; pushed: boolean; skippedReason?: string };
 
@@ -310,15 +331,30 @@ export function pickWeekly(date = new Date(), topN = 20): DigestItem[] {
   return dedupeByTitle(usable, []).slice(0, topN);
 }
 
-export function formatWeekly(items: DigestItem[], date = new Date()): string {
-  const end = new Date(date);
-  const start = new Date(end.getTime() - (WEEK_DAYS - 1) * 86_400_000);
-  const range = shortDate(dayKey(start)) + " ~ " + shortDate(dayKey(end));
+/**
+ * `archive.range` = 存档的区间（`YYYY-MM-DD~MM-DD`，周报 key），`archive.hotWords` = 存档的热词。
+ * 两者都优先于实时推算：重拼历史周报时不能用响应时刻的数据。
+ * 不传就是「生成时刻」的行为（实时热词 + 按 date 反推区间）。
+ */
+export function formatWeekly(
+  items: DigestItem[],
+  date = new Date(),
+  archive?: { range?: string; hotWords?: string[] },
+): string {
+  const parsed = archive?.range ? parseWeeklyKey(archive.range) : null;
+  const end = parsed ? new Date(parsed.end + "T12:00:00") : new Date(date);
+  const start = parsed ? new Date(parsed.start + "T12:00:00") : new Date(end.getTime() - (WEEK_DAYS - 1) * 86_400_000);
+  const range = parsed
+    ? shortDate(parsed.start) + " ~ " + shortDate(parsed.end)
+    : shortDate(dayKey(start)) + " ~ " + shortDate(dayKey(end));
   const head = "🛰 资源雷达 · 本周精选（" + range + "）";
   if (!items.length) return head + "\n\n这一周没有新的可领资源，下周见。";
 
-  // 热词也要过公开视图的口径：周报会被贴到公开站和 Telegram 频道，不能出现网盘/网课的标题词
-  const hot = buildHotReport(WEEK_DAYS * 24, undefined, digestHiddenCategories()).words.slice(0, 6).map((w) => w.w);
+  // 热词也要过公开视图的口径：周报会被贴到公开站和 Telegram 频道，不能出现网盘/网课的标题词。
+  // 重拼历史周报时用存档热词（没有就干脆不写这一行），绝不取响应时刻的数据。
+  const hot = archive?.hotWords
+    ? archive.hotWords.slice(0, 6)
+    : buildHotReport(WEEK_DAYS * 24, undefined, digestHiddenCategories()).words.slice(0, 6).map((w) => w.w);
   const byCategory = new Map<string, number>();
   for (const it of items) {
     const key = it.category ? (CATEGORY_LABEL[it.category as keyof typeof CATEGORY_LABEL] ?? it.category) : "其它";
@@ -356,7 +392,9 @@ export async function runWeekly(options: { dryRun?: boolean; date?: Date; log?: 
   const date = options.date ?? new Date();
   const key = weekKey(date);
   const items = pickWeekly(date);
-  const text = formatWeekly(items, date);
+  // 热词在生成这一刻算一次并随正文一起存档：重拼历史周报时要用存档的，不能取响应时刻的
+  const hotWords = buildHotReport(WEEK_DAYS * 24, undefined, digestHiddenCategories()).words.slice(0, 6).map((w) => w.w);
+  const text = formatWeekly(items, date, { hotWords });
 
   if (options.dryRun) {
     log("[weekly] dry-run " + key + " items=" + items.length);
@@ -371,7 +409,7 @@ export async function runWeekly(options: { dryRun?: boolean; date?: Date; log?: 
          pushed_at = COALESCE(excluded.pushed_at, digests.pushed_at), kind = 'weekly'`,
       key,
       JSON.stringify(items.map((i) => i.id)),
-      JSON.stringify({ text, count: items.length, range: key }),
+      JSON.stringify({ text, count: items.length, range: key, hotWords }),
       new Date().toISOString(),
       pushedAt,
     );
