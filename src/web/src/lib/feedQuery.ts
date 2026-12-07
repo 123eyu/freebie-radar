@@ -174,6 +174,14 @@ export function feedItemsUrl(ready: boolean, query: string, extra = ""): string 
 }
 
 /**
+ * 个性化排序只在「按分数」视图生效：newest/oldest/expiring/price_asc 下不请求 personal=1，
+ * 顺序与改动前逐条一致。服务端还会按有效 sort 再判一次，这里只是不发出误导性请求。
+ */
+export function personalizeQueryFlag(sort: string, enabled: boolean, loggedIn: boolean): string {
+  return enabled && loggedIn && sort === "score" ? "&personal=1" : "";
+}
+
+/**
  * 筛选条里那几项「继承自频道」的默认标签（形态 / 方式 / 时间）。按**实际请求口径**算：
  * 配置加载失败时会降级成「全部收录」，此时不能继续显示原频道的「真福利 / 7天内」，否则用户会
  * 以为这就是他选的频道（S1）。

@@ -50,7 +50,7 @@ import { ActiveFilters, type FilterKey } from "./components/ActiveFilters.tsx";
 import { SourcePanel } from "./components/SourcePanel.tsx";
 import { ADMIN_AUTH_EVENT, getToken } from "./lib/auth.ts";
 import { t } from "./lib/i18n.ts";
-import { DEFAULT_FEED_STATE, buildFeedQuery, buildStatsQuery, countAdditionalFilters, feedItemsUrl, feedPolicyLabels, feedStateReady, filtersAfterPresetSwitch, inheritedFilterLabels, presetAfterSave, readFeedState, requestPreset, resyncPreset, shouldResyncUrl, tabChannels, writeFeedSearch, type FeedState } from "./lib/feedQuery.ts";
+import { DEFAULT_FEED_STATE, buildFeedQuery, buildStatsQuery, countAdditionalFilters, feedItemsUrl, feedPolicyLabels, feedStateReady, filtersAfterPresetSwitch, inheritedFilterLabels, personalizeQueryFlag, presetAfterSave, readFeedState, requestPreset, resyncPreset, shouldResyncUrl, tabChannels, writeFeedSearch, type FeedState } from "./lib/feedQuery.ts";
 import { configurationBase, configurationScope, readSearchState, readTab, readWorkspaceScope, searchUrl, tabUrl, type Tab, type WorkspaceScope } from "./lib/navigation.ts";
 import {
   guestAddBlock,
@@ -495,6 +495,17 @@ export function App() {
       return next;
     });
   };
+  // P1 个性化排序（实验）：只存本机开关；未登录时请求不带 personal=1，开关也不展示
+  const [personalSort, setPersonalSort] = useState(() => {
+    try { return localStorage.getItem("radar_personal_sort") === "true"; } catch { return false; }
+  });
+  const togglePersonalSort = () => {
+    setPersonalSort((current) => {
+      const next = !current;
+      try { localStorage.setItem("radar_personal_sort", String(next)); } catch { /* optional preference */ }
+      return next;
+    });
+  };
   const updateViewMode = useCallback((m: "compact" | "grid2" | "grid3") => {
     setViewMode(m);
     try {
@@ -667,7 +678,7 @@ export function App() {
   // 用请求口径（降级时是固定视图）而不是 state 里的频道 preset
   // 用请求口径（降级时是固定视图）而不是 state 里的频道 preset；query 是 memo 化的，
   // 不能在这里重新 buildFeedQuery —— 那会让 since 每次渲染都变、请求串持续触发重发（S5）。
-  const items = useApi<{ total: number; items: Item[] }>(feedItemsUrl(feedReady, query, guestIds), identityScope);
+  const items = useApi<{ total: number; items: Item[] }>(feedItemsUrl(feedReady, query, guestIds + personalizeQueryFlag(sort, personalSort, Boolean(me))), identityScope);
   // A workspace is explicit; administrator authentication never replaces personal settings.
   const effectiveScope = configurationScope(workspaceScope, isPublicSite, Boolean(me));
   const rulesBase = bootData ? configurationBase(workspaceScope, isPublicSite, Boolean(me), adminReady) : null;
@@ -1446,6 +1457,10 @@ export function App() {
                 onToggleSummary={toggleRowSummary}
                 canMarkRead={visible.some((item) => !item.read)}
                 onMarkRead={() => void markVisibleRead()}
+                canPersonalize={Boolean(me)}
+                personalAvailable={sort === "score"}
+                personal={personalSort}
+                onTogglePersonal={togglePersonalSort}
               />
               {/* 40px 细线筛选条（根据当前频道自适应隐藏无关的价格/方式筛选） */}
               <div

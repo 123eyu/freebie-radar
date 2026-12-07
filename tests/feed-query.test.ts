@@ -2,7 +2,7 @@ import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
 import { Hono } from "hono";
 import { applyChannelQuery } from "../src/shared/channel-query.ts";
-import { DEFAULT_FEED_STATE, buildFeedQuery, buildStatsQuery, countAdditionalFilters, feedPolicyLabels, readFeedState, writeFeedSearch, type FeedState } from "../src/web/src/lib/feedQuery.ts";
+import { DEFAULT_FEED_STATE, buildFeedQuery, buildStatsQuery, countAdditionalFilters, feedPolicyLabels, personalizeQueryFlag, readFeedState, writeFeedSearch, type FeedState } from "../src/web/src/lib/feedQuery.ts";
 import { configurationBase, configurationScope, readTab, readWorkspaceScope, tabUrl } from "../src/web/src/lib/navigation.ts";
 
 const state = (patch: Partial<FeedState> = {}): FeedState => ({ ...DEFAULT_FEED_STATE, categories: [], ...patch });
@@ -103,3 +103,12 @@ for (const [range, expected] of [["auto", ["ui-recent"]], ["30d", ["ui-recent", 
     assert.deepEqual(body.items.map((item) => item.external_id).sort(), [...expected].sort());
   });
 }
+
+test("personal flag is only requested in the score sort", () => {
+  assert.equal(personalizeQueryFlag("score", true, true), "&personal=1");
+  assert.equal(personalizeQueryFlag("score", false, true), "");
+  assert.equal(personalizeQueryFlag("score", true, false), "");
+  for (const sort of ["newest", "oldest", "expiring", "price_asc"]) {
+    assert.equal(personalizeQueryFlag(sort, true, true), "", `${sort} 视图不应请求个性化`);
+  }
+});
