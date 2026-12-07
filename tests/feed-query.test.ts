@@ -50,7 +50,9 @@ test("URL round trip restores every visible feed filter without changing UI lang
 
 test("unknown URL values cannot create blank selectors or evade channel categories", () => {
   const parsed = readFeedState("?preset=unknown&kind=bogus&obtain=bogus&range=forever&price=-1&score=900&sort=magic&filterLang=ja&category=pan,ai,ai,bogus");
-  assert.deepEqual(parsed, state({ categories: ["ai"] }));
+  // pan 在真福利频道里被排除，但它是合法分类：保留下来交给服务端按排除/交集处理（命中 0 条），
+  // 而不是在前端悄悄删掉、把「这个筛选没结果」显示成「没筛选」；只有非法值 bogus 被丢弃。
+  assert.deepEqual(parsed, state({ categories: ["pan", "ai"] }));
 });
 
 test("explicit selectors and time windows override defaults, not channel exclusions", () => {

@@ -5,6 +5,8 @@ import { all, get, run, tx, dbRevision, type SqlValue } from "./db.ts";
 import { registerSecurity, registerPublicCache, limitUserAction, adminHostAllowed } from "./security.ts";
 import { reconcileSourceCategory, getSourceHints, getManualClassification } from "./source-settings.ts";
 import { getClassificationSettings, saveClassificationSettings } from "./classification-settings.ts";
+import { getChannels, getChannelsSnapshot, resetChannels, saveChannels } from "./channels.ts";
+import { DEFAULT_CHANNELS } from "../shared/channels.ts";
 import { contentSignals } from "./enrich/evidence.ts";
 import { enrichItem, resolveKind } from "./enrich/index.ts";
 import { guessObtain } from "./enrich/obtain.ts";
@@ -103,7 +105,6 @@ import {
   CATEGORY_GROUPS,
   CATEGORY_KEYS,
   CATEGORY_LABEL,
-  CHANNELS,
   KIND_LABEL,
   KIND_ORDER,
   OBTAIN_KEYS,
@@ -422,7 +423,7 @@ function buildItemsQuery(
   includeBlocked: boolean,
   scope: QueryScope = { userId: null, publicMode: false },
 ) {
-  const q = applyChannelQuery(input);
+  const q = applyChannelQuery(input, getChannels());
   const where: string[] = [];
   const params: SqlValue[] = [];
 
@@ -455,6 +456,9 @@ function buildItemsQuery(
     where.push("source_id = ?");
     params.push(q.source);
   }
+  // 正向分类用 `category = ?` / `category IN (...)`，不要写成 COALESCE(category, 'other')：
+  // NULL 不等于 other，把 NULL 并进来会让「选了 other」多出一批未分类条目（旧行为里没有）。
+  // 14 条出厂查询的 SQL 与参数必须与改动前逐字节一致。
   if (q.category) {
     const cats = q.category.split(",").map((s) => s.trim()).filter(Boolean);
     if (cats.length === 1) {
@@ -1007,13 +1011,31 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
 
   // ---- 分类口径（前端/第三方客户端据此渲染，与主页频道保持同一份定义）----
   app.get("/api/taxonomy", (c) => {
+    const snapshot = getChannelsSnapshot();
     return c.json({
       categories: CATEGORY_KEYS.map((key) => ({ key, label: CATEGORY_LABEL[key], desc: CATEGORY_DESC[key] })),
       groups: CATEGORY_GROUPS,
-      channels: CHANNELS,
+      // channels 是运行时（可配置）频道，含 visible:false 的；defaultChannels 是出厂快照，供面板「恢复出厂」对照
+      channels: snapshot.channels,
+      defaultChannels: DEFAULT_CHANNELS,
+      // 版本号：写接口必须原样带回，落后就 409（两个页面各改一行时不会互相覆盖）
+      channelsVersion: snapshot.version,
       kinds: KIND_ORDER.map((key) => ({ key, label: KIND_LABEL[key] })),
       obtains: OBTAIN_KEYS.map((key) => ({ key, label: OBTAIN_LABEL[key] })),
     });
+  });
+  // ---- 频道配置（写接口需管理权限；读走公开的 /api/taxonomy）----
+  app.put("/api/channels", async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const result = saveChannels(body);
+    if (!result.ok) return c.json({ error: result.error, ...(result.version === undefined ? {} : { version: result.version }) }, result.conflict ? 409 : 400);
+    return c.json({ channels: result.channels, defaultChannels: DEFAULT_CHANNELS, version: result.version });
+  });
+  app.post("/api/channels/reset", async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const result = resetChannels(body);
+    if (!result.ok) return c.json({ error: result.error, ...(result.version === undefined ? {} : { version: result.version }) }, result.conflict ? 409 : 400);
+    return c.json({ channels: result.channels, defaultChannels: DEFAULT_CHANNELS, version: result.version });
   });
   // ---- 屏蔽词管理 ----
   app.get("/api/block-rules", (c) => {

@@ -327,6 +327,9 @@ export function registerAuthRoutes(app: Hono): void {
       adminLocked: id.adminLocked,
       isAdmin: id.isAdmin,
       user: id.user,
+      // 公开站对游客隐藏的分类：前端据此说明「这个频道对未登录访客是空的」。
+      // 不是秘密——游客观察空列表即可推断，管理面板也需要它来提示站长。
+      guestHiddenCategories: id.siteMode === "public" ? config.guestHiddenCategories : [],
       onboarding: getOnboarding(),
       features: { rss: true, userPush: true, personalRegex: false },
     });
