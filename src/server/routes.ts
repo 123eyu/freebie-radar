@@ -4,7 +4,7 @@ import { catalogWithStatus, deleteProvider, exportAllProviders, exportProvider, 
 import { all, get, run, tx, dbRevision, type SqlValue } from "./db.ts";
 import { registerSecurity, registerPublicCache, limitUserAction, adminHostAllowed } from "./security.ts";
 import { reconcileSourceCategory, getSourceHints, getManualClassification } from "./source-settings.ts";
-import { getClassificationSettings, saveClassificationSettings } from "./classification-settings.ts";
+import { getClassificationSettings, readClassificationAudit, saveClassificationSettings } from "./classification-settings.ts";
 import { getChannels, getChannelsSnapshot, resetChannels, saveChannels } from "./channels.ts";
 import { DEFAULT_CHANNELS } from "../shared/channels.ts";
 import { contentSignals } from "./enrich/evidence.ts";
@@ -79,6 +79,8 @@ import {
   saveAiSettings,
   testAiConnection,
   reclassifyStoredItems,
+  classificationAuditState,
+  runClassificationAudit,
   type AiSettings,
 type BackfillMode,
   aiDedupClusterStats,
@@ -1558,13 +1560,46 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   app.post("/api/ai/reclassify", async (c) => {
     const body = (await c.req.json().catch(() => ({}))) as { scope?: string };
     const scope = body.scope === "all" ? "all" : "other";
-    return c.json(reclassifyStoredItems(scope));
+    // 分批接口 + 旧的「一次跑完」语义：这个按钮本来就同步阻塞，这里按游标续跑到没有剩余，
+    // 最多 40 批（20000 行）兜底，避免历史库异常大时把请求挂死。
+    let afterId: number | undefined;
+    let scanned = 0;
+    let updated = 0;
+    let movedFromOther = 0;
+    let rerouted = 0;
+    const samples: ReturnType<typeof reclassifyStoredItems>["samples"] = [];
+    for (let index = 0; index < 40; index += 1) {
+      const batch = reclassifyStoredItems(scope, { afterId });
+      scanned += batch.scanned;
+      updated += batch.updated;
+      movedFromOther += batch.movedFromOther;
+      rerouted += batch.rerouted;
+      for (const sample of batch.samples) if (samples.length < 30) samples.push(sample);
+      if (!batch.hasMore || batch.nextAfterId === null) break;
+      afterId = batch.nextAfterId;
+    }
+    return c.json({ scanned, updated, movedFromOther, rerouted, scope, dryRun: false, samples });
   });
 
-  app.get("/api/admin/classification", (c) => c.json({
-    settings: getClassificationSettings(),
-    audit: reclassifyStoredItems("all", { dryRun: true }),
-  }));
+  // 只读快照：绝不在这里跑全量重算（6000 行同步循环会把事件循环占满，同机所有请求排队）。
+  // 需要新数据就 POST /api/admin/classification/audit 起后台任务，再轮询这个接口看进度与结果。
+  app.get("/api/admin/classification", (c) => {
+    const audit = readClassificationAudit();
+    return c.json({
+      settings: getClassificationSettings(),
+      audit: audit.snapshot,
+      auditState: audit.state,
+      auditAgeMs: audit.ageMs,
+      auditRunning: classificationAuditState(),
+    });
+  });
+  app.post("/api/admin/classification/audit", (c) => {
+    const running = classificationAuditState();
+    if (running) return c.json({ started: false, error: "审计正在进行", auditRunning: running }, 409);
+    // 不 await：接口立刻返回，后台按批扫描（每批 500 行，批间让出事件循环）
+    void runClassificationAudit();
+    return c.json({ started: true, auditRunning: classificationAuditState() });
+  });
   app.patch("/api/admin/classification", async (c) => {
     const body = await c.req.json().catch(() => null) as { guardEnabled?: unknown } | null;
     if (typeof body?.guardEnabled !== "boolean") return c.json({ error: "guardEnabled 必须是布尔值" }, 400);
@@ -1582,10 +1617,13 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     return c.json({ category: item.category, ruleKind: item.kind, finalKind: kind, signals: contentSignals(item.title, summary), hints, note: "规则试算，不调用 AI；AI kind 仅用于模拟误判后的校验结果" });
   });
   app.post("/api/admin/classification/reclassify", async (c) => {
-    const body = await c.req.json().catch(() => ({})) as { sourceId?: unknown };
+    const body = (await c.req.json().catch(() => ({}))) as { sourceId?: unknown; afterId?: unknown; batchSize?: unknown };
     const sourceId = typeof body.sourceId === "string" && body.sourceId ? body.sourceId : undefined;
     if (sourceId && !get("SELECT id FROM sources WHERE id = ?", sourceId)) return c.json({ error: "数据源不存在" }, 400);
-    return c.json(tx(() => reclassifyStoredItems("all", { sourceId })));
+    const afterId = typeof body.afterId === "number" && Number.isFinite(body.afterId) ? Math.floor(body.afterId) : undefined;
+    const batchSize = typeof body.batchSize === "number" && Number.isFinite(body.batchSize) ? Math.floor(body.batchSize) : undefined;
+    // 一次一批，事务由 reclassifyStoredItems 自己按批开启：不再在外面套跨全表的长事务（会一直握着写锁）
+    return c.json(reclassifyStoredItems("all", { sourceId, afterId, batchSize }));
   });
 
   app.post("/api/ai/dedup", async (c) => {

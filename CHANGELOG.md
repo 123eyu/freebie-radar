@@ -3,6 +3,20 @@
 
 ## 未发布
 
+### 性能：分类审计改快照读取，重判改分批续跑
+
+- `GET /api/admin/classification` 不再同步跑全量重算（6000 行 × `SUBSTR(content,12000)` 的同步循环会把单线程
+  事件循环占满，同机所有请求一起排队——这是「切页卡 10 秒」最像的根因）。现在只读 `settings.classification_audit`
+  快照，外加 `auditState`（ok / stale / missing，24 小时过期）与后台任务进度
+- 新增 `POST /api/admin/classification/audit`：后台按批（500 行）扫描，批间 `setImmediate` 让出事件循环，
+  完成后写入快照（含耗时、批数与扫描条数）；已在跑时返回 409，不重复计算
+- `reclassifyStoredItems` 改游标分批：`afterId` + `batchSize`，返回 `hasMore` / `nextAfterId`；
+  去掉 `LIMIT 6000` 硬上限（6000 条以后的重判不到）与调用方的跨全表长事务，改为**每批一个事务**
+- `tx()` / `txImmediate()` 改为可重入：内层复用外层事务（以前嵌套会直接报
+  `cannot start a transaction within a transaction`）
+- 面板：没有快照显示「尚未审计」，审计中显示已扫描条数并轮询，过期标「快照已过期（约 N 小时前）」；
+  「修正历史误分」按游标自动续跑到没有剩余
+
 ### 修复：采集源升级不再覆盖管理员改名
 
 - `ensureSources()` 的冲突更新不再写 `name`：管理员在面板上改的名字不会被下一次采集（≤90s）静默改回。

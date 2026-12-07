@@ -635,13 +635,21 @@ export function run(sql: string, ...params: SqlValue[]) {
   return getDb().prepare(sql).run(...params);
 }
 
+/** 事务嵌套深度：已经在事务里时再调用 tx() 只是复用外层（SQLite 不支持 BEGIN 嵌套，会直接报错）。 */
+let txDepth = 0;
+
 /**
  * 写事务：BEGIN IMMEDIATE 先拿写锁再读，邀请码核销这类「读-判-写」必须用它，
  * 否则两个并发请求会同时读到 used_count 还没满而超发。
+ *
+ * 可重入：内层调用不新开事务，由最外层统一提交/回滚。这样「按批开事务」的库函数
+ * 被某个已经包了事务的调用方复用也不会炸（以前会 `cannot start a transaction within a transaction`）。
  */
 export function txImmediate<T>(fn: () => T): T {
+  if (txDepth > 0) return fn();
   const conn = getDb();
   conn.exec("BEGIN IMMEDIATE");
+  txDepth += 1;
   try {
     const out = fn();
     conn.exec("COMMIT");
@@ -649,12 +657,17 @@ export function txImmediate<T>(fn: () => T): T {
   } catch (err) {
     conn.exec("ROLLBACK");
     throw err;
+  } finally {
+    txDepth -= 1;
   }
 }
 
 export function tx<T>(fn: () => T): T {
+  // 已经在事务里：复用外层，不新开 BEGIN（否则 SQLite 直接报 "cannot start a transaction within a transaction"）
+  if (txDepth > 0) return fn();
   const conn = getDb();
   conn.exec("BEGIN");
+  txDepth += 1;
   try {
     const out = fn();
     conn.exec("COMMIT");
@@ -662,5 +675,7 @@ export function tx<T>(fn: () => T): T {
   } catch (err) {
     conn.exec("ROLLBACK");
     throw err;
+  } finally {
+    txDepth -= 1;
   }
 }
