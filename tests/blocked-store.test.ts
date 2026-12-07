@@ -239,3 +239,152 @@ test("blocked_items 随条目删除自动清理（外键 ON DELETE CASCADE）", 
     "条目删除后 blocked_items 不能留孤儿",
   );
 });
+
+/* ------------------------------------------------------------------ *
+ * P2：blocked_items 必须跟着条目生命周期走
+ * ------------------------------------------------------------------ */
+
+test("重复采集改标题/摘要后命中结果随之更新（该拦的拦住、不该拦的放开）", async () => {
+  db.run("DELETE FROM blocked_items");
+  db.run("DELETE FROM block_rules");
+  db.run("DELETE FROM items");
+  db.run("INSERT INTO block_rules(pattern, mode, scope, enabled, created_at) VALUES(?, 'regex', 'all', 1, ?)", REGEX_MARKER, stamp);
+  await rebuildRegexBlocked();
+
+  // 第一次入库：标题不含屏蔽词 → 不命中
+  ingestItems("rss-nodeseek", [
+    { externalId: "p2-1", title: "普通福利帖", summary: "无关内容", url: "https://example.com/p2/1" },
+  ]);
+  const itemId = db.get<{ id: number }>("SELECT id FROM items WHERE external_id = 'p2-1'")!.id;
+  assert.deepEqual(blockedIds(), [], "初次入库不命中");
+
+  // 同一 external_id 再采一次，标题变成命中词 → 必须立刻落表（旧的只在 INSERT 时匹配，这里会漏）
+  ingestItems("rss-nodeseek", [
+    { externalId: "p2-1", title: `改标题后含 ${REGEX_MARKER} 名额`, summary: "拼车", url: "https://example.com/p2/1" },
+  ]);
+  assert.equal(db.get<{ title: string }>("SELECT title FROM items WHERE id = ?", itemId)!.title.includes(REGEX_MARKER), true);
+  assert.deepEqual(blockedIds(), [itemId], "标题变化后要立刻命中");
+
+  // 再一次采集，标题改回来 → 命中行必须删掉（否则会一直误拦）
+  ingestItems("rss-nodeseek", [
+    { externalId: "p2-1", title: "又改回普通福利帖", summary: "无关内容", url: "https://example.com/p2/1" },
+  ]);
+  assert.deepEqual(blockedIds(), [], "标题不再命中时要解禁");
+});
+
+test("条目过期时命中行保留，恢复 active 后仍然被拦（不再漏拦）", async () => {
+  db.run("DELETE FROM blocked_items");
+  db.run("DELETE FROM block_rules");
+  db.run("DELETE FROM items");
+  db.run("INSERT INTO block_rules(pattern, mode, scope, enabled, created_at) VALUES(?, 'regex', 'all', 1, ?)", REGEX_MARKER, stamp);
+  insertItem(701, `命中 ${REGEX_MARKER} 的帖子`);
+  insertItem(702, "普通帖子");
+  await rebuildRegexBlocked();
+  assert.deepEqual(blockedIds(), [701]);
+
+  // 条目过期：命中行保留（重建也会扫到非 active 条目）
+  db.run("UPDATE items SET status = 'expired' WHERE id = 701");
+  await rebuildRegexBlocked();
+  assert.deepEqual(blockedIds(), [701], "过期条目的命中行不能丢");
+
+  // 恢复 active：不重建也要继续被拦
+  db.run("UPDATE items SET status = 'active' WHERE id = 701");
+  assert.deepEqual(blockedIds(), [701], "恢复 active 后仍然命中");
+  assert.equal((await listIds()).includes(701), false, "列表里看不到它");
+});
+
+test("恢复 active 接口会对该条目重判一次（规则在过期期间改过也能跟上）", async () => {
+  db.run("DELETE FROM blocked_items");
+  db.run("DELETE FROM block_rules");
+  db.run("DELETE FROM items");
+  insertItem(711, `命中 ${REGEX_MARKER} 的帖子`);
+  await rebuildRegexBlocked();
+  assert.deepEqual(blockedIds(), [], "没规则时无命中");
+
+  // 条目先存成 expired，期间新增规则
+  db.run("UPDATE items SET status = 'expired' WHERE id = 711");
+  db.run("INSERT INTO block_rules(pattern, mode, scope, enabled, created_at) VALUES(?, 'regex', 'all', 1, ?)", REGEX_MARKER, stamp);
+  // 不重建，直接走「恢复 active」接口 → 该条目必须被重判并落表
+  const response = await app.request("/api/items/batch", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ ids: [711], action: "restore" }),
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(blockedIds(), [711], "恢复 active 时重判，规则已生效");
+});
+
+/* ------------------------------------------------------------------ *
+ * P3：批量改规则时重建要用「最新的全部规则」，且指纹与换表同事务
+ * ------------------------------------------------------------------ */
+
+test("连着存两条规则：第二次保存触发的重建必须用最新规则集合（不能只有首条生效）", async () => {
+  db.run("DELETE FROM blocked_items");
+  db.run("DELETE FROM block_rules");
+  db.run("DELETE FROM items");
+  db.run("DELETE FROM settings WHERE key = 'blocklist_regex_backfill'");
+  // 600 行（> 500 一批）保证重建会在批间让出，从而能「重建进行中再请求一次」
+  const insert = db.getDb().prepare(
+    `INSERT INTO items(id, source_id, external_id, url, url_key, title, title_key, category, kind, score, is_free, obtain, status, summary, first_seen_at, last_seen_at, published_at)
+     VALUES(?, 'rss-nodeseek', ?, ?, ?, ?, ?, 'other', 'freebie', 60, 1, 'free', 'active', '', ?, ?, ?)`,
+  );
+  db.tx(() => {
+    for (let i = 1; i <= 600; i += 1) {
+      insert.run(i, `p3-${i}`, `https://example.com/p3/${i}`, `example.com/p3/${i}`, `第 ${i} 条`, `p3-title-${i}`, stamp, stamp, stamp);
+    }
+  });
+  // 规则 A 命中 id=7；规则 B 命中 id=8
+  db.run("INSERT INTO block_rules(pattern, mode, scope, enabled, created_at) VALUES('第 7 条', 'regex', 'all', 1, ?)", stamp);
+  db.run("INSERT INTO block_rules(pattern, mode, scope, enabled, created_at) VALUES('第 8 条', 'regex', 'all', 1, ?)", stamp);
+
+  const first = rebuildRegexBlocked(); // 停在批间让出点
+  // 模拟「第二条规则刚保存」：此刻再请求一次重建（旧实现直接复用第一轮的 Promise，只算到规则 A）
+  db.run("INSERT INTO block_rules(pattern, mode, scope, enabled, created_at) VALUES('第 9 条', 'regex', 'all', 1, ?)", stamp);
+  const second = rebuildRegexBlocked();
+  await Promise.all([first, second]);
+
+  assert.deepEqual(blockedIds(), expectedBlocked(), "最终集合必须等于「最新全部规则」的实时匹配结果");
+  assert.deepEqual(blockedIds(), [7, 8, 9], "三条规则都生效（旧实现只有 7、8）");
+});
+
+test("指纹与换表同事务：任一侧失败都不能只生效一半", async () => {
+  db.run("DELETE FROM blocked_items");
+  db.run("DELETE FROM block_rules");
+  db.run("DELETE FROM items");
+  insertItem(801, `命中 ${REGEX_MARKER}`);
+  db.run("INSERT INTO block_rules(pattern, mode, scope, enabled, created_at) VALUES(?, 'regex', 'all', 1, ?)", REGEX_MARKER, stamp);
+  await rebuildRegexBlocked();
+  assert.deepEqual(blockedIds(), [801]);
+
+  const fingerprint = () => db.get<{ value: string }>("SELECT value FROM settings WHERE key = 'blocklist_regex_backfill'")?.value ?? null;
+  const before = fingerprint();
+  assert.ok(before, "前置条件：已经写过指纹");
+
+  // 方向 A：换表（写 blocked_items）失败 → 指纹不能被单独写成新值
+  db.run("CREATE TRIGGER test_fail_insert_2 BEFORE INSERT ON blocked_items BEGIN SELECT RAISE(ABORT, 'injected'); END");
+  try {
+    await assert.rejects(() => rebuildRegexBlocked(), "换表失败要抛错");
+    assert.equal(fingerprint(), before, "指纹必须和换表一起回滚");
+  } finally {
+    db.run("DROP TRIGGER IF EXISTS test_fail_insert_2");
+  }
+
+  // 方向 B：指纹写失败 → 换表也必须回滚（旧实现先提交换表再写指纹，这里会留下新集合）
+  db.run("DELETE FROM blocked_items");
+  db.run("CREATE TRIGGER test_fail_fingerprint BEFORE INSERT ON settings WHEN NEW.key = 'blocklist_regex_backfill' BEGIN SELECT RAISE(ABORT, 'injected'); END");
+  db.run("CREATE TRIGGER test_fail_fingerprint_upd BEFORE UPDATE ON settings WHEN NEW.key = 'blocklist_regex_backfill' BEGIN SELECT RAISE(ABORT, 'injected'); END");
+  try {
+    await assert.rejects(() => rebuildRegexBlocked(), "指纹写失败要抛错");
+    assert.deepEqual(blockedIds(), [], "换表必须跟着回滚（旧实现会留下这份新集合）");
+    assert.equal(fingerprint(), before, "指纹保持旧值");
+  } finally {
+    db.run("DROP TRIGGER IF EXISTS test_fail_fingerprint");
+    db.run("DROP TRIGGER IF EXISTS test_fail_fingerprint_upd");
+  }
+
+  // 失败之后仍能正常重建：删掉规则让指纹变化，ensure 必须重跑一轮并清空命中
+  db.run("DELETE FROM block_rules");
+  const retry = await ensureBlockedItemsBackfill();
+  assert.ok(retry, "规则变了必须重新回填");
+  assert.deepEqual(blockedIds(), [], "新规则集合下没有命中");
+});

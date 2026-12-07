@@ -294,9 +294,25 @@ test("游客可见性：RSS / 日报 / 详情 / 导出都不会绕过隐藏分�
   seed(202, "course", "active", "网课教程：某某进阶课程");
   seed(203, "pan", "review", "待复核的网盘资源");
   seed(204, "software", "active", "免费领取软件授权");
+  // 日报正文是生成那一刻固化的，里面含当时所有条目的标题（P5：只过滤 items 数组不够）
+  const digestText = [
+    "🛰 资源雷达 · 1月1日 精选 4 条",
+    "",
+    "1. 网盘资源：全套公开课视频",
+    "   网盘 · 90 分",
+    "   https://example.com/guest/201",
+    "",
+    "2. 网课教程：某某进阶课程",
+    "   网课 · 88 分",
+    "   https://example.com/guest/202",
+    "",
+    "3. 免费领取软件授权",
+    "   软件 · 90 分",
+    "   https://example.com/guest/204",
+  ].join("\n");
   run(
     "INSERT INTO digests(date,item_ids,payload,created_at) VALUES(?,?,?,?)",
-    "2026-01-01", JSON.stringify([201, 202, 203, 204]), JSON.stringify({ text: "日报正文" }), guestStamp,
+    "2026-01-01", JSON.stringify([201, 202, 203, 204]), JSON.stringify({ text: digestText }), guestStamp,
   );
 
   // 1) 列表：既有口径（一直是对的，作为对照）
@@ -313,10 +329,14 @@ test("游客可见性：RSS / 日报 / 详情 / 导出都不会绕过隐藏分�
   assert.equal(rss.includes("待复核的网盘资源"), false);
 
   // 3) /api/digests/:date：不过滤 = 按 id 枚举就能整份拉走
-  // 日报 payload 对游客不带 content（UI 不用它，详情走 /api/items/:id），这里只断言可见性
-  const digest = (await (await app.request("/api/digests/2026-01-01")).json()) as { items: { id: number }[] };
+  // 正文（text）在生成时固化，里面含当时的全部标题，所以游客版必须按可见条目重新拼
+  const digest = (await (await app.request("/api/digests/2026-01-01")).json()) as { items: { id: number }[]; text: string; count: number };
   const digestIds = digest.items.map((item) => item.id);
   assert.deepEqual(digestIds, [204]);
+  assert.ok(digest.text.includes("免费领取软件授权"), "可见条目的标题要在正文里");
+  assert.equal(digest.text.includes("网盘资源：全套公开课视频"), false, "游客正文不能出现隐藏分类标题");
+  assert.equal(digest.text.includes("网课教程：某某进阶课程"), false, "游客正文不能出现隐藏分类标题");
+  assert.equal(digest.text.includes("example.com/guest/201"), false, "游客正文不能出现隐藏条目的链接");
 
   // 4) /api/items/:id：游客拿隐藏分类的条目按不存在处理
   assert.equal((await app.request("/api/items/201")).status, 404);
@@ -339,6 +359,13 @@ test("游客可见性：RSS / 日报 / 详情 / 导出都不会绕过隐藏分�
   assert.ok(personal.includes("网盘资源：全套公开课视频"));
   const personalList = (await (await app.request("/api/items?merge=0&limit=200", { headers: { cookie: cookies[0]! } })).json()) as { items: { id: number }[] };
   assert.ok(personalList.items.map((item) => item.id).includes(201));
+  // 日报正文的另一侧：登录用户看到完整版（含隐藏分类标题），与游客版不同
+  const accountDigest = (await (await app.request("/api/digests/2026-01-01", { headers: { cookie: cookies[0]! } })).json()) as {
+    text: string;
+    items: { id: number }[];
+  };
+  assert.ok(accountDigest.items.map((item) => item.id).includes(201), "登录用户仍能拿到隐藏分类条目");
+  assert.ok(accountDigest.text.includes("网盘资源：全套公开课视频"), "登录用户看到完整正文");
 
   // 7) /api/hot：站级热点聚合同样按游客口径，且缓存键带隐藏口径（否则登录/游客互相串）
   type HotBody = { top: { id: number; title: string; url: string }[]; topNews: { id: number; title: string; url: string }[]; categories: { key: string }[]; words: { w: string }[] };

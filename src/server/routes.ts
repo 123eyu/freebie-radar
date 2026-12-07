@@ -54,7 +54,7 @@ import {
   runSource,
 } from "./collectors/index.ts";
 import type { RawItem } from "./collectors/types.ts";
-import { lastDigests, runDaily, runWeekly } from "./digest.ts";
+import { formatDigestText, lastDigests, runDaily, runWeekly } from "./digest.ts";
 import { buildHotReport, sourceQuality } from "./hot.ts";
 import { sendTelegram } from "./telegram.ts";
 import {
@@ -102,7 +102,7 @@ import {
   PRESET_NOISE_PATTERNS,
   type BlockRule,
 } from "./enrich/blocklist.ts";
-import { blockRebuildInFlight, blockedItemCount, rebuildRegexBlocked } from "./enrich/blocked-store.ts";
+import { blockRebuildInFlight, blockedItemCount, rebuildRegexBlocked, syncBlockedForItems } from "./enrich/blocked-store.ts";
 import {
   CATEGORY_DESC,
   CATEGORY_GROUPS,
@@ -163,6 +163,8 @@ export type ItemRow = {
   ai: string | null;
   read_at?: string | null;
   pushed_at?: string | null;
+  /** 获取方式：LIST_COLUMNS 选了这一列，日报正文重拼时要用 */
+  obtain?: string | null;
   first_seen_at: string;
   last_seen_at: string;
   canonical_id?: number | null;
@@ -1051,6 +1053,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     if (!sets.length) return c.json({ error: "nothing to update" }, 400);
     params.push(id);
     run(`UPDATE items SET ${sets.join(", ")} WHERE id = ?`, ...params);
+    if (typeof body.status === "string") resyncBlockedForItem(id);
     const row = get<ItemRow>("SELECT * FROM items WHERE id = ?", id);
     return row ? c.json(shape(row)) : c.json({ error: "not found" }, 404);
   });
@@ -1074,6 +1077,8 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
         break;
       case "restore":
         run(`UPDATE items SET status = 'active' WHERE id IN (${ph})`, ...ids);
+        // 恢复 active 时重判一次屏蔽命中：过期期间命中行保留着，但规则可能已经改过
+        for (const itemId of ids) resyncBlockedForItem(itemId);
         break;
       default:
         return c.json({ error: "unsupported action" }, 400);
@@ -1124,6 +1129,19 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     void rebuildRegexBlocked()
       .then((result) => console.log(`[blocklist] ${reason}后重建命中 ${result.blocked}/${result.scanned} 条，用时 ${result.tookMs}ms`))
       .catch((err) => console.error(`[blocklist] ${reason}后重建失败，沿用旧集合:`, err instanceof Error ? err.message : String(err)));
+  };
+  /** 单个条目状态变化（恢复 active）后重判一次屏蔽命中，避免「过期时删了行 → 恢复后漏拦」。 */
+  const resyncBlockedForItem = (itemId: number) => {
+    const row = get<{ id: number; source_id: string; title: string; summary: string | null }>(
+      "SELECT id, source_id, title, summary FROM items WHERE id = ?",
+      itemId,
+    );
+    if (!row) return;
+    try {
+      syncBlockedForItems([row]);
+    } catch (err) {
+      console.error("[blocklist] 状态变更后重判失败:", err instanceof Error ? err.message : String(err));
+    }
   };
   app.get("/api/block-rules", (c) => {
     return c.json({ ...blockRuleStats(), blockedItems: blockedItemCount(), rebuilding: blockRebuildInFlight() });
@@ -1781,8 +1799,8 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
 
   app.get("/api/digests/:date", (c) => {
     const date = c.req.param("date");
-    const row = get<{ date: string; item_ids: string; payload: string; created_at: string; pushed_at: string | null }>(
-      "SELECT date, item_ids, payload, created_at, pushed_at FROM digests WHERE date = ?",
+    const row = get<{ date: string; item_ids: string; payload: string; created_at: string; pushed_at: string | null; kind: string | null }>(
+      "SELECT date, item_ids, payload, created_at, pushed_at, kind FROM digests WHERE date = ?",
       date,
     );
     if (!row) return c.json({ error: "not found" }, 404);
@@ -1819,6 +1837,30 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
       : [];
     const orderMap = new Map(ids.map((id, i) => [id, i]));
     const items = [...rawItems].sort((a, b) => (orderMap.get(a.id) ?? 9999) - (orderMap.get(b.id) ?? 9999));
+    // 游客看到的是收紧后的条目集：正文要按这批条目重新拼，不能沿用生成时固化的那份
+    // （那份含当时的全部标题，等于把隐藏分类的标题从 text 里漏出去）。
+    if (guestHidden) {
+      text = formatDigestText(
+        items.map((r) => ({
+          id: r.id,
+          source_id: r.source_id,
+          title: r.title,
+          url: r.url,
+          category: r.category,
+          kind: r.kind,
+          score: r.score,
+          expires_at: r.expires_at,
+          published_at: r.published_at,
+          price: r.price,
+          is_free: r.is_free,
+          obtain: r.obtain,
+          ai: r.ai,
+          codes: r.codes,
+        })),
+        row.kind,
+        row.date,
+      );
+    }
     const subKeywords =
       id.siteMode === "public" && id.user
         ? loadUserSubscriptions(id.user.id)

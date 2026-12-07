@@ -723,8 +723,9 @@ let schedulerStarted = false;
 /** 防止定时器与手动「立即发送」并发跑两遍，把同一批发两次。 */
 let flushing = false;
 
+/** 队列长度以库为准：内存那份只是本次进程里的副本，跨进程写入的待发行也必须算进来。 */
 export function queueSize(): number {
-  return queue.length;
+  return pushPendingStats().pending;
 }
 
 /**
@@ -798,6 +799,44 @@ export function restorePending(): { restored: number; givenUp: number } {
   return { restored, givenUp };
 }
 
+/**
+ * 从库里「认领」一批待发条目。
+ *
+ * 关键：出队必须读库，不能只信启动时读进内存的那一份——否则进程 A 入库、进程 B 启动后
+ * （或本进程关掉推送再打开）内存里没有这些行，`queue.splice()` 永远是空，实际一条都发不出去。
+ */
+function claimPending(limit: number): QueueItem[] {
+  if (limit <= 0) return [];
+  const rows = all<{ item_id: number; source_id: string; payload: string; attempts: number }>(
+    "SELECT item_id, source_id, payload, attempts FROM push_pending WHERE attempts < ? ORDER BY id ASC LIMIT ?",
+    MAX_SEND_ATTEMPTS,
+    limit,
+  );
+  const claimed: QueueItem[] = [];
+  for (const row of rows) {
+    try {
+      const parsed = JSON.parse(row.payload) as { item?: FreshItem; subHits?: string[]; route?: PushRoute | null; reason?: string };
+      if (!parsed?.item) throw new Error("payload 缺少 item");
+      claimed.push({
+        id: row.item_id,
+        sourceId: row.source_id,
+        item: parsed.item,
+        subHits: parsed.subHits,
+        route: parsed.route ?? null,
+        reason: parsed.reason,
+      });
+    } catch (err) {
+      console.error(`[push] push_pending 第 ${row.item_id} 条 payload 损坏，已删除:`, err instanceof Error ? err.message : String(err));
+      removePending([row.item_id]);
+    }
+  }
+  if (claimed.length) {
+    // 内存里同步摘掉，防止同一批在别的路径上再被选中
+    const ids = new Set(claimed.map((entry) => entry.id));
+    queue = queue.filter((entry) => !ids.has(entry.id));
+  }
+  return claimed;
+}
 /** 队列与库里的待发/放弃数量（面板/排查用）。 */
 export function pushPendingStats(): { pending: number; givenUp: number } {
   const pending = get<{ n: number }>("SELECT COUNT(*) AS n FROM push_pending WHERE attempts < ?", MAX_SEND_ATTEMPTS)?.n ?? 0;
@@ -1103,7 +1142,7 @@ published_at: string | null;
  * ------------------------------------------------------------------ */
 
 export async function flushBatch(force = false): Promise<number> {
-  if (!queue.length) return 0;
+  if (!queue.length && pushPendingStats().pending === 0) return 0;
   // 定时器与手动「立即发送」可能同时触发：同一时刻只允许一个 flush，否则同一批会被发两次
   if (flushing) return 0;
   flushing = true;
@@ -1115,7 +1154,7 @@ export async function flushBatch(force = false): Promise<number> {
 }
 
 async function flushBatchInner(force: boolean): Promise<number> {
-  if (!queue.length) return 0;
+  if (!queue.length && pushPendingStats().pending === 0) return 0;
   const s = getPushSettings();
   if (!s.enabled || !pushEnabled) return 0;
   if (!force && isQuietNow(s)) return 0;
@@ -1123,7 +1162,8 @@ async function flushBatchInner(force: boolean): Promise<number> {
   const budget = Math.max(0, s.maxPerHour - pushedLastHour());
   if (!budget) return 0;
 
-  const rawTake = queue.splice(0, Math.min(s.maxPerBatch, budget));
+  // 从库里认领（不是从内存数组里 splice）：跨进程入库 / 关掉再打开推送时，内存那份可能是空的
+  const rawTake = claimPending(Math.min(s.maxPerBatch, budget));
   if (!rawTake.length) return 0;
 
   // 二次回查 DB，避免「队列等待期间被用户关闭 / 加了屏蔽词 / 后台 AI 判非福利」仍然发出去
@@ -1336,7 +1376,7 @@ export function pushStats() {
     pushedLast24h:
       get<{ n: number }>("SELECT COUNT(*) AS n FROM items WHERE pushed_at IS NOT NULL AND pushed_at >= ?", day)?.n ?? 0,
     totalPushed: get<{ n: number }>("SELECT COUNT(*) AS n FROM items WHERE pushed_at IS NOT NULL")?.n ?? 0,
-    queued: queue.length,
+    queued: queueSize(),
     lastHourLogs: get<{ n: number }>("SELECT COUNT(*) AS n FROM push_log WHERE created_at >= ?", since)?.n ?? 0,
     failures: get<{ n: number }>("SELECT COUNT(*) AS n FROM push_log WHERE ok = 0 AND created_at >= ?", day)?.n ?? 0,
   };
@@ -1512,7 +1552,7 @@ published_at: string | null;
   return {
     instant,
     batch,
-    queued: queue.length,
+    queued: queueSize(),
     scanned: rows.length,
     matched,
     instantTotal,

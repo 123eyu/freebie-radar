@@ -637,8 +637,12 @@ function persist(
   let inserted = 0;
   const fresh: FreshItem[] = [];
   let skipped = 0;
-  /** 本次新插入的条目（给 blocked_items 做增量匹配用） */
-  const insertedRows: { id: number; source_id: string; title: string; summary: string | null }[] = [];
+  /**
+   * 本次新增或更新过的条目（给 blocked_items 做增量匹配用）。
+   * 重复采集时标题/摘要可能变、status 也可能在 active/expired 之间翻转，
+   * 不复算就会出现「该拦的没拦、不该拦的继续拦」和「恢复 active 后漏拦」。
+   */
+  const touchedRows: { id: number; source_id: string; title: string; summary: string | null }[] = [];
   const now = new Date().toISOString();
   const staleCutoffMs = Date.now() - Math.max(getRetention().keptDays, 7) * 86_400_000;
   const srcHints = getSourceHints(sourceId);
@@ -834,6 +838,8 @@ const scoreCtx = {
           status,
           existing.id,
         );
+        // 更新路径也要重算屏蔽命中：标题/摘要可能变了，status 也可能在 active/expired 之间翻转
+        touchedRows.push({ id: existing.id, source_id: sourceId, title: e.title, summary: e.summary ?? null });
         skipped += 1;
         continue;
       }
@@ -879,7 +885,7 @@ const scoreCtx = {
           now,
         );
         inserted += 1;
-        insertedRows.push({
+        touchedRows.push({
           id: Number(res.lastInsertRowid),
           source_id: sourceId,
           title: e.title,
@@ -915,10 +921,11 @@ canonicalId: null,
   });
 
   // 写入侧增量匹配正则屏蔽规则（O(条目数 × 规则数)），命中结果落 blocked_items。
-  // 列表查询只读这张表，所以这里不做的话新条目要等到下一次全量重建才会被屏蔽。
-  if (insertedRows.length) {
+  // 新增与**更新**都要复算：重复采集时标题/摘要会变、status 会在 active/expired 之间翻转，
+  // 列表查询只读这张表，不复算就会出现「该拦的没拦」和「恢复 active 后漏拦」。
+  if (touchedRows.length) {
     try {
-      syncBlockedForItems(insertedRows);
+      syncBlockedForItems(touchedRows);
     } catch (err) {
       // 屏蔽结果写失败不能影响入库：宁可少屏蔽一条，也不能丢数据
       console.error("[blocklist] 写入屏蔽结果失败:", err instanceof Error ? err.message : String(err));

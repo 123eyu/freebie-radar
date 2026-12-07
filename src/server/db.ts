@@ -518,13 +518,13 @@ const MIGRATIONS: string[] = [
   END;
   `,
 
-  /* v??：按「有效时间」排序的复合索引 —— 列表默认按 COALESCE(published_at, first_seen_at) DESC 排，
+  /* v32：按「有效时间」排序的复合索引 —— 列表默认按 COALESCE(published_at, first_seen_at) DESC 排，
      旧索引都带 score，SQLite 只能走 status 前缀再建 TEMP B-TREE 排全表 1.6 万行（单次 4-7 秒）。 */
   `
   CREATE INDEX IF NOT EXISTS idx_items_status_time
     ON items(status, COALESCE(published_at, first_seen_at) DESC);
   `,
-  /* v32：外部检索源 —— 只读外部 API，结果永不落 items；配一张短缓存表省掉重复外呼 */
+  /* v33：外部检索源 —— 只读外部 API，结果永不落 items；配一张短缓存表省掉重复外呼 */
   `
   CREATE TABLE IF NOT EXISTS external_providers (
     id         TEXT PRIMARY KEY,
@@ -552,7 +552,7 @@ const MIGRATIONS: string[] = [
   INSERT OR IGNORE INTO external_providers (id, label, builtin, enabled, config, sort, created_at)
     VALUES ('searxng', 'SearXNG · 网页搜索', 1, 0, '{"baseUrl":"","categories":""}', 30, strftime('%Y-%m-%dT%H:%M:%fZ','now'));
   `,
-  /* v33：记住每个采集源上次套用的是哪一版种子（指纹）。
+  /* v34：记住每个采集源上次套用的是哪一版种子（指纹）。
      种子变了才覆盖 config / interval_sec，没变就不动管理员的调整；name 一律不覆盖。
      用独立表而不是给 sources 加列：`CREATE TABLE IF NOT EXISTS` 天然幂等，
      老库重跑迁移（测试里会用 PRAGMA user_version 回拨来模拟）不会撞 duplicate column。 */
@@ -563,7 +563,7 @@ const MIGRATIONS: string[] = [
     updated_at TEXT NOT NULL
   );
   `,
-  /* v34：正则屏蔽的命中结果持久化。
+  /* v35：正则屏蔽的命中结果持久化。
      正则没法下推成 SQL，以前每次列表请求拉全表 5000+ 行跑 JS 正则（5-6 秒），
      只要插入一条 active 条目缓存就失效重算。现在把命中落到这张表，查询退化为 NOT IN 子查询。
      item_id 外键 ON DELETE CASCADE：getDb() 每连接都开 PRAGMA foreign_keys=ON，
@@ -576,7 +576,7 @@ const MIGRATIONS: string[] = [
   );
   CREATE INDEX IF NOT EXISTS idx_blocked_items_rule ON blocked_items(rule_id);
   `,
-  /* v35：攒批推送队列落库。
+  /* v36：攒批推送队列落库。
      以前 queue 是纯内存数组 + slice(-200)：进程重启丢队列，超限静默截断。
      一条元素 = 一个条目（enqueue 按 item_id 去重，全局广播），所以 item_id 唯一即可；
      面向单个用户的投递走 user_push_deliveries，不在这张表。
@@ -666,47 +666,55 @@ export function run(sql: string, ...params: SqlValue[]) {
   return getDb().prepare(sql).run(...params);
 }
 
-/** 事务嵌套深度：已经在事务里时再调用 tx() 只是复用外层（SQLite 不支持 BEGIN 嵌套，会直接报错）。 */
+/**
+ * 事务嵌套深度：SQLite 不支持 `BEGIN` 嵌套（会直接报 "cannot start a transaction within a transaction"），
+ * 所以内层用 SAVEPOINT 实现真正的嵌套语义（见 transaction()）。
+ */
 let txDepth = 0;
 
 /**
- * 写事务：BEGIN IMMEDIATE 先拿写锁再读，邀请码核销这类「读-判-写」必须用它，
- * 否则两个并发请求会同时读到 used_count 还没满而超发。
+ * 真正的事务实现：外层 BEGIN / COMMIT / ROLLBACK，内层 SAVEPOINT / RELEASE / ROLLBACK TO。
  *
- * 可重入：内层调用不新开事务，由最外层统一提交/回滚。这样「按批开事务」的库函数
- * 被某个已经包了事务的调用方复用也不会炸（以前会 `cannot start a transaction within a transaction`）。
+ * 之前内层只是 `return fn()`：内层抛错时它的写入留在外层事务里，如果外层 catch 住了这个错继续往下写，
+ * 提交后就是「内层的半写被一起提交」——内层写入消失（没回滚也没完成）而外层后续写入可见，这正是最坏的形态。
+ * 用 SAVEPOINT 后内层失败只回滚内层，外层要么继续（内层写入确实全部撤销），要么整体回滚，不会出现半写。
  */
-export function txImmediate<T>(fn: () => T): T {
-  if (txDepth > 0) return fn();
+function transaction<T>(begin: "BEGIN" | "BEGIN IMMEDIATE", fn: () => T): T {
   const conn = getDb();
-  conn.exec("BEGIN IMMEDIATE");
+  const depth = txDepth;
+  const savepoint = `sp_${depth}`;
+  if (depth === 0) conn.exec(begin);
+  else conn.exec(`SAVEPOINT ${savepoint}`);
   txDepth += 1;
   try {
     const out = fn();
-    conn.exec("COMMIT");
+    if (depth === 0) conn.exec("COMMIT");
+    else conn.exec(`RELEASE ${savepoint}`);
     return out;
   } catch (err) {
-    conn.exec("ROLLBACK");
+    if (depth === 0) {
+      conn.exec("ROLLBACK");
+    } else {
+      // 只回滚内层的写入，然后释放这个 savepoint（外层还能继续，也能整体回滚）
+      conn.exec(`ROLLBACK TO ${savepoint}`);
+      conn.exec(`RELEASE ${savepoint}`);
+    }
     throw err;
   } finally {
     txDepth -= 1;
   }
 }
 
+/**
+ * 写事务：BEGIN IMMEDIATE 先拿写锁再读，邀请码核销这类「读-判-写」必须用它，
+ * 否则两个并发请求会同时读到 used_count 还没满而超发。
+ *
+ * 可重入：内层用 SAVEPOINT，失败只回滚内层（见 transaction() 的说明）。
+ */
+export function txImmediate<T>(fn: () => T): T {
+  return transaction("BEGIN IMMEDIATE", fn);
+}
+
 export function tx<T>(fn: () => T): T {
-  // 已经在事务里：复用外层，不新开 BEGIN（否则 SQLite 直接报 "cannot start a transaction within a transaction"）
-  if (txDepth > 0) return fn();
-  const conn = getDb();
-  conn.exec("BEGIN");
-  txDepth += 1;
-  try {
-    const out = fn();
-    conn.exec("COMMIT");
-    return out;
-  } catch (err) {
-    conn.exec("ROLLBACK");
-    throw err;
-  } finally {
-    txDepth -= 1;
-  }
+  return transaction("BEGIN", fn);
 }

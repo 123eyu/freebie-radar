@@ -161,6 +161,19 @@ export function formatDigest(items: DigestItem[], date = new Date()): string {
 }
 
 
+/**
+ * 按「当前可见的条目」重新生成日报/周报正文。
+ *
+ * 落库的 `payload.text` 是生成那一刻固化的，里面含当时的全部条目标题；公开站里隐藏分类
+ * （版权敏感的网盘/网课）必须对游客一起隐掉，否则 `items` 数组过滤了、正文还漏。
+ * 只在确实需要收紧的请求里调用（游客 + 公开站 + 配置了隐藏分类），登录用户与自建站沿用原文。
+ */
+export function formatDigestText(items: DigestItem[], kind: string | null, dateKey: string): string {
+  const dayIso = dateKey.slice(0, 10);
+  const when = new Date(dayIso + "T12:00:00");
+  const safe = Number.isNaN(when.getTime()) ? new Date() : when;
+  return kind === "weekly" ? formatWeekly(items, safe) : formatDigest(items, safe);
+}
 export type DailyResult = { date: string; count: number; text: string; pushed: boolean; skippedReason?: string };
 
 export async function runDaily(options: { dryRun?: boolean; date?: Date; log?: (m: string) => void } = {}): Promise<DailyResult> {

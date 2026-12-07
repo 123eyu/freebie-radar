@@ -106,13 +106,18 @@ function markSignature(signature: string, blocked: number, scanned: number): voi
 export type RebuildResult = { scanned: number; blocked: number; tookMs: number; skipped?: boolean };
 
 /** 正在重建时置位，避免两次重建叠在一起（管理面板连续点两下）。 */
-let rebuildInFlight: Promise<RebuildResult> | null = null;
+/** 正在重建时置位，避免两次重建叠在一起（管理面板连续点两下）。 */
+let rebuildActive = false;
+/** 重建期间又有新的重建请求（例如连着保存两条规则）：本轮结束后必须再跑一轮，用最新的规则集合。 */
+let rebuildQueued = false;
+/** 等待「一轮包含了自己这次请求」的重建结果的调用方。 */
+let rebuildWaiters: { resolve: (result: RebuildResult) => void; reject: (err: unknown) => void }[] = [];
 /** 全表重建的次数与最近一次的扫描条数：验收「插入条目不触发全表重算」就是看这个计数不动。 */
 let rebuildCount = 0;
 let lastScanScanned = 0;
 
 export function blockRebuildInFlight(): boolean {
-  return rebuildInFlight !== null;
+  return rebuildActive;
 }
 
 export function blockRebuildStats(): { rebuilds: number; lastScanned: number } {
@@ -125,62 +130,95 @@ export function blockRebuildStats(): { rebuilds: number; lastScanned: number } {
  * 顺序很重要（协调者要求）：先把命中集合**在内存里**分批算完，再一次性事务替换；
  * 绝不「先 DELETE 再算」——计算期间旧集合必须继续可用，失败时也必须原样保留（否则等于全放行）。
  */
-export async function rebuildRegexBlocked(): Promise<RebuildResult> {
-  if (rebuildInFlight) return rebuildInFlight;
-  rebuildInFlight = (async (): Promise<RebuildResult> => {
-    const started = Date.now();
-    const rules = loadRegexRules();
-    const signature = regexRuleSignature(rules);
-    rebuildCount += 1;
-    const matchers = compiledRegexRules(rules);
-    // 命中集合（id → 命中的第一条规则 id），全部在内存里攒好再一次性落库
-    const matched: { id: number; ruleId: number }[] = [];
-    let scanned = 0;
-    try {
-      // 分批扫描：每批之间让出事件循环，5-6 秒的重算不再独占 CPU
-      let afterId = 0;
-      for (;;) {
-        const batch = all<BlockedCandidate>(
-          "SELECT id, source_id, title, summary FROM items WHERE status = 'active' AND id > ? ORDER BY id LIMIT ?",
-          afterId,
-          BLOCK_SCAN_BATCH,
-        );
-        for (const row of batch) {
-          scanned += 1;
-          const ruleId = matchRegexRule(row, matchers);
-          if (ruleId !== null) matched.push({ id: row.id, ruleId });
-        }
-        if (batch.length < BLOCK_SCAN_BATCH) break;
-        afterId = batch[batch.length - 1]!.id;
-        await new Promise((resolve) => setImmediate(resolve));
-      }
-
-      // 短事务整体替换：只覆盖写，不覆盖上面的扫描（不会长时间持有写锁）
-      const now = new Date().toISOString();
-      tx(() => {
-        run("DELETE FROM blocked_items");
-        for (const item of matched) {
-          run(
-            "INSERT OR REPLACE INTO blocked_items (item_id, rule_id, matched_at) VALUES (?, ?, ?)",
-            item.id,
-            String(item.ruleId),
-            now,
-          );
-        }
-      });
-      lastScanScanned = scanned;
-      markSignature(signature, matched.length, scanned);
-      return { scanned, blocked: matched.length, tookMs: Date.now() - started };
-    } catch (err) {
-      // 失败不碰表：旧集合原样保留（宁可少屏蔽新条目，也不能变成「空集合＝全放行」）
-      throw err;
+export function rebuildRegexBlocked(): Promise<RebuildResult> {
+  return new Promise<RebuildResult>((resolve, reject) => {
+    rebuildWaiters.push({ resolve, reject });
+    // 已有重建在跑：只置脏标记，让它跑完这一轮后用**最新规则集合**再跑一轮；
+    // 直接复用旧 Promise 会把「这一轮用的是旧规则快照」的结果当成新规则的结果（502 行连存两条规则只有首条生效的根因）。
+    if (rebuildActive) {
+      rebuildQueued = true;
+      return;
     }
-  })();
+    void drainRebuilds();
+  });
+}
+
+/** 串行执行重建，直到没有新的请求排队（每轮重新读一次「当前启用的全部规则」）。 */
+async function drainRebuilds(): Promise<void> {
+  rebuildActive = true;
+  let last: RebuildResult | null = null;
+  let failure: unknown = null;
   try {
-    return await rebuildInFlight;
+    do {
+      rebuildQueued = false;
+      try {
+        last = await runRebuildPass();
+        failure = null;
+      } catch (err) {
+        // 失败就不再自动重跑：把错误交给所有等待方，旧集合保持原样
+        failure = err;
+        break;
+      }
+    } while (rebuildQueued);
   } finally {
-    rebuildInFlight = null;
+    rebuildActive = false;
+    const waiters = rebuildWaiters;
+    rebuildWaiters = [];
+    for (const waiter of waiters) {
+      if (failure !== null) waiter.reject(failure);
+      else if (last) waiter.resolve(last);
+      else waiter.reject(new Error("重建结束但没有结果"));
+    }
   }
+}
+
+async function runRebuildPass(): Promise<RebuildResult> {
+  const started = Date.now();
+  const rules = loadRegexRules();
+  const signature = regexRuleSignature(rules);
+  rebuildCount += 1;
+  const matchers = compiledRegexRules(rules);
+  // 命中集合（id → 命中的第一条规则 id），全部在内存里攒好再一次性落库
+  const matched: { id: number; ruleId: number }[] = [];
+  let scanned = 0;
+  // 分批扫描：每批之间让出事件循环，5-6 秒的重算不再独占 CPU。
+  // 扫**全部**条目（不只 status='active'）：条目过期/被关闭时命中行要保留，重新激活时不用再判一次
+  // （否则「expired 时删掉 → 恢复 active 时没行」就会漏拦，正是 P2 报的那条）。
+  let afterId = 0;
+  for (;;) {
+    const batch = all<BlockedCandidate>(
+      "SELECT id, source_id, title, summary FROM items WHERE id > ? ORDER BY id LIMIT ?",
+      afterId,
+      BLOCK_SCAN_BATCH,
+    );
+    for (const row of batch) {
+      scanned += 1;
+      const ruleId = matchRegexRule(row, matchers);
+      if (ruleId !== null) matched.push({ id: row.id, ruleId });
+    }
+    if (batch.length < BLOCK_SCAN_BATCH) break;
+    afterId = batch[batch.length - 1]!.id;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+
+  // 短事务整体替换：只覆盖写，不覆盖上面的扫描（不会长时间持有写锁）。
+  // 指纹和换表在同一个事务里：要么都生效，要么都不生效——否则指纹先写成功、
+  // 换表失败，下次启动会认为「已经回填过」而不再重跑，命中集合就永久停在旧规则上。
+  const now = new Date().toISOString();
+  tx(() => {
+    run("DELETE FROM blocked_items");
+    for (const item of matched) {
+      run(
+        "INSERT OR REPLACE INTO blocked_items (item_id, rule_id, matched_at) VALUES (?, ?, ?)",
+        item.id,
+        String(item.ruleId),
+        now,
+      );
+    }
+    markSignature(signature, matched.length, scanned);
+  });
+  lastScanScanned = scanned;
+  return { scanned, blocked: matched.length, tookMs: Date.now() - started };
 }
 
 

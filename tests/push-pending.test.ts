@@ -94,9 +94,9 @@ test("重启后未发送项仍在（清空内存队列再恢复）", () => {
   push.enqueue([entry(11), entry(12)]);
   assert.equal(push.queueSize(), 2);
 
-  // 模拟进程重启：内存丢了，表还在
+  // 模拟进程重启：内存丢了，表还在。queueSize 现在以库为准，所以仍然是 2
   push.resetPushQueueForTests();
-  assert.equal(push.queueSize(), 0);
+  assert.equal(push.queueSize(), 2, "队列长度以库为准，不会因为内存丢失而显示 0");
 
   const { restored, givenUp } = push.restorePending();
   assert.equal(restored, 2);
@@ -106,6 +106,37 @@ test("重启后未发送项仍在（清空内存队列再恢复）", () => {
   // 恢复的内容完整（payload 里有 item 标题），不会恢复成空壳
   const rows = db.all<{ payload: string }>("SELECT payload FROM push_pending ORDER BY item_id");
   assert.match(rows[0]!.payload, /推送条目 11/);
+});
+
+test("跨进程入库：内存里没有这份数据也能发出去（出队从库里认领）", async () => {
+  // 模拟进程 A 直接往表里写了一条（本进程内存队列里根本没有它）
+  insertItem(41);
+  db.run(
+    "INSERT INTO push_pending (item_id, source_id, payload, attempts, created_at) VALUES (?, ?, ?, 0, ?)",
+    41,
+    "rss-nodeseek",
+    JSON.stringify({ item: entry(41).item, subHits: [], route: null, reason: "跨进程" }),
+    stamp,
+  );
+  push.resetPushQueueForTests();
+
+  const originalFetch = globalThis.fetch;
+  let sends = 0;
+  globalThis.fetch = (async () => {
+    sends += 1;
+    return new Response(JSON.stringify({ ok: true }), { headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  const originalLog = console.log;
+  console.log = () => undefined;
+  try {
+    const sent = await push.flushBatch(true);
+    assert.equal(sent, 1, "跨进程写入的待发行必须能发出去");
+    assert.equal(sends, 1);
+    assert.deepEqual(pendingRows(), [], "发完删行");
+  } finally {
+    globalThis.fetch = originalFetch;
+    console.log = originalLog;
+  }
 });
 
 test("超过上限时删最旧并打日志（含丢弃条数与原因），不再静默截断", () => {

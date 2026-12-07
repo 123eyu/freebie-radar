@@ -3,11 +3,26 @@
 
 ## 未发布
 
+### 修复：终审 4 条阻塞项与日报正文口径
+
+- **事务嵌套改成真 SAVEPOINT**（`db.ts`）：内层 `tx()` 以前只是 `return fn()`，内层抛错时它的写入留在外层，
+  外层若 catch 住继续写，提交后就是「内层的半写也被提交」。现在内层开 `SAVEPOINT`、失败 `ROLLBACK TO` 只回滚内层，
+  外层要么继续（内层确实全撤销），要么整体回滚
+- **屏蔽结果跟着条目生命周期走**：重复采集改标题/摘要、status 在 active/expired 之间翻转都会重算命中；
+  重建改为扫**全部**条目（不再只扫 active），因此条目过期时命中行保留、恢复 active 不会漏拦，恢复接口也会对该条目重判一次
+- **批量改规则不再漏规则**：重建期间再次请求会排队，跑完这一轮后用**最新规则集合**再跑一轮
+  （以前直接复用第一轮的 Promise，502 行连存两条规则只有首条生效）；指纹写入与换表放进同一个事务
+- **推送出队改成从库里认领**（`push_pending`）：不再只信启动时读进内存的那一份，跨进程入库 / 关掉再打开推送后能正常发出
+- **日报正文按游客可见条目重新生成**：`items` 数组过滤了但固化的 `text` 里仍有隐藏分类标题，现在游客版正文按可见条目重拼，
+  登录用户与自建站仍看完整版
+- 勘误：迁移编号修正为 v32（时间索引）/ v33（外部检索源）/ v34（`source_seed_versions`）/ v35（`blocked_items`）/ v36（`push_pending`）；
+  文档里误写的 `sources.seed_hash` 更正为独立表 `source_seed_versions`
+
 ### 修复：攒批推送队列落库，重启不丢、超限有日志
 
 - 攒批队列以前是纯内存数组 + `slice(-200)`：**进程重启即丢**（用户收不到已经承诺的推送），
   超过 200 条静默截断、连一条日志都没有
-- 新增迁移 v35 `push_pending(item_id UNIQUE, source_id, payload, attempts, last_error, created_at)`：
+- 新增迁移 v36 `push_pending(item_id UNIQUE, source_id, payload, attempts, last_error, created_at)`：
   入队即落库（`INSERT OR IGNORE`，同一条目天然不重复），启动时 `restorePending()` 把未发送项读回内存队列再排定时器
 - 超限（200 条）改为**丢最旧的并 `console.warn`**，日志写明丢弃条数与原因（攒批窗口内消化不完，可调大 maxPerBatch/maxPerHour）
 - 发送失败累计 `attempts` 并记 `last_error`；达到 8 次后不再回队、也不再恢复（保留行供排查），避免无限重试打爆下游
@@ -19,7 +34,7 @@
 - 正则规则没法下推成 SQL，以前在列表请求里拉 `status='active'` 全表逐条跑 JS 正则，
   缓存键是「规则签名 + active 条数 + maxId」——**插入任意一条条目就让缓存失效**，下一次列表请求重算一遍
   （linux.do 每 90 秒采一次，等于列表周期性付这笔钱）
-- 新增迁移 v34 `blocked_items(item_id PRIMARY KEY → items ON DELETE CASCADE, rule_id, matched_at)`：
+- 新增迁移 v35 `blocked_items(item_id PRIMARY KEY → items ON DELETE CASCADE, rule_id, matched_at)`：
   正则命中预先落表，`buildItemsQuery` 退化为 `id NOT IN (SELECT item_id FROM blocked_items)`，请求里不再有任何 JS 扫描
 - 写入侧：`persist()` 对本次新插入的条目匹配一次（O(条目数 × 规则数)），命中立刻落表——**新条目马上被屏蔽，不靠阈值**
 - 规则侧：屏蔽规则的新增 / 启停 / 删除与预设导入后，后台重建一次（500 行一批、批间让出事件循环），
@@ -67,9 +82,9 @@
 
 - `ensureSources()` 的冲突更新不再写 `name`：管理员在面板上改的名字不会被下一次采集（≤90s）静默改回。
   `kind` 仍按 `SEEDS` 同步（面板没有编辑入口，是种子所有权字段），`enabled` 仍不覆盖
-- 新增迁移 v33：`sources.seed_hash` 记住「上次套用的是哪一版种子」（`kind + config + intervalSec` 的指纹）。
+- 新增迁移 v34：`source_seed_versions(source_id, hash, updated_at)` 记住「上次套用的是哪一版种子」（`kind + config + intervalSec` 的指纹）。
   种子变了才覆盖 `config` / `interval_sec`；种子没变就不动管理员的调整。
-  老库（`seed_hash` 为 NULL）首轮只回填指纹、不改配置
+  老库（表里没有这一行）首轮只回填指纹、不改配置
 - 那 9 条精确字符串匹配的老库补丁保留并标注 `deprecated`：只服务「迁移前配置仍是某版旧默认值」的库，
   新增/修改默认配置请直接改 `SEEDS`
 - `seed_hash` 是内部账本，`/api/sources` 不返回
