@@ -608,6 +608,16 @@ const MIGRATIONS: string[] = [
     claimed_by TEXT NOT NULL
   );
   `,
+  /* v38：runs 的清理条件是 `started_at < ?`（retention.ts 的 deleteSliced），
+     而已有的 idx_runs_source 是 (source_id, started_at DESC)——首列不是 started_at，
+     这个条件用不上它，每 500 行一片都会退化成一次全表扫描；驱动是同步的（node:sqlite 的 DatabaseSync），
+     整轮清理会一直占着事件循环。
+     为什么必须新开一条迁移、不能只补进 v1 的建表脚本：migrate() 只执行
+     `current <= v < MIGRATIONS.length` 的那几段，老库的 PRAGMA user_version 已经是 37，
+     v1 那段不会再跑——只写在 v1 里，现网的老库永远拿不到这个索引。 */
+  `
+  CREATE INDEX IF NOT EXISTS idx_runs_started ON runs(started_at);
+  `,
 ];
 
 export function dbPath(): string {

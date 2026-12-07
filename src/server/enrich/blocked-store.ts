@@ -315,3 +315,15 @@ export async function ensureBlockedItemsBackfill(): Promise<RebuildResult | null
   if (storedSignature() === signature) return null;
   return rebuildRegexBlocked();
 }
+
+/**
+ * 启动时这一次回填要不要「先等它跑完再开始接请求」。
+ *
+ * `blocked_items` 是空表（老库刚迁到 v35 / 新库首启）时，回填这几秒里正则规则对所有条目放行——
+ * ensureBlockedItemsBackfill 注释里「沿用表里旧集合」只在已有集合时成立。
+ * 已经有一份可用集合、只是规则指纹变了时不必等：旧集合继续过滤，后台跑完再整体替换。
+ * 没有正则规则时也不用等：空表就是正确状态，重建是零操作。
+ */
+export function blocklistBackfillNeedsAwait(): boolean {
+  return loadRegexRules().length > 0 && blockedItemCount() === 0;
+}

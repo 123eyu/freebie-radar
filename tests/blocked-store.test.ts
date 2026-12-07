@@ -23,6 +23,7 @@ const { registerApi } = await import("../src/server/routes.ts");
 const { ensureSources, ingestItems } = await import("../src/server/collectors/index.ts");
 const { matchBlockRules, loadActiveBlockRules } = await import("../src/server/enrich/blocklist.ts");
 const {
+  blocklistBackfillNeedsAwait,
   blockRebuildStats,
   ensureBlockedItemsBackfill,
   rebuildRegexBlocked,
@@ -572,4 +573,24 @@ test("超过轮数上限时，等这一轮的调用方拿到的结果带 incompl
     console.warn = originalWarn;
   }
   assert.ok(capped, "达到轮数上限时，至少有一个调用方拿到 incomplete=true（以前一律静默成功）");
+});
+
+test("启动时要不要等回填：空表 + 有正则规则才等，其余放后台", async () => {
+  db.run("DELETE FROM blocked_items");
+  db.run("DELETE FROM block_rules");
+  db.run("DELETE FROM items");
+  db.run("DELETE FROM settings WHERE key = 'blocklist_regex_backfill'");
+
+  // 没有正则规则：空表就是正确状态，重建是零操作，不值得为此拖慢启动
+  assert.equal(blocklistBackfillNeedsAwait(), false, "没有正则规则时不该阻塞启动");
+
+  db.run("INSERT INTO block_rules(pattern, mode, scope, enabled, created_at) VALUES(?, 'regex', 'all', 1, ?)", REGEX_MARKER, stamp);
+  insertItem(1, `违规 ${REGEX_MARKER} 名额`, "拼车");
+  // 老库刚迁到 v35 就是这个状态：表是空的，回填前正则规则对所有条目放行
+  assert.equal(blocklistBackfillNeedsAwait(), true, "空表 + 有正则规则：必须先 await 回填再 listen");
+
+  await ensureBlockedItemsBackfill();
+  assert.deepEqual(blockedIds(), [1], "回填后命中落表");
+  // 有一份可用集合之后，指纹再变（例如管理员改了规则）也只需后台重建，旧集合继续过滤
+  assert.equal(blocklistBackfillNeedsAwait(), false, "已有集合时不该阻塞启动");
 });
