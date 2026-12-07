@@ -3,6 +3,104 @@
 
 ## 未发布
 
+### 加固：AI 出站地址校验补上 DNS pinning，回落路径与请求体收口
+
+第二轮复审列为「非阻断」的几项，这一轮补完：
+
+- **探测与连通测试的 DNS rebinding 缺口**：原来 `validateTarget` 只解析一次就把域名
+  交给 `fetch`，第二次解析完全独立，控制一个「先回公网、后回 127.0.0.1」的域名即可穿过。
+  现在校验返回解析到的地址，并用 undici `Agent` 的 `lookup` 回调把 socket 钉在这个 IP 上
+  （与 `webhook.ts` 同一手法）。注意必须用包内 `undici` 的 `fetch`：与内置 fetch 混用会抛
+  `InvalidArgumentError: invalid onRequestStart method`
+- **404 回落的两个缺口**：回落地址改为 `new URL()` 改 `pathname` 派生（原先是字符串裁后缀，
+  存在「校验的是 A、请求的是 B」的结构性隐患），且回落前**重新过一遍地址校验**；
+  回落请求补齐 `anthropic-version` 与 `x-api-key`——原来只带 `authorization`，
+  严格的兼容网关会因此 400/404
+- **列表封顶下沉进读取循环**：原来是展开完再 `.slice(0, 500)`，4MB 的回复能先造出几万条
+  对象；现在读到 500 条就停（`data` 数组与 `models` 映射两条路径都是）
+- **AI 管理路由的请求体统一收口**：`/api/ai/test`、`/api/ai/backfill`、`/api/ai/reclassify`、
+  `/api/ai/dedup` 复用同一套判定。JSON `null`/字符串/数组一律 400，不再出现
+  「backfill 传 null 直接 500」或「test 传 `"abc"` 静默用库里配置真跑一次真实请求消耗 token」；
+  `/api/ai/models` 要求显式给出目标，空 body 也回 400
+
+测试：新增 8 条、改写 2 条（列表封顶原来只断言「不截断」，与实际相反，现在断言两条路径
+都封到 500；回落断言从「resolver 被调用两次」改成有判别力的写法）——pin 真的把连接钉到
+已核验 IP（探测与回落两条路径各一条，不注入 `fetchImpl`，靠「本地服务收到请求」判定）、
+多地址解析保留全部地址不会只钉第一条、档案往返保留代际与小写并封顶 20 行、
+连通测试拒绝内网且一个请求都不发、Responses `status=incomplete` 判失败、
+Chat 固定 `temperature: 0`。变异验证 8 处（删 `validateTarget`、探测不钉住、
+回落不钉住、回落跳过校验、回落丢 `anthropic-version`、删封顶、`models` 允许空 body、
+`pinnedFetch` 只钉第一条）**全部变红**。
+
+**测试隔离修正**：`tests/model-catalog.test.ts` 里那条档案往返用例原本在 import 之后才设
+`DATABASE_PATH=:memory:`，而 `config.ts` 在模块求值时已读走路径，实际写的是真实
+`data/radar.db`（跑一次就把 `settings.ai` 的 `profile` 清空）。已挪到 `tests/ai-review.test.ts`
+（该文件在 import 前就设好 `:memory:`）。
+
+**已知边界（如实记录）**：审核与语义去重请求用的是**已保存**的 baseUrl，走全局 `fetch`，
+没有走这套地址校验与 pinning。它是管理员显式配置的出站目标（与 `webhook` 同级），
+本轮未改；如果以后要把它也纳入，需同时处理「自建站内网端点」这个合法用法。
+
+另外修了测试在受限沙箱下的误报：`classification-evidence` 与 `security` 各有走
+`spawnSync` 子进程的端到端用例，沙箱禁止带管道的子进程时 `status` 是 `null`
+（`error.code = EPERM`），原来会把环境限制记成业务回归；现在显式 `skip` 并打印原因。
+
+### 新增：Anthropic Messages 协议、模型档案与「获取可用模型」
+
+- 协议类型加第三档 `anthropic`（`POST {baseUrl}/messages`）：系统提示词走顶层 `system`，
+  `max_tokens` 取自模型档案、缺省 4096，鉴权同时发 `x-api-key` 与 `Authorization: Bearer`
+  并带 `anthropic-version`；只取 `content[]` 里的 `type=text` 块，跳过 thinking、
+  redacted_thinking 与工具调用，`stop_reason` 为 `max_tokens`/`refusal` 时判失败
+- `AiSettings` 增加模型档案：上下文窗口、最大输出 token 数、是否支持视觉、思考档位
+  （档位名 → API 参数值），容量接受 `256K` / `1M` 这类十进制简写
+- 新增 `POST /api/ai/models` 与「获取可用模型」按钮：拿表单当前端点/协议/密钥问列表接口，
+  读得出容量就自动填进档案，读不出来回落到手填（OpenAI 兼容 `data` 数组、网关 `models` 映射、
+  Anthropic `/v1/models` 三种格式都认）
+- 新文件：`src/shared/ai-model.ts`（档案与容量读写）、`src/server/enrich/model-catalog.ts`（探测）、
+  `src/web/src/components/AiModelFields.tsx`（档案与选择器界面）
+
+### 修复：第二轮复审发现的密钥外发与破坏性回归
+
+- **`/api/ai/test` 会把已保存的 API Key 发到任意主机**：连通测试与探测都会向表单里
+  可随意填的 `baseUrl` 发请求，而「密钥打码后前端发空串」的回落逻辑会无条件补上库里
+  的 Key。实测只发 `{baseUrl, protocol, model}`、不带 Key，监听器就能收到
+  `authorization` 与 `x-api-key`。现在探测与连通测试共用 `resolveDraftKey`（只在
+  草稿填了 Key 或目标主机与已保存端点一致时才带上），且两者都会过 `assertPublicEndpoint`
+  地址校验
+- **Anthropic 代际默认值与界面/文档相反**：界面显示「不发送 thinking」、文档写「默认
+  none」，代码却 `?? "adaptive"`，4.5 系列选任何档位都会 400。改为默认 `none`
+- **Chat Completions 的 `max_tokens` 会因探测回填而被动带上**：触发条件看的是档案有没有
+  值，而点一次「获取可用模型」就会写入 `max_output_tokens`，于是 o 系列/gpt-5 这类拒收
+  `max_tokens` 的模型会 400。Chat 与 Responses 一律改为「档案填了才发」
+- `budget_tokens` 在 `max_tokens ≤ 1024` 时算出 1024，违反「必须严格小于 max_tokens」；
+  改为此时不发 thinking
+- 补上复审指出的测试缺口：SSRF 六类地址拒绝 + 域名解析到内网 + 非 http(s)/带凭据、
+  成功与回落两条路径的 500 条封顶、默认代际、budget 夹取四个边界、Chat/Responses 的
+  上限按需发送、pause_turn/tool_use。**对应用例做了 9 个变异验证，全部变红**
+- 文档：补记 Anthropic 列表 404 回落、`input_modalities`/`effort.supported_levels`
+  的读取、「留空折半」与实现的偏差、密钥回落范围扩到连通测试
+
+### 修复：验收发现的协议错误与安全口径
+
+- **Anthropic 思考参数原本发的是非法字段**：`thinking: {type:"enabled", effort:"x"}` 里的 `effort`
+  不存在于 Messages API，任何非 off 档位都会 400。改为按模型代际分别发
+  `{type:"adaptive"}+output_config.effort`（4.6+/5.x）或 `{type:"enabled", budget_tokens}`（4.5），
+  并在档案里新增「Anthropic 思考配置代际」让用户声明；`none` 代靠省略字段关闭思考（5.5+ 唯一写法）
+- **探测回填后容量输入框不刷新**：`useState` 初值只在挂载时取一次，导致界面显示旧容量、实际提交新值，
+  且用户轻改一下就把探测结果覆盖回去。改为随档案变化同步的受控输入
+- **错误提示用了不存在的 `text-danger` 类**：主题只有 `alert` 一族，探测失败在视觉上完全不可见；改用 `text-alert`/`bg-alert-subtle`
+- **思考档位会悬空或残留**：换模型后选中的档位可能已不存在（被服务端静默丢弃），`off` 档位还会保留旧写法
+  导致「关掉思考却仍在发参数」；两处都改为强制复位，并用 `disabled` 挡住重复档位
+- **工具/思考块可能被当成结论**：测试 fixture 的诱饵块原来不可能失败，补上真正有判别力的诱饵；
+  同时补 `model_context_window_exceeded`/`pause_turn`/`tool_use` 的失败文案
+- **探测的 SSRF 面**：新增与该仓库 `webhook` 一致的口径——不跟随重定向（否则 `x-api-key` 会被带到第三方）、
+  默认拒绝本机/内网/保留地址（域名解析后再判）、已保存的密钥只在主机相同时才带上
+- **Anthropic 基础地址归一**：`endpointUrl` 与 `discoveryUrl` 共用 `anthropicApiRoot`，
+  修掉「不带 /v1 时探测正常、审核请求 404」的内部矛盾
+- **Anthropic 视觉能力探测不到**：`capabilities.image_input` 是 `{supported}` 对象而非布尔，补上对象分支
+- 档案数值加上下界（防 1e21 与溢出）、档位行数封顶 20 行并改 Set 去重、
+  档位名统一小写；探测列表封顶 500 条；请求体非对象时返回 400 而不是 500
+
 ### 修复：重建跨进程补算、推送窗口、重建上限反馈、周报热词可见性
 
 - **重建补算覆盖跨进程改动**（S1a）：换表之后除了「本进程写入路径记下的条目」，还会用
@@ -207,48 +305,6 @@
 
 - 新增英文分片 `lib/i18n/en/channels.ts`；顺带补上 5 条历史遗漏词条，`pnpm i18n:check` 从 99.6% 回到 100%
 - `[i18n]` 的开发期告警文案改成英文（日志不是 UI 文案，不需要词条）
-
-### 修复：第二轮复审发现的密钥外发与破坏性回归
-
-- **`/api/ai/test` 会把已保存的 API Key 发到任意主机**：连通测试与探测都会向表单里
-  可随意填的 `baseUrl` 发请求，而「密钥打码后前端发空串」的回落逻辑会无条件补上库里
-  的 Key。实测只发 `{baseUrl, protocol, model}`、不带 Key，监听器就能收到
-  `authorization` 与 `x-api-key`。现在探测与连通测试共用 `resolveDraftKey`（只在
-  草稿填了 Key 或目标主机与已保存端点一致时才带上），且两者都会过 `assertPublicEndpoint`
-  地址校验
-- **Anthropic 代际默认值与界面/文档相反**：界面显示「不发送 thinking」、文档写「默认
-  none」，代码却 `?? "adaptive"`，4.5 系列选任何档位都会 400。改为默认 `none`
-- **Chat Completions 的 `max_tokens` 会因探测回填而被动带上**：触发条件看的是档案有没有
-  值，而点一次「获取可用模型」就会写入 `max_output_tokens`，于是 o 系列/gpt-5 这类拒收
-  `max_tokens` 的模型会 400。Chat 与 Responses 一律改为「档案填了才发」
-- `budget_tokens` 在 `max_tokens ≤ 1024` 时算出 1024，违反「必须严格小于 max_tokens」；
-  改为此时不发 thinking
-- 补上复审指出的测试缺口：SSRF 六类地址拒绝 + 域名解析到内网 + 非 http(s)/带凭据、
-  成功与回落两条路径的 500 条封顶、默认代际、budget 夹取四个边界、Chat/Responses 的
-  上限按需发送、pause_turn/tool_use。**对应用例做了 9 个变异验证，全部变红**
-- 文档：补记 Anthropic 列表 404 回落、`input_modalities`/`effort.supported_levels`
-  的读取、「留空折半」与实现的偏差、密钥回落范围扩到连通测试
-
-### 修复：验收发现的协议错误与安全口径
-
-- **Anthropic 思考参数原本发的是非法字段**：`thinking: {type:"enabled", effort:"x"}` 里的 `effort`
-  不存在于 Messages API，任何非 off 档位都会 400。改为按模型代际分别发
-  `{type:"adaptive"}+output_config.effort`（4.6+/5.x）或 `{type:"enabled", budget_tokens}`（4.5），
-  并在档案里新增「Anthropic 思考配置代际」让用户声明；`none` 代靠省略字段关闭思考（5.5+ 唯一写法）
-- **探测回填后容量输入框不刷新**：`useState` 初值只在挂载时取一次，导致界面显示旧容量、实际提交新值，
-  且用户轻改一下就把探测结果覆盖回去。改为随档案变化同步的受控输入
-- **错误提示用了不存在的 `text-danger` 类**：主题只有 `alert` 一族，探测失败在视觉上完全不可见；改用 `text-alert`/`bg-alert-subtle`
-- **思考档位会悬空或残留**：换模型后选中的档位可能已不存在（被服务端静默丢弃），`off` 档位还会保留旧写法
-  导致「关掉思考却仍在发参数」；两处都改为强制复位，并用 `disabled` 挡住重复档位
-- **工具/思考块可能被当成结论**：测试 fixture 的诱饵块原来不可能失败，补上真正有判别力的诱饵；
-  同时补 `model_context_window_exceeded`/`pause_turn`/`tool_use` 的失败文案
-- **探测的 SSRF 面**：新增与该仓库 `webhook` 一致的口径——不跟随重定向（否则 `x-api-key` 会被带到第三方）、
-  默认拒绝本机/内网/保留地址（域名解析后再判）、已保存的密钥只在主机相同时才带上
-- **Anthropic 基础地址归一**：`endpointUrl` 与 `discoveryUrl` 共用 `anthropicApiRoot`，
-  修掉「不带 /v1 时探测正常、审核请求 404」的内部矛盾
-- **Anthropic 视觉能力探测不到**：`capabilities.image_input` 是 `{supported}` 对象而非布尔，补上对象分支
-- 档案数值加上下界（防 1e21 与溢出）、档位行数封顶 20 行并改 Set 去重（6 万行会阻塞 `getAiSettings` 9 秒）、
-  档位名统一小写；探测列表封顶 500 条；请求体非对象时返回 400 而不是 500
 
 ## 2026-12-06 · v1.4.0
 
