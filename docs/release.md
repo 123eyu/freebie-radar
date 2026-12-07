@@ -48,7 +48,8 @@ Release 已经存在时会改成更新正文，所以补写历史版本可以直
 - `What's Changed` 的正文来自 CHANGELOG，所以**发版前必须先把 CHANGELOG 那一节写好**；
   没有对应分节时退化成纯提交列表。
 - 提交列表里 `chore(release):` 这类发版提交会被跳过，PR 提交自动链到 `pull/N`，
-  其余链到 `commit/<sha>`。
+  其余链到 `commit/<sha>`。仓库 owner 自己的提交不写 `@` 署名，`## 贡献者` 也只列外部贡献者
+  —— GitHub 会把「提到自己」渲染成高亮，维护者看自己的 Release 没必要满屏黄块。
 - 对比基线取 `git describe --tags --abbrev=0 <tag>^`，即最近的祖先 tag；
   tag 打在非主干分支上时可以用 `--prev` 手动指定。
 
