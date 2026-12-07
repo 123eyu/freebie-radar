@@ -184,8 +184,12 @@ docker compose up -d --build
 
 1. 在你自己的桌面电脑或带图形界面的环境运行回环助手：
    ```bash
-   SERVER_URL=https://your-radar-domain.com INGEST_TOKEN=your_token node scripts/pw-collect.mjs serve
+   HELPER_HOST=0.0.0.0 SERVER_URL=https://your-radar-domain.com INGEST_TOKEN=your_token node scripts/pw-collect.mjs serve
    ```
+   - **不要在雷达容器里跑**：运行时镜像只 `COPY` 了 `dist`、`src/server`、`src/shared`，既没有 `scripts/pw-collect.mjs` 也没有 Playwright（它是 devDependency），在容器里执行只会 `MODULE_NOT_FOUND`（issue #17 就是这么踩的）。请在自己的机器、仓库目录里跑。
+   - 助手监听 **18789**（`HELPER_PORT` 可覆盖），不是 18790；`8788` 只是雷达网页本体。
+   - 在后台「数据源运维 → Cookie 托管」填 `http://<那台机器的 IP>:18789`（只有同机才用 `127.0.0.1`），并确保打开雷达的浏览器能直连这个端口。
+   - **跨机访问必须显式设 `HELPER_HOST=0.0.0.0`**（默认只监听 `127.0.0.1`，别的机器连不上），并放行那台机器的防火墙 / 云安全组的 18789 端口。
 2. 打开雷达网页「数据源运维」，点击对应源的 **「扫码登录」** 按钮：会跳往本地 `http://127.0.0.1:18789/login` 弹窗扫码；登录成功后自动采集一轮公开帖子推入 `/api/ingest`，**立即关闭浏览器释放全部内存并跳回雷达页面**。
 3. 不想安装 Node / Playwright 的用户，也可在「数据源运维 → 登录态接入」中一键复制 **Tampermonkey 油猴脚本**，直接在日常浏览器里触发回传。
 
