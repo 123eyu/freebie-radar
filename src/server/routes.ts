@@ -413,6 +413,65 @@ function createClusterScope(): (kind: string | null | undefined, category: strin
   };
 }
 /**
+ * 屏蔽规则命中统计（`GET /api/block-rules` 的数据源）。
+ *
+ * 以前这个接口在请求体里跑两遍 R×I 匹配：一遍算每条规则的 hits，一遍算「被任意启用规则挡掉多少条」。
+ * 现在合并成一遍——每个条目的 text 只拼一次、每条规则只编译一次，两处统计在同一次匹配里累加。
+ *
+ * 结果按 `dbRevision()` 缓存：规则、条目、状态任何写入都会让 revision 变化，所以永远不会显示旧数据；
+ * 没有写入时重复打开面板是零成本。这里特意不用「固定 30 秒 TTL」——TTL 期间可能返回过期命中数，
+ * 而 revision 方案既简单（一次字符串比较）又不会。
+ */
+type BlockRuleStats = {
+  rules: Array<Omit<BlockRule, "enabled"> & { enabled: boolean; hits: number }>;
+  totalBlocked: number;
+  presets: typeof PRESET_NOISE_PATTERNS;
+};
+
+const blockRuleStatsCache: Map<string, BlockRuleStats> = new Map();
+let blockRuleStatsComputations = 0;
+
+/** 测试用：命中缓存时不重复计算，据此断言缓存真的生效。 */
+export function blockRuleStatsComputationCount(): number {
+  return blockRuleStatsComputations;
+}
+
+export function blockRuleStats(): BlockRuleStats {
+  const revision = dbRevision();
+  const cached = blockRuleStatsCache.get(revision);
+  if (cached) return cached;
+
+  const rules = all<BlockRule>("SELECT id, pattern, mode, scope, enabled, created_at FROM block_rules ORDER BY id DESC");
+  const activeItems = all<{ id: number; source_id: string; title: string; summary: string | null }>(
+    "SELECT id, source_id, title, summary FROM items WHERE status = 'active'",
+  );
+  const matchers = rules.map((rule) => compileRule(rule));
+  const hits = new Array<number>(rules.length).fill(0);
+  let totalBlocked = 0;
+  for (const item of activeItems) {
+    const text = item.title + " " + (item.summary ?? "");
+    let blocked = false;
+    for (let index = 0; index < matchers.length; index += 1) {
+      if (!matchers[index]!(text, item.source_id)) continue;
+      hits[index] = (hits[index] ?? 0) + 1;
+      // 只算一次：被任意一条启用规则命中即计入 totalBlocked（原逻辑是 matchers.some）
+      if (!blocked && rules[index]!.enabled === 1) blocked = true;
+    }
+    if (blocked) totalBlocked += 1;
+  }
+
+  const value: BlockRuleStats = {
+    rules: rules.map((rule, index) => ({ ...rule, enabled: rule.enabled === 1, hits: hits[index] ?? 0 })),
+    totalBlocked,
+    presets: PRESET_NOISE_PATTERNS,
+  };
+  blockRuleStatsComputations += 1;
+  // 只留最新一份：revision 变了旧结果就没用了
+  blockRuleStatsCache.clear();
+  blockRuleStatsCache.set(revision, value);
+  return value;
+}
+/**
  * scope 用于公开站：个人状态（关闭/收藏/已读）存在 user_item_states 里，
  * 必须用自包含 EXISTS 子查询过滤 —— merge=1 时的窗口函数子查询只查 items 单表，
  * 拿不到外层 JOIN 别名，写成 JOIN 会在 merge 模式下直接报错。
@@ -1077,31 +1136,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   });
   // ---- 屏蔽词管理 ----
   app.get("/api/block-rules", (c) => {
-    const rules = all<BlockRule>("SELECT id, pattern, mode, scope, enabled, created_at FROM block_rules ORDER BY id DESC");
-    const activeItems = all<{ id: number; source_id: string; title: string; summary: string | null }>(
-      "SELECT id, source_id, title, summary FROM items WHERE status = 'active'",
-    );
-    const enriched = rules.map((r) => {
-      const matcher = compileRule(r);
-      let hits = 0;
-      for (const it of activeItems) {
-        if (matcher(it.title + " " + (it.summary ?? ""), it.source_id)) hits += 1;
-      }
-      return { ...r, enabled: r.enabled === 1, hits };
-    });
-
-    // 统计全部启用规则合计挡掉多少条
-    const enabledRules = rules.filter((r) => r.enabled === 1);
-    let totalBlocked = 0;
-    if (enabledRules.length) {
-      const matchers = enabledRules.map((r) => compileRule(r));
-      for (const it of activeItems) {
-        const text = it.title + " " + (it.summary ?? "");
-        if (matchers.some((m) => m(text, it.source_id))) totalBlocked += 1;
-      }
-    }
-
-    return c.json({ rules: enriched, totalBlocked, presets: PRESET_NOISE_PATTERNS });
+    return c.json(blockRuleStats());
   });
 
   app.post("/api/block-rules", async (c) => {
@@ -2248,8 +2283,10 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   ): RssItem[] {
     const { where, params } = buildItemsQuery({ ...q, status: q.status ?? "active" }, rules, false, scope);
     const clause = where.length ? "WHERE " + where.join(" AND ") : "";
+    // 不选 content：RSS 的 description 只用 summary（见 rss.ts 的 describe），
+    // 整篇正文（最多 12KB/条 × 200 条）既进了 ETag 的 SHA-256，也是纯浪费的 IO。
     return all<RssItem>(
-      "SELECT id, source_id, title, url, summary, content, category, kind, score, price, is_free, obtain, codes, " +
+      "SELECT id, source_id, title, url, summary, category, kind, score, price, is_free, obtain, codes, " +
         "published_at, first_seen_at, expires_at, image_url, ai FROM items " + clause +
         " ORDER BY COALESCE(published_at, first_seen_at) DESC LIMIT ?",
       ...params,

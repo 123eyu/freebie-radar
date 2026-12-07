@@ -7,6 +7,7 @@ export type RssItem = {
   title: string;
   url: string;
   summary: string | null;
+  /** 正文快照：RSS 查询特意**不**选它（description 只用 summary），留着字段是为了其它调用方能复用这个类型。 */
   content?: string | null;
   category: string | null;
   kind: string | null;

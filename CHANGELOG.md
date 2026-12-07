@@ -3,6 +3,18 @@
 
 ## 未发布
 
+### 性能：RSS 不再读正文，规则统计单次遍历
+
+- `/rss.xml`、`/api/rss`、`/rss/u/<token>.xml` 的查询不再 `SELECT content`：description 一直只用 summary，
+  整篇正文（最多 12KB/条 × 200 条）被白读，还被喂进 ETag 的 SHA-256。
+  **ETag 会因此一次性变化，所有订阅者会全量重拉一次**——这是可接受的一次性代价，XML 内容除 ETag 外完全不变
+  （`describe()` 只用 category/kind/price/score/expires/codes/ai/summary，有回归测试锁着）。
+  副作用是好的：以后只改正文不再让 ETag 抖动，订阅者不会为了一条正文快照整份重拉
+- `GET /api/block-rules`：原来把「每条规则的命中数」和「合计挡掉多少条」分两遍跑（R×I × 2，matcher 也编译两次），
+  现在合并成一遍——每个条目只拼一次文本、每条规则只编译一次匹配器，两处统计在同一次匹配里累加
+- 上面这份统计按 `dbRevision()` 缓存：规则/条目/状态任何写入都会让 revision 变化，因此不会显示旧数据；
+  没有写入时重复打开面板不再重算。没用「固定 30 秒 TTL」——TTL 窗口里可能返回过期命中数
+
 ### 性能：分类审计改快照读取，重判改分批续跑
 
 - `GET /api/admin/classification` 不再同步跑全量重算（6000 行 × `SUBSTR(content,12000)` 的同步循环会把单线程
