@@ -177,6 +177,7 @@ function parseWeeklyKey(key: string): { start: string; end: string } | null {
  *
  * 区间与热词一律取存档（`archive`）：周报 key 的**前一段是周初**，直接按它推算会把
  * 11/03–11/09 显示成 10/28–11/03；实时热词更不能用，那是响应时刻的数据、不是这一期的。
+ * `archive.hotWords` 仍然传进来，但游客版**不用**它（见下面的注释），只保留签名以备以后做逐词过滤。
  */
 export function formatDigestText(
   items: DigestItem[],
@@ -188,7 +189,10 @@ export function formatDigestText(
     const range = archive?.range ?? dateKey;
     const parsed = parseWeeklyKey(range);
     const when = parsed ? new Date(parsed.end + "T12:00:00") : new Date();
-    return formatWeekly(items, when, { range, hotWords: archive?.hotWords ?? [] });
+    // 热词一律不出（S4）：存档里只有词本身、没有「这个词来自哪些条目」，无法按可见性逐词过滤；
+    // 而「访问时刻重算一遍热词」正是 R3 禁止的实时数据。取最小可信方案：游客版不返回热词段，
+    // 见 docs/deploy.md「公开站的日报与周报」。
+    return formatWeekly(items, when, { range, hotWords: [] });
   }
   const dayIso = dateKey.slice(0, 10);
   const when = new Date(dayIso + "T12:00:00");

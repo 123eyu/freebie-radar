@@ -63,7 +63,7 @@ test("游客重拼周报正文：区间取存档（11/03~11/09），热词取存
     WEEK,
     JSON.stringify([901, 902]),
     JSON.stringify({
-      text: "🛰 资源雷达 · 本周精选（10/28 ~ 11/03）\n\n实时热词乙 · " + HIDDEN_TITLE,
+      text: "🛰 资源雷达 · 本周精选（10/28 ~ 11/03）\n\n🔥 本周热词：" + ARCHIVE_HOT_WORD + " · 实时热词乙\n\n" + HIDDEN_TITLE,
       count: 2,
       range: WEEK,
       hotWords: [ARCHIVE_HOT_WORD, "存档期热词乙"],
@@ -81,9 +81,15 @@ test("游客重拼周报正文：区间取存档（11/03~11/09），热词取存
   assert.ok(body.text.includes("11/03 ~ 11/09"), "区间要用存档的区间：" + body.text.split("\n")[0]);
   assert.equal(body.text.includes("10/28"), false, "不能出现按周初反推出来的错误区间");
 
-  // 热词：取存档里的，不是响应时刻算出来的
-  assert.ok(body.text.includes(ARCHIVE_HOT_WORD), "重拼正文要用存档热词");
-  assert.equal(body.text.includes("实时热词乙"), false, "不能掺入存档之后才出现的实时热词");
+  // 热词（S4）：游客版整段不出——热词是聚合结果，存档里没有出处条目，无法逐词判断可见性
+  assert.equal(body.text.includes("🔥 本周热词"), false, "游客版不返回热词段");
+  assert.equal(body.text.includes(ARCHIVE_HOT_WORD), false, "存档热词也不能出现在游客版正文里");
+  assert.equal(body.text.includes("实时热词乙"), false, "更不能掺入存档之后才出现的实时热词");
+  // 存档本身没被改写：登录用户/自建站照旧看到热词行
+  const stored = db.get<{ payload: string }>("SELECT payload FROM digests WHERE date = ?", WEEK)!;
+  const payload = JSON.parse(stored.payload) as { hotWords?: string[]; text?: string };
+  assert.deepEqual(payload.hotWords, [ARCHIVE_HOT_WORD, "存档期热词乙"], "存档热词保持原样");
+  assert.ok((payload.text ?? "").includes("🔥 本周热词"), "存档正文仍含热词行（登录用户看到的版本）");
 
   // 条目：只用这期存档里的条目
   assert.ok(body.text.includes(VISIBLE_TITLE));
@@ -101,4 +107,27 @@ test("日报（kind=NULL）仍按存档日期标注，不受周报改动影响",
   );
   const body = (await (await app.request("/api/digests/2026-05-06")).json()) as { text: string };
   assert.ok(body.text.includes("5月6日"), "日报标题用存档日期：" + body.text.split("\n")[0]);
+});
+
+test("某条被改成隐藏分类后，它贡献的热词不会出现在游客版周报里（S4）", async () => {
+  // 「网盘专供词」只出现在隐藏条目 901 的标题里；生成周报时它当然是最热的心词之一
+  db.run("UPDATE items SET title = ? WHERE id = 901", `网盘专供词 ${HIDDEN_TITLE}`);
+  const week2 = "2026-12-01~12-07";
+  db.run(
+    "INSERT INTO digests(date, item_ids, payload, created_at, kind) VALUES(?,?,?,?,'weekly')",
+    week2,
+    JSON.stringify([901, 902]),
+    JSON.stringify({
+      text: "🛰 资源雷达 · 本周精选（12/01 ~ 12/07）\n\n🔥 本周热词：网盘专供词 · 免费授权",
+      count: 2,
+      range: week2,
+      hotWords: ["网盘专供词", "免费授权"],
+    }),
+    stamp,
+  );
+
+  const body = (await (await app.request(`/api/digests/${encodeURIComponent(week2)}`)).json()) as { text: string };
+  assert.equal(body.text.includes("网盘专供词"), false, "来自隐藏条目的热词不能出现在游客版正文");
+  assert.equal(body.text.includes("🔥 本周热词"), false, "游客版整段不出热词（无法逐词判定可见性）");
+  assert.ok(body.text.includes(VISIBLE_TITLE), "可见条目照常列出");
 });

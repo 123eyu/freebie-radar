@@ -1122,13 +1122,38 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   // ---- 屏蔽词管理 ----
   /**
    * 规则变动后重建正则命中集合（见 enrich/blocked-store.ts）。
-   * 后台跑：先在内存里分批算完再一次性替换，旧集合在重建完成前一直可用，
-   * 所以规则刚保存后的几秒内新规则尚未生效——这是有意的，不能为了「立刻生效」把列表卡住。
+   *
+   * 以前是纯后台（void）跑：规则保存接口立刻返回 `ok`，哪怕这一轮重建因为「连续 3 轮仍有新请求」
+   * 被放弃，调用方也看不出来——规则实际没生效却报成功（S3）。
+   * 现在等这一轮结果再回包，并把状态显式带给调用方：
+   * - `done`：这一轮覆盖了保存后的最新规则集合；
+   * - `incomplete`：重建排队太频繁、达到轮数上限被放弃，新规则要等下次变更/重启才全量生效。
+   * 代价是保存接口多等一次重建（本机 6000 条约 60ms，分批不长时间持锁）。
    */
-  const rebuildBlockedAsync = (reason: string) => {
-    void rebuildRegexBlocked()
-      .then((result) => console.log(`[blocklist] ${reason}后重建命中 ${result.blocked}/${result.scanned} 条，用时 ${result.tookMs}ms`))
-      .catch((err) => console.error(`[blocklist] ${reason}后重建失败，沿用旧集合:`, err instanceof Error ? err.message : String(err)));
+  const rebuildBlockedNow = async (reason: string) => {
+    try {
+      const result = await rebuildRegexBlocked();
+      console.log(`[blocklist] ${reason}后重建命中 ${result.blocked}/${result.scanned} 条，用时 ${result.tookMs}ms`);
+      if (result.incomplete) {
+        return {
+          state: "incomplete" as const,
+          message: "规则已保存，但屏蔽集合重建未完成（规则被持续修改，达到轮数上限），将在下次规则变更或重启时重试",
+          blocked: result.blocked,
+          scanned: result.scanned,
+          patched: result.patched ?? 0,
+        };
+      }
+      return {
+        state: "done" as const,
+        blocked: result.blocked,
+        scanned: result.scanned,
+        patched: result.patched ?? 0,
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(`[blocklist] ${reason}后重建失败，沿用旧集合:`, message);
+      return { state: "failed" as const, message: `规则已保存，但屏蔽集合重建失败：${message}` };
+    }
   };
   /** 单个条目状态变化（恢复 active）后重判一次屏蔽命中，避免「过期时删了行 → 恢复后漏拦」。 */
   const resyncBlockedForItem = (itemId: number) => {
@@ -1166,8 +1191,8 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
           now,
         );
       }
-      rebuildBlockedAsync("导入预设规则");
-      return c.json({ ok: true, added: PRESET_NOISE_PATTERNS.length });
+      const blocklistRebuild = await rebuildBlockedNow("导入预设规则");
+      return c.json({ ok: true, added: PRESET_NOISE_PATTERNS.length, blocklistRebuild });
     }
 
     const pattern = (body?.pattern ?? "").trim();
@@ -1182,8 +1207,8 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
       scope,
       now,
     );
-    rebuildBlockedAsync("新增/修改规则");
-    return c.json({ ok: true });
+    const blocklistRebuild = await rebuildBlockedNow("新增/修改规则");
+    return c.json({ ok: true, blocklistRebuild });
   });
 
   app.patch("/api/block-rules/:id", async (c) => {
@@ -1191,14 +1216,14 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     const body = (await c.req.json().catch(() => ({}))) as { enabled?: boolean };
     if (typeof body.enabled !== "boolean") return c.json({ error: "enabled required" }, 400);
     run("UPDATE block_rules SET enabled = ? WHERE id = ?", body.enabled ? 1 : 0, id);
-    rebuildBlockedAsync("启停规则");
-    return c.json({ ok: true });
+    const blocklistRebuild = await rebuildBlockedNow("启停规则");
+    return c.json({ ok: true, blocklistRebuild });
   });
 
-  app.delete("/api/block-rules/:id", (c) => {
+  app.delete("/api/block-rules/:id", async (c) => {
     run("DELETE FROM block_rules WHERE id = ?", Number(c.req.param("id")));
-    rebuildBlockedAsync("删除规则");
-    return c.json({ ok: true });
+    const blocklistRebuild = await rebuildBlockedNow("删除规则");
+    return c.json({ ok: true, blocklistRebuild });
   });
 
   // ---- 数据源管理与手动触发 ----

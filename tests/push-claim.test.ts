@@ -165,8 +165,11 @@ test("释放认领后同一进程能正常发出去，且发完连认领行一�
 
   const originalFetch = globalThis.fetch;
   let sends = 0;
+  let pendingAtSend = -1;
   globalThis.fetch = (async () => {
     sends += 1;
+    // 发送请求发起的那一刻，待发行**必须还在**（删早了会丢消息：发送失败就没得重试）
+    pendingAtSend = db.get<{ n: number }>("SELECT COUNT(*) AS n FROM push_pending")!.n;
     return new Response(JSON.stringify({ ok: true }), { headers: { "content-type": "application/json" } });
   }) as typeof fetch;
   const originalLog = console.log;
@@ -175,6 +178,7 @@ test("释放认领后同一进程能正常发出去，且发完连认领行一�
     const sent = await push.flushBatch(true);
     assert.equal(sent, 1);
     assert.equal(sends, 1);
+    assert.equal(pendingAtSend, 1, "请求发出时待发行还在（删除必须在发送成功之后）");
     assert.equal(db.get<{ n: number }>("SELECT COUNT(*) AS n FROM push_pending")!.n, 0, "待发行删掉");
     assert.equal(
       db.get<{ n: number }>("SELECT COUNT(*) AS n FROM push_pending_claims")!.n,

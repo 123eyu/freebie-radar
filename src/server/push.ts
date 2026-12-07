@@ -1332,12 +1332,17 @@ status: string;
   try {
     await sendTelegram(text);
     const now = new Date().toISOString();
-    for (const q of take) {
-      run("UPDATE items SET pushed_at = ?, title_key = ? WHERE id = ?", now, titleKey(q.item.title), q.id);
-    }
-    // 发成功了才删待发行：删早了会丢（发送失败就没得重试），删晚了会重复投递
-    removePending(take.map((q) => q.id));
-    logPush("batch", take.map((q) => q.id), text, take.length, true, null, summarizeReasons(take.map((q) => q.reason)));
+    // 发送成功后**立刻**落库（同一个事务）：删待发行 + 删认领 + 标记 pushed_at。
+    // 崩溃窗口 = 「fetch 返回」到「事务提交」之间，已经压到最小；
+    // 这段窗口里被杀掉，租期到期后同一条会被重新认领再发一次——推送语义是 at-least-once，
+    // 见 docs/deploy.md「推送语义」。
+    tx(() => {
+      for (const q of take) {
+        run("UPDATE items SET pushed_at = ?, title_key = ? WHERE id = ?", now, titleKey(q.item.title), q.id);
+      }
+      removePending(take.map((q) => q.id));
+      logPush("batch", take.map((q) => q.id), text, take.length, true, null, summarizeReasons(take.map((q) => q.reason)));
+    });
     console.log("[push] 攒批推送 " + take.length + " 条");
     return take.length;
   } catch (err) {

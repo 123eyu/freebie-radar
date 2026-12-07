@@ -22,6 +22,8 @@ export const BLOCK_SCAN_BATCH = 500;
 const BACKFILL_KEY = "blocklist_regex_backfill";
 /** 一次 drain 最多连跑几轮重建（R4）：规则被持续改动时不能无限重建。 */
 const MAX_REBUILD_PASSES = 3;
+/** 换表之后最多补算几轮（补算期间还有人改就再来一轮，避免无限循环）。 */
+const MAX_PATCH_ROUNDS = 3;
 
 export type BlockedCandidate = { id: number; source_id: string; title: string; summary: string | null };
 
@@ -114,7 +116,15 @@ function markSignature(signature: string, blocked: number, scanned: number): voi
   );
 }
 
-export type RebuildResult = { scanned: number; blocked: number; patched?: number; tookMs: number; skipped?: boolean };
+export type RebuildResult = {
+  scanned: number;
+  blocked: number;
+  patched?: number;
+  tookMs: number;
+  skipped?: boolean;
+  /** 连续 MAX_REBUILD_PASSES 轮仍有新请求排队就放弃了：这一轮结果**不代表最终规则集合**（S3）。 */
+  incomplete?: boolean;
+};
 
 /** 重建进行中被增量改写的条目：换表会整表覆盖，这一轮结束后必须对它们补算一次（R1）。 */
 let rebuildTouched: Set<number> | null = null;
@@ -181,6 +191,9 @@ async function drainRebuilds(): Promise<void> {
     } while (rebuildQueued && passes < MAX_REBUILD_PASSES);
     if (rebuildQueued) {
       rebuildQueued = false;
+      // 等这一轮的调用方必须能知道「规则已保存，但这一轮没覆盖到最终集合」（S3），
+      // 否则接口静默返回成功、实际没生效。
+      if (last) last.incomplete = true;
       console.warn(
         `[blocklist] 连续 ${MAX_REBUILD_PASSES} 轮重建后仍有新请求排队（规则被持续修改），本次放弃，等下次规则变更再触发`,
       );
@@ -199,6 +212,8 @@ async function drainRebuilds(): Promise<void> {
 
 async function runRebuildPass(): Promise<RebuildResult> {
   const started = Date.now();
+  // 补算的第二把尺子：`items.last_seen_at >= startedIso` 覆盖「另一个进程在扫描期间改了这个条目」
+  const startedIso = new Date(started).toISOString();
   const rules = loadRegexRules();
   const signature = regexRuleSignature(rules);
   rebuildCount += 1;
@@ -233,6 +248,7 @@ async function runRebuildPass(): Promise<RebuildResult> {
     // 指纹和换表在同一个事务里：要么都生效，要么都不生效——否则指纹先写成功、
     // 换表失败，下次启动会认为「已经回填过」而不再重跑，命中集合就永久停在旧规则上。
     const now = new Date().toISOString();
+    // 换表只做「整体替换」；指纹**不在这里写**（见下面补算之后）。
     tx(() => {
       run("DELETE FROM blocked_items");
       for (const item of matched) {
@@ -243,25 +259,45 @@ async function runRebuildPass(): Promise<RebuildResult> {
           now,
         );
       }
-      markSignature(signature, matched.length, scanned);
     });
 
-    // 补算（R1）：扫描期间被改写/新增的条目要以**最新内容**重新判定，
+    // 补算（R1 / S1a）：扫描期间被改写/新增的条目要以**最新内容**重新判定，
     // 否则「已扫过的条目在扫描后被改了标题」会被换表抹掉，该拦的没拦。
-    // 用本轮同一份规则快照，保证与扫描结果口径一致；补算期间又有写入就再补一轮（最多 3 轮）。
+    //
+    // 两个来源：
+    //  1) 同进程写入路径记下的 id（syncBlockedForItems）；
+    //  2) 跨进程改动 —— items.last_seen_at 在重建开始之后被推进的条目。
+    //     采集进程重复命中时走 `UPDATE items SET … last_seen_at = ?`，所以「另一个进程改了标题」
+    //     也能被这里捞回来（内存集合做不到）。代价是「重复见到但内容没变」的条目会被多算一次，
+    //     结果幂等，可以接受。
+    // 用本轮同一份规则快照，保证与扫描结果口径一致；补算期间又有写入就再补一轮。
     let patched = 0;
-    for (let round = 0; round < MAX_REBUILD_PASSES && touched.size; round += 1) {
-      const ids = [...touched];
-      touched.clear();
+    const applied = new Set<number>();
+    let leftover = 0;
+    for (let round = 0; round <= MAX_PATCH_ROUNDS; round += 1) {
+      const pending = new Set<number>(touched);
+      for (const row of all<{ id: number }>("SELECT id FROM items WHERE last_seen_at >= ?", startedIso)) pending.add(row.id);
+      for (const id of applied) pending.delete(id);
+      leftover = pending.size;
+      if (!leftover) break;
+      if (round === MAX_PATCH_ROUNDS) break;
+      const ids = [...pending];
       const rows = all<BlockedCandidate>(
         `SELECT id, source_id, title, summary FROM items WHERE id IN (${ids.map(() => "?").join(",")})`,
         ...ids,
       );
       patched += applyBlockedRows(rows, rules, false);
+      for (const id of ids) applied.add(id);
     }
-    if (touched.size) {
-      console.warn(`[blocklist] 重建期间的写入在 ${MAX_REBUILD_PASSES} 轮补算后仍在变化，剩余 ${touched.size} 条等下轮重建`);
+    if (leftover) {
+      console.warn(`[blocklist] 重建期间的写入在 ${MAX_PATCH_ROUNDS} 轮补算后仍在变化，剩余 ${leftover} 条等下轮重建`);
     }
+
+    // 指纹只在这一轮真正收尾后才写（S1b）：补算抛错就不会走到这里，下次启动会因为
+    // 「指纹还是旧的」重新回填一遍。方向是 fail-safe —— 多跑一轮重建是幂等的，
+    // 而「指纹写早了」会让命中集合永久停在旧规则上。
+    markSignature(signature, matched.length, scanned);
+
     lastScanScanned = scanned;
     return { scanned, blocked: matched.length, patched, tookMs: Date.now() - started };
   } finally {

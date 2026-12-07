@@ -124,7 +124,7 @@ test("规则新增 / 停用 / 删除后，持久化集合与实时全量匹配�
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ pattern: "第二条\\s*patreon", mode: "regex", scope: "all" }),
   });
-  // 路由里的重建是后台跑的：await 一次确保它完成（已在跑则直接复用同一个 Promise）
+  // 路由里的重建是同步等的（S3 之后保存接口会带回重建状态）；这里再 await 一次是幂等的
   await rebuildRegexBlocked();
   assert.deepEqual(blockedIds(), expectedBlocked(), "新增规则后对拍一致");
 
@@ -147,6 +147,61 @@ test("规则新增 / 停用 / 删除后，持久化集合与实时全量匹配�
   assert.deepEqual(blockedIds(), []);
   const ids = await listIds();
   assert.deepEqual(ids, [1, 2, 3, 4, 5, 6, 7], "全部解禁后所有条目都能看到");
+});
+
+test("规则保存接口回包里带重建状态：正常是 done，被轮数上限放弃时是 incomplete（S3）", async () => {
+  db.run("DELETE FROM blocked_items");
+  db.run("DELETE FROM block_rules");
+  db.run("DELETE FROM items");
+  const insert = db.getDb().prepare(
+    `INSERT INTO items(id, source_id, external_id, url, url_key, title, title_key, category, kind, score, is_free, obtain, status, summary, first_seen_at, last_seen_at, published_at)
+     VALUES(?, 'rss-nodeseek', ?, ?, ?, ?, ?, 'other', 'freebie', 60, 1, 'free', 'active', '', ?, ?, ?)`,
+  );
+  db.tx(() => {
+    for (let i = 1; i <= 1200; i += 1) {
+      insert.run(i, `api-${i}`, `https://example.com/api/${i}`, `example.com/api/${i}`, `第 ${i} 条`, `api-title-${i}`, stamp, stamp, stamp);
+    }
+  });
+
+  // 普通保存：接口等这一轮跑完，返回 done + 统计
+  const ok = (await (
+    await app.request("/api/block-rules", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ pattern: `正常-${REGEX_MARKER}`, mode: "keyword", scope: "all" }),
+    })
+  ).json()) as { ok: boolean; blocklistRebuild: { state: string; scanned?: number; blocked?: number } };
+  assert.equal(ok.ok, true);
+  assert.equal(ok.blocklistRebuild.state, "done", "正常保存必须明确告知重建已完成");
+  assert.equal(ok.blocklistRebuild.scanned, 1200, "带扫描条数，调用方能核对覆盖范围");
+
+  // 重建正忙时保存：连续排队会被轮数上限放弃，接口必须回 incomplete 而不是静默 ok
+  const originalWarn = console.warn;
+  console.warn = () => undefined;
+  let body: { ok: boolean; blocklistRebuild: { state: string; message?: string } } | null = null;
+  try {
+    const inflight = rebuildRegexBlocked();
+    const queued = app.request("/api/block-rules", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ pattern: `抢队-${REGEX_MARKER}`, mode: "keyword", scope: "all" }),
+    });
+    for (let i = 0; i < 6; i += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+      void rebuildRegexBlocked(); // 让每一轮都有新请求排队，逼到上限
+    }
+    const parsed = (await (await queued).json()) as { ok: boolean; blocklistRebuild: { state: string; message?: string } };
+    body = parsed;
+    await inflight.catch(() => undefined);
+  } finally {
+    console.warn = originalWarn;
+  }
+  assert.equal(body?.ok, true, "规则本身已经写库，保存是成功的");
+  assert.equal(body?.blocklistRebuild.state, "incomplete", "达到轮数上限时必须告诉调用方「已保存但未完全生效」");
+  assert.ok(
+    (body?.blocklistRebuild.message ?? "").includes("未完成"),
+    "message 要说清楚没生效：" + body?.blocklistRebuild.message,
+  );
 });
 
 test("老库回填只跑一次：重复调用不重复处理，命中内容不变", async () => {
@@ -348,7 +403,7 @@ test("连着存两条规则：第二次保存触发的重建必须用最新规�
   assert.deepEqual(blockedIds(), [7, 8, 9], "三条规则都生效（旧实现只有 7、8）");
 });
 
-test("指纹与换表同事务：任一侧失败都不能只生效一半", async () => {
+test("指纹只在换表+补算都成功后才写：任何一侧失败都不会留下「指纹说已经回填过」的状态（S1b）", async () => {
   db.run("DELETE FROM blocked_items");
   db.run("DELETE FROM block_rules");
   db.run("DELETE FROM items");
@@ -370,19 +425,25 @@ test("指纹与换表同事务：任一侧失败都不能只生效一半", async
     db.run("DROP TRIGGER IF EXISTS test_fail_insert_2");
   }
 
-  // 方向 B：指纹写失败 → 换表也必须回滚（旧实现先提交换表再写指纹，这里会留下新集合）
+  // 方向 B：指纹写失败 → 换表已经提交，但指纹仍是旧值（下次启动会再回填一轮）。
+  // 这是刻意的方向选择：补算抛错时同样走不到 markSignature，宁可多跑一轮重建。
   db.run("DELETE FROM blocked_items");
   db.run("CREATE TRIGGER test_fail_fingerprint BEFORE INSERT ON settings WHEN NEW.key = 'blocklist_regex_backfill' BEGIN SELECT RAISE(ABORT, 'injected'); END");
   db.run("CREATE TRIGGER test_fail_fingerprint_upd BEFORE UPDATE ON settings WHEN NEW.key = 'blocklist_regex_backfill' BEGIN SELECT RAISE(ABORT, 'injected'); END");
   try {
     await assert.rejects(() => rebuildRegexBlocked(), "指纹写失败要抛错");
-    assert.deepEqual(blockedIds(), [], "换表必须跟着回滚（旧实现会留下这份新集合）");
-    assert.equal(fingerprint(), before, "指纹保持旧值");
+    assert.deepEqual(blockedIds(), [801], "换表照常生效（新规则已经算出结果）");
+    assert.equal(fingerprint(), before, "指纹保持旧值：下次启动会再回填一次");
   } finally {
     db.run("DROP TRIGGER IF EXISTS test_fail_fingerprint");
     db.run("DROP TRIGGER IF EXISTS test_fail_fingerprint_upd");
   }
-
+  // 解开注入后，下一次 ensure 会把指纹补上（自愈）
+  db.run("DELETE FROM block_rules");
+  db.run("INSERT INTO block_rules(pattern, mode, scope, enabled, created_at) VALUES(?, 'regex', 'all', 1, ?)", REGEX_MARKER, stamp);
+  const heal = await ensureBlockedItemsBackfill();
+  assert.ok(heal, "补算路径失败过 → 指纹还是旧的 → 必须重跑一轮");
+  assert.notEqual(fingerprint(), before, "重跑成功后指纹已经更新");
   // 失败之后仍能正常重建：删掉规则让指纹变化，ensure 必须重跑一轮并清空命中
   db.run("DELETE FROM block_rules");
   const retry = await ensureBlockedItemsBackfill();
@@ -446,4 +507,69 @@ test("重建循环有轮数上限：规则被持续修改时不会无限重建",
     warnings.some((line) => line.includes("连续 3 轮重建")),
     "超过轮数上限要放弃并留日志：" + warnings.join(" | "),
   );
+});
+
+test("跨进程改动（只推进 last_seen_at，不走本进程写入路径）也会被补算（S1a）", async () => {
+  db.run("DELETE FROM blocked_items");
+  db.run("DELETE FROM block_rules");
+  db.run("DELETE FROM items");
+  db.run("DELETE FROM settings WHERE key = 'blocklist_regex_backfill'");
+  db.run("INSERT INTO block_rules(pattern, mode, scope, enabled, created_at) VALUES(?, 'regex', 'all', 1, ?)", REGEX_MARKER, stamp);
+  const insert = db.getDb().prepare(
+    `INSERT INTO items(id, source_id, external_id, url, url_key, title, title_key, category, kind, score, is_free, obtain, status, summary, first_seen_at, last_seen_at, published_at)
+     VALUES(?, 'rss-nodeseek', ?, ?, ?, ?, ?, 'other', 'freebie', 60, 1, 'free', 'active', '', ?, ?, ?)`,
+  );
+  db.tx(() => {
+    for (let i = 1; i <= 1200; i += 1) {
+      insert.run(i, `xp-${i}`, `https://example.com/xp/${i}`, `example.com/xp/${i}`, `第 ${i} 条`, `xp-title-${i}`, stamp, stamp, stamp);
+    }
+  });
+
+  const pending = rebuildRegexBlocked();
+  await new Promise((resolve) => setImmediate(resolve));
+  // 模拟「另一个进程」改了已扫过的条目：只有一条 UPDATE，**不**调用 syncBlockedForItems
+  // （内存集合里 therefore 没有它，只有 last_seen_at 能证明它被改过）
+  db.run(
+    "UPDATE items SET title = ?, last_seen_at = ? WHERE id = 10",
+    `另一个进程改的 ${REGEX_MARKER}`,
+    new Date().toISOString(),
+  );
+  await pending;
+
+  assert.equal(blockedIds().includes(10), true, "跨进程改动也要补算（旧实现只认进程内存集合）");
+  assert.deepEqual(blockedIds(), expectedBlocked(), "补算后的集合必须等于实时全量匹配");
+});
+
+test("超过轮数上限时，等这一轮的调用方拿到的结果带 incomplete 标记（S3）", async () => {
+  db.run("DELETE FROM blocked_items");
+  db.run("DELETE FROM block_rules");
+  db.run("DELETE FROM items");
+  db.run("INSERT INTO block_rules(pattern, mode, scope, enabled, created_at) VALUES(?, 'regex', 'all', 1, ?)", REGEX_MARKER, stamp);
+  const insert = db.getDb().prepare(
+    `INSERT INTO items(id, source_id, external_id, url, url_key, title, title_key, category, kind, score, is_free, obtain, status, summary, first_seen_at, last_seen_at, published_at)
+     VALUES(?, 'rss-nodeseek', ?, ?, ?, ?, ?, 'other', 'freebie', 60, 1, 'free', 'active', '', ?, ?, ?)`,
+  );
+  db.tx(() => {
+    for (let i = 1; i <= 1200; i += 1) {
+      insert.run(i, `s3-${i}`, `https://example.com/s3/${i}`, `example.com/s3/${i}`, `第 ${i} 条`, `s3-title-${i}`, stamp, stamp, stamp);
+    }
+  });
+
+  const originalWarn = console.warn;
+  console.warn = () => undefined;
+  let capped: { incomplete?: boolean } | null = null;
+  try {
+    const first = rebuildRegexBlocked();
+    const extra: Promise<{ incomplete?: boolean }>[] = [];
+    for (let i = 0; i < 12; i += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+      extra.push(rebuildRegexBlocked()); // 每一轮都有人排队
+    }
+    await first;
+    const results = await Promise.all(extra);
+    capped = results.find((result) => result.incomplete === true) ?? null;
+  } finally {
+    console.warn = originalWarn;
+  }
+  assert.ok(capped, "达到轮数上限时，至少有一个调用方拿到 incomplete=true（以前一律静默成功）");
 });
