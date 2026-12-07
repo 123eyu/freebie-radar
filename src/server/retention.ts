@@ -21,6 +21,10 @@ export type RetentionSettings = {
   pushLogDays: number;
   /** 每日精选保留天数 */
   digestDays: number;
+  /** 采集运行记录（runs 表）保留天数：50+ 源 × 90s~1h 间隔，一天几千行 */
+  runDays: number;
+  /** 外部检索缓存（external_cache）保留天数：它只是 6 小时 TTL 的加速层，删了最多重拉一次 */
+  cacheDays: number;
   /** 是否每天自动清理 */
   auto: boolean;
 };
@@ -31,6 +35,10 @@ export const DEFAULT_RETENTION: RetentionSettings = {
   ignoredDays: 14,
   pushLogDays: 30,
   digestDays: 90,
+  /** 运行记录留 30 天：够回溯「哪个源什么时候出错」，又不至于一年攒百万行 */
+  runDays: 30,
+  /** 外部检索缓存留 7 天：远大于 6 小时 TTL，纯为了不让这张表无限长 */
+  cacheDays: 7,
   auto: true,
 };
 
@@ -53,6 +61,8 @@ export function getRetention(): RetentionSettings {
       ignoredDays: numOr(raw.ignoredDays, DEFAULT_RETENTION.ignoredDays, 1, 3650),
       pushLogDays: numOr(raw.pushLogDays, DEFAULT_RETENTION.pushLogDays, 1, 3650),
       digestDays: numOr(raw.digestDays, DEFAULT_RETENTION.digestDays, 1, 3650),
+      runDays: numOr(raw.runDays, DEFAULT_RETENTION.runDays, 1, 3650),
+      cacheDays: numOr(raw.cacheDays, DEFAULT_RETENTION.cacheDays, 1, 3650),
       auto: raw.auto !== false,
     };
   } catch {
@@ -68,6 +78,8 @@ export function saveRetention(patch: Partial<RetentionSettings>): RetentionSetti
     ignoredDays: numOr(patch.ignoredDays ?? cur.ignoredDays, cur.ignoredDays, 1, 3650),
     pushLogDays: numOr(patch.pushLogDays ?? cur.pushLogDays, cur.pushLogDays, 1, 3650),
     digestDays: numOr(patch.digestDays ?? cur.digestDays, cur.digestDays, 1, 3650),
+    runDays: numOr(patch.runDays ?? cur.runDays, cur.runDays, 1, 3650),
+    cacheDays: numOr(patch.cacheDays ?? cur.cacheDays, cur.cacheDays, 1, 3650),
     auto: typeof patch.auto === "boolean" ? patch.auto : cur.auto,
   };
   run(
@@ -85,6 +97,29 @@ export type CleanupReport = {
   at: string;
 };
 
+/** 分片删除的大小：每片最多这么多行，避免一条 DELETE 长时间持写锁（采集进程 busy_timeout=20s）。 */
+export const RETENTION_DELETE_SLICE = 500;
+/** 一次清理里最多删多少片（25 万行）：剩下的留给下一次，别让一次清理跑到天荒地老。 */
+export const RETENTION_DELETE_SLICE_MAX = 500;
+
+/**
+ * 分片删除：`DELETE ... WHERE <cond>` 按 rowid 每次最多 500 行，返回真实删除数。
+ * runs / external_cache 这类天天涨的表用得上——一次性 DELETE 几十万行会长时间持有写锁。
+ */
+function deleteSliced(table: string, where: string, params: (string | number)[]): number {
+  let removed = 0;
+  for (let round = 0; round < RETENTION_DELETE_SLICE_MAX; round += 1) {
+    const info = run(
+      `DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} WHERE ${where} LIMIT ${RETENTION_DELETE_SLICE})`,
+      ...params,
+    );
+    const changed = Number(info.changes ?? 0);
+    removed += changed;
+    if (changed < RETENTION_DELETE_SLICE) break;
+  }
+  return removed;
+}
+
 /** 执行一次清理，返回删了多少。dryRun 只统计不删。 */
 export function runCleanup(s?: RetentionSettings, dryRun = false): CleanupReport {
   const cfg = s ?? getRetention();
@@ -92,7 +127,8 @@ export function runCleanup(s?: RetentionSettings, dryRun = false): CleanupReport
   const iso = (days: number) => new Date(now - days * 86_400_000).toISOString();
   const deleted: Record<string, number> = {};
 
-  const plans: { label: string; sql: string; params: (string | number)[] }[] = [
+  // slice：天天涨的表按 rowid 分片删（见 deleteSliced），其它表一条 DELETE 就够
+  const plans: { label: string; sql: string; params: (string | number)[]; slice?: boolean }[] = [
     {
       label: "过期非福利条目",
       sql: `DELETE FROM items
@@ -124,6 +160,21 @@ export function runCleanup(s?: RetentionSettings, dryRun = false): CleanupReport
       sql: "DELETE FROM digests WHERE created_at < ?",
       params: [iso(cfg.digestDays)],
     },
+    {
+      // runs：每次采集都写一行（50+ 源 × 90s~1h），一天几千行、一年百万行，不清理只会拖慢采集记录页
+      label: "采集运行记录",
+      sql: "DELETE FROM runs WHERE started_at < ?",
+      params: [iso(cfg.runDays)],
+      slice: true,
+    },
+    {
+      // external_cache：只是 6 小时 TTL 的加速层（readCache 超过 CACHE_TTL_MS 就当没有），
+      // 删掉旧行最多让下一次相同检索重新外呼一次，不会出错
+      label: "外部检索缓存",
+      sql: "DELETE FROM external_cache WHERE fetched_at < ?",
+      params: [iso(cfg.cacheDays)],
+      slice: true,
+    },
   ];
 
   for (const p of plans) {
@@ -133,6 +184,10 @@ export function runCleanup(s?: RetentionSettings, dryRun = false): CleanupReport
         ...p.params,
       );
       deleted[p.label] = n?.n ?? 0;
+    } else if (p.slice) {
+      // DELETE FROM <表> WHERE <条件> → 拆成表名 + 条件，按 rowid 分片删
+      const match = /^DELETE FROM (\w+) WHERE (.+)$/s.exec(p.sql);
+      deleted[p.label] = match ? deleteSliced(match[1]!, match[2]!, p.params) : Number(run(p.sql, ...p.params).changes);
     } else {
       const info = run(p.sql, ...p.params);
       deleted[p.label] = Number(info.changes);

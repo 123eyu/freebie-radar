@@ -345,6 +345,8 @@ export type RetentionSettings = {
   ignoredDays: number;
   pushLogDays: number;
   digestDays: number;
+  runDays: number;
+  cacheDays: number;
   auto: boolean;
 };
 

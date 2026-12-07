@@ -3,6 +3,16 @@
 
 ## 未发布
 
+### 运维：清理 `runs` 与 `external_cache`
+
+- 数据保留策略新增两项：**采集运行记录（`runs`）默认 30 天**、**外部检索缓存（`external_cache`）默认 7 天**。
+  前者以前完全没清过——50+ 源 × 90s~1h 间隔，一天几千行、一年百万行；后者是 6 小时 TTL 的加速层，长期留着只是长表
+- 两项都可按天配置（运维页「数据保留」里新增两个输入框，`/api/retention` 的 `runDays` / `cacheDays`）
+- 这两张表按 rowid **分片删除**（每片 500 行，单次清理最多 500 片）：避免一条 `DELETE` 锁住写锁太久，
+  采集进程的 `busy_timeout=20s` 不会被顶穿；剩余部分下次清理继续
+- `external_cache` 的语义已确认：`readCache()` 只认 6 小时内的行，更旧的本来就当没有（会重新外呼一次），
+  所以删旧行不会出错，7 天保留期远大于 TTL
+
 ### 性能：RSS 不再读正文，规则统计单次遍历
 
 - `/rss.xml`、`/api/rss`、`/rss/u/<token>.xml` 的查询不再 `SELECT content`：description 一直只用 summary，
