@@ -49,4 +49,6 @@ export const EN_CHANNELS: Record<string, string> = {
   "频道配置加载失败，暂时只列出固定视图": "Could not load the channel settings — listing fixed views only",
   "正在显示「{view}」": "Showing \"{view}\"",
   "重新加载失败，请稍后重试": "Reload failed, please try again later",
+  "存储的频道配置无法读取，当前按出厂频道运行：{reason}":
+    "The stored channel settings could not be read — running on factory channels: {reason}",
 };

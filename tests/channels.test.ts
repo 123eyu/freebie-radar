@@ -775,3 +775,57 @@ test("R2：恢复出厂推进版本号，旧页面拿旧版本必须 409（版�
   assert.equal(next.status, 200);
   assert.equal(((await next.json()) as { version: number }).version, saved.version + 2);
 });
+
+/**
+ * B10：存储里的配置坏了（坏 JSON / 校验不过）以前只 warn 到服务端日志，面板看到的只是「tab 变回出厂」，
+ * 排查时无从下手。现在把具体原因经 /api/taxonomy 的 channelsError 透出来，但只给管理员——
+ * 普通用户与游客静默用出厂频道，响应里是 null。
+ */
+test("B10：配置损坏时 taxonomy 带具体错误（仅管理员可见），正常配置为 null", async () => {
+  const db = await import("../src/server/db.ts");
+  const { config } = await import("../src/server/config.ts");
+  const mutable = config as unknown as { adminToken: string };
+  const originalToken = mutable.adminToken;
+  const adminAuth = { authorization: "Bearer test-admin" };
+  const taxonomy = async (headers?: Record<string, string>) =>
+    (await (await app.request("/api/taxonomy", headers ? { headers } : undefined)).json()) as {
+      channels: ChannelConfig[];
+      channelsVersion: number;
+      channelsError?: string | null;
+    };
+  const writeStored = (value: string) =>
+    db.run(
+      "INSERT INTO settings(key,value,updated_at) VALUES('channels',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+      value,
+      new Date().toISOString(),
+    );
+
+  mutable.adminToken = "test-admin";
+  try {
+    // 1) 坏 JSON：回退到出厂频道，但仍然告诉管理员「坏在哪」
+    writeStored("{ 这不是 JSON");
+    const brokenAdmin = await taxonomy(adminAuth);
+    assert.match(String(brokenAdmin.channelsError), /不是合法 JSON/);
+    assert.deepEqual(brokenAdmin.channels.map((ch) => ch.key), DEFAULT_CHANNELS.map((ch) => ch.key));
+    // 游客视角：静默用出厂频道，不带任何内部细节
+    assert.equal((await taxonomy()).channelsError, null);
+    // 版本仍取存储值（这里是缺 rev 的旧格式 = 1），旧页面拿它写配置不会把坏数据冲掉
+    assert.equal(brokenAdmin.channelsVersion, 1);
+
+    // 2) 校验失败：错误串要指到具体字段（分类不存在），而不是笼统的「配置无效」
+    writeStored(JSON.stringify({ rev: 3, channels: [{ key: "verified", label: "真福利", categories: ["not-a-category"] }] }));
+    const invalidAdmin = await taxonomy(adminAuth);
+    assert.match(String(invalidAdmin.channelsError), /分类「not-a-category」不存在/);
+    assert.equal(invalidAdmin.channelsVersion, 3);
+    assert.equal((await taxonomy()).channelsError, null);
+
+    // 3) 正常配置：没有错误
+    writeStored(JSON.stringify({ rev: 4, channels: [{ key: "verified", label: "真福利", categories: ["ai"] }] }));
+    const healthy = await taxonomy(adminAuth);
+    assert.equal(healthy.channelsError, null);
+    assert.equal(healthy.channelsVersion, 4);
+  } finally {
+    mutable.adminToken = originalToken;
+    db.run("DELETE FROM settings WHERE key = 'channels'");
+  }
+});

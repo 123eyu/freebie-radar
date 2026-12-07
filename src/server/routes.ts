@@ -1043,11 +1043,16 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   // ---- 分类口径（前端/第三方客户端据此渲染，与主页频道保持同一份定义）----
   app.get("/api/taxonomy", (c) => {
     const snapshot = getChannelsSnapshot();
+    // 存储里的配置坏了要能排查，但错误串只给管理员：普通用户与游客静默用出厂频道，
+    // 不把内部校验细节（哪个分类不存在、JSON 哪里坏了）透露给公开响应。
+    const channelsError = identityOf(c).isAdmin ? (snapshot.error ?? null) : null;
     return c.json({
       categories: CATEGORY_KEYS.map((key) => ({ key, label: CATEGORY_LABEL[key], desc: CATEGORY_DESC[key] })),
       groups: CATEGORY_GROUPS,
       // channels 是运行时（可配置）频道，含 visible:false 的；defaultChannels 是出厂快照，供面板「恢复出厂」对照
       channels: snapshot.channels,
+      // 配置损坏时的具体原因（仅管理员可见，其余为 null）
+      channelsError,
       defaultChannels: DEFAULT_CHANNELS,
       // 版本号：写接口必须原样带回，落后就 409（两个页面各改一行时不会互相覆盖）
       channelsVersion: snapshot.version,

@@ -14,7 +14,12 @@ import { DEFAULT_CHANNELS, cloneChannels, validateChannels, type ChannelConfig }
  */
 const SETTINGS_KEY = "channels";
 
-export type ChannelsSnapshot = { channels: ChannelConfig[]; version: number };
+/**
+ * 读出来的运行时配置。
+ * `error` 是「存储里的配置本身坏了」的具体原因（坏 JSON / 校验失败）——此时 channels 是出厂回退，
+ * 只有管理端接口会把它透出去：普通用户与游客看到的是出厂频道，没必要看到内部校验细节。
+ */
+export type ChannelsSnapshot = { channels: ChannelConfig[]; version: number; error?: string };
 
 export type SaveChannelsResult =
   | { ok: true; channels: ChannelConfig[]; version: number }
@@ -57,14 +62,14 @@ export function getChannelsSnapshot(): ChannelsSnapshot {
     parsed = JSON.parse(row.value) as unknown;
   } catch {
     warnOnce("频道配置不是合法 JSON");
-    return { channels: cloneChannels(DEFAULT_CHANNELS), version: 1 };
+    return { channels: cloneChannels(DEFAULT_CHANNELS), version: 1, error: "频道配置不是合法 JSON（已回退出厂频道）" };
   }
 
   const version = storedVersion(parsed);
   const result = validateChannels(isRecord(parsed) ? parsed.channels : parsed);
   if (result.ok) return { channels: result.channels, version };
   warnOnce(`频道配置校验失败（${result.error}）`);
-  return { channels: cloneChannels(DEFAULT_CHANNELS), version };
+  return { channels: cloneChannels(DEFAULT_CHANNELS), version, error: `频道配置校验失败：${result.error}（已回退出厂频道）` };
 }
 
 export function getChannels(): ChannelConfig[] {

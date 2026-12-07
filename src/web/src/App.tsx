@@ -171,7 +171,7 @@ function useApi<T>(url: string | null, scope = ""): { data: T | null; loading: b
   return { data: url && loadedKey === key ? data : null, loading: Boolean(url) && (loading || loadedKey !== key), error: url && loadedKey === key ? error : null, reload, update };
 }
 
-type ChannelsPayload = { channels: ChannelConfig[]; defaultChannels: ChannelConfig[] | null; version: number };
+type ChannelsPayload = { channels: ChannelConfig[]; defaultChannels: ChannelConfig[] | null; version: number; error: string | null };
 
 /**
  * 读运行时频道配置。HTTP 失败、结构不对、被 abort 都返回 null：
@@ -181,12 +181,14 @@ async function fetchChannels(signal?: AbortSignal): Promise<ChannelsPayload | nu
   try {
     const response = await fetch("/api/taxonomy", { signal, headers: { accept: "application/json" }, cache: "no-cache" });
     if (!response.ok) return null;
-    const data = (await response.json()) as { channels?: ChannelConfig[]; defaultChannels?: ChannelConfig[]; channelsVersion?: number };
+    const data = (await response.json()) as { channels?: ChannelConfig[]; defaultChannels?: ChannelConfig[]; channelsVersion?: number; channelsError?: string | null };
     if (!Array.isArray(data.channels) || data.channels.length === 0) return null;
     return {
       channels: data.channels,
       defaultChannels: Array.isArray(data.defaultChannels) && data.defaultChannels.length ? data.defaultChannels : null,
       version: typeof data.channelsVersion === "number" ? data.channelsVersion : 0,
+      // 只有管理员会拿到这个串；普通用户/游客拿到 null，界面按出厂频道静默渲染
+      error: typeof data.channelsError === "string" && data.channelsError ? data.channelsError : null,
     };
   } catch {
     return null;
@@ -276,6 +278,8 @@ export function App() {
   const [channels, setChannels] = useState<ChannelConfig[]>(DEFAULT_CHANNELS);
   const [defaultChannels, setDefaultChannels] = useState<ChannelConfig[]>(DEFAULT_CHANNELS);
   const [channelsVersion, setChannelsVersion] = useState(0);
+  /** 存储里的频道配置坏了的具体原因（仅管理员可见，见 /api/taxonomy 的 channelsError）。 */
+  const [channelsConfigError, setChannelsConfigError] = useState<string | null>(null);
   const [channelsStatus, setChannelsStatus] = useState<ChannelLoadStatus>("loading");
   const [channelsNonce, setChannelsNonce] = useState(0);
   /** 地址栏是否已按运行时频道重读过：取数与写地址栏都要等它，见 feedStateReady。 */
@@ -340,6 +344,7 @@ export function App() {
     setChannels(data.channels);
     if (data.defaultChannels) setDefaultChannels(data.defaultChannels);
     setChannelsVersion(data.version);
+    setChannelsConfigError(data.error);
     setChannelsStatus("ready");
   }, []);
 
@@ -2025,6 +2030,7 @@ export function App() {
               guestHidden={guestHidden}
               status={channelsStatus}
               version={channelsVersion}
+              configError={channelsConfigError}
               onReload={reloadChannels}
               onSaved={handleChannelsSaved}
               onNotify={notify}

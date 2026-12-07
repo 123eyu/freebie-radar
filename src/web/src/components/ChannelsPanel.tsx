@@ -51,6 +51,7 @@ export function ChannelsPanel({
   channels,
   status,
   version,
+  configError,
   onReload,
   defaults,
   guestHidden,
@@ -62,6 +63,11 @@ export function ChannelsPanel({
   status: ChannelLoadStatus;
   /** 服务端版本号：保存时原样带回，落后就 409 */
   version: number;
+  /**
+   * 存储里的频道配置坏了的具体原因（/api/taxonomy 的 channelsError，仅管理员拿得到）。
+   * 有值说明当前渲染的是出厂回退——必须显性告知，否则「配置丢了」无从排查。
+   */
+  configError: string | null;
   /** 重新读服务端配置：保存冲突（409）与加载失败的重试都走它 */
   onReload: () => Promise<{ channels: ChannelConfig[]; version: number } | null>;
   /** 出厂频道快照，仅用于「恢复出厂」提示与说明，不参与渲染 */
@@ -304,6 +310,20 @@ export function ChannelsPanel({
         {dirty && <span className="ml-1 font-medium text-alert">{t("有未保存的修改")}</span>}
       </p>
 
+      {/* 存储里的配置坏了：当前渲染的是出厂回退，必须显性说出来并给一键恢复，否则只会看到「配置丢了」 */}
+      {configError && (
+        <div role="alert" className="panel flex flex-wrap items-center gap-2 border-alert-border p-3 text-[12px] text-alert">
+          <span>{t("存储的频道配置无法读取，当前按出厂频道运行：{reason}", { reason: configError })}</span>
+          <button
+            type="button"
+            onClick={() => void restore()}
+            disabled={busy !== null}
+            className="rounded border border-alert-border px-2 py-0.5 text-[12px] transition-colors hover:bg-ink-100 disabled:opacity-60"
+          >
+            {resetArmed ? t("确认恢复出厂") : t("恢复出厂")}
+          </button>
+        </div>
+      )}
       {error && (
         <div role="alert" className="panel flex flex-wrap items-center gap-2 border-alert-border p-3 text-[12px] text-alert">
           <span>{error}</span>
