@@ -218,6 +218,9 @@ function shaOf(ref) {
 function render({ tag: currentTag, prev: base, commits, contributors, newContributors, changelog }) {
   const lines = [];
   const baseUrl = `https://github.com/${owner}/${repo}`;
+  // 仓库 owner 自己不用署名：既没信息量，GitHub 又会把「提到自己」渲染成高亮，
+  // 维护者看自己的 release 时满屏黄块
+  const others = contributors.filter((contributor) => contributor.login !== owner);
 
   lines.push("## What's Changed");
   if (changelog) lines.push("", changelog);
@@ -226,13 +229,14 @@ function render({ tag: currentTag, prev: base, commits, contributors, newContrib
     for (const commit of commits) {
       const ref = commit.pr ? `#${commit.pr}` : commit.sha.slice(0, 7);
       const url = commit.pr ? `${baseUrl}/pull/${commit.pr}` : `${baseUrl}/commit/${commit.sha}`;
-      lines.push(`* ${commit.subject} — @${commit.login} · [${ref}](${url})`);
+      const author = commit.login === owner ? "" : ` — @${commit.login}`;
+      lines.push(`* ${commit.subject}${author} · [${ref}](${url})`);
     }
   }
 
-  if (contributors.length) {
+  if (others.length) {
     lines.push("", "## 贡献者", "");
-    for (const contributor of contributors) {
+    for (const contributor of others) {
       lines.push(`* @${contributor.login} · ${contributor.count} 次提交`);
     }
   }
