@@ -8,7 +8,7 @@ import { getAiSettings } from "./enrich/ai-settings.ts";
 import { KIND_LABEL, type ContentKind } from "./enrich/kind.ts";
 import { OBTAIN_LABEL } from "./enrich/obtain.ts";
 import { isBlocked, loadActiveBlockRules } from "./enrich/blocklist.ts";
-import { sendTelegram } from "./telegram.ts";
+import { isPermanentTelegramError, sendTelegram } from "./telegram.ts";
 import type { FreshItem } from "./collectors/index.ts";
 import { CATEGORY_SET, KIND_ORDER, OBTAIN_SET } from "../shared/taxonomy.ts";
 
@@ -763,6 +763,8 @@ function removePending(itemIds: readonly number[]): void {
   run(`DELETE FROM push_pending WHERE item_id IN (${placeholders})`, ...itemIds);
   // 认领行跟着走：否则同一 item id 再次入队时会被一条过期认领挡住（最多挡一个租期）
   run(`DELETE FROM push_pending_claims WHERE item_id IN (${placeholders})`, ...itemIds);
+  // 永久失败标记跟着走：否则同一 item id 再次入队会被它挡住，永远发不出去
+  run(`DELETE FROM push_permanent_failures WHERE item_id IN (${placeholders})`, ...itemIds);
 }
 
 /** 释放认领（发送失败要立刻让下一次 flush 能重试，不必等租期到期）。 */
@@ -771,25 +773,54 @@ function releaseClaims(itemIds: readonly number[]): void {
   const placeholders = itemIds.map(() => "?").join(",");
   run(`DELETE FROM push_pending_claims WHERE item_id IN (${placeholders})`, ...itemIds);
 }
-
-/** 发送失败：attempts + 1 并记 last_error；返回「还能继续重试」的 item id。 */
-function markPendingFailure(itemIds: readonly number[], error: string): Set<number> {
+/**
+ * 发送失败：按「能不能重试」分开处理，并记 last_error。
+ *
+ * - **可重试**（网络错误 / AbortSignal 超时 / 5xx / 429 限流）：attempts + 1 回队，
+ *   到 MAX_SEND_ATTEMPTS 后不再重试（givenUp）。
+ * - **永久失败**（4xx：400 文本超限、401 token 失效、403 bot 被踢、404 chat 不存在）：
+ *   **完全不动 attempts**，只落一条 push_permanent_failures 标记。这类错误重试 8 轮也不会变好，
+ *   以前这么干的结果是「配置错了整批静默消失、面板上一切正常」，现在它会被算进
+ *   pushPendingStats().permanentlyFailed 并在推送面板上显示出来。
+ *
+ * 返回「还能继续重试」的 item id 集合（永久失败与已到上限的都不在里面）。
+ */
+function markPendingFailure(itemIds: readonly number[], err: unknown): Set<number> {
+  const message = (err instanceof Error ? err.message : String(err)).slice(0, 300);
+  const permanent = isPermanentTelegramError(err);
   const retryable = new Set<number>();
-  for (const itemId of itemIds) {
-    run("UPDATE push_pending SET attempts = attempts + 1, last_error = ? WHERE item_id = ?", error.slice(0, 300), itemId);
-    const row = get<{ attempts: number }>("SELECT attempts FROM push_pending WHERE item_id = ?", itemId);
-    if ((row?.attempts ?? 0) < MAX_SEND_ATTEMPTS) retryable.add(itemId);
-  }
+  const now = new Date().toISOString();
+  tx(() => {
+    for (const itemId of itemIds) {
+      run("UPDATE push_pending SET last_error = ? WHERE item_id = ?", message, itemId);
+      if (permanent) {
+        run(
+          `INSERT INTO push_permanent_failures (item_id, error, failed_at) VALUES (?, ?, ?)
+           ON CONFLICT(item_id) DO UPDATE SET error = excluded.error, failed_at = excluded.failed_at`,
+          itemId,
+          message,
+          now,
+        );
+        continue;
+      }
+      run("UPDATE push_pending SET attempts = attempts + 1 WHERE item_id = ?", itemId);
+      const row = get<{ attempts: number }>("SELECT attempts FROM push_pending WHERE item_id = ?", itemId);
+      if ((row?.attempts ?? 0) < MAX_SEND_ATTEMPTS) retryable.add(itemId);
+    }
+  });
   return retryable;
 }
 
 /**
- * 启动时从表里恢复未发送项。已经重试到上限的行留在表里（带 last_error）供排查，但不再入队。
+ * 启动时从表里恢复未发送项。已经重试到上限的行留在表里（带 last_error）供排查，但不再入队；
+ * 永久失败（4xx）的行同样留在表里，只是永远不再进内存队列。
  * 返回恢复条数与「已放弃」条数。
  */
 export function restorePending(): { restored: number; givenUp: number } {
   const rows = all<{ item_id: number; source_id: string; payload: string; attempts: number }>(
-    "SELECT item_id, source_id, payload, attempts FROM push_pending ORDER BY id ASC",
+    `SELECT p.item_id, p.source_id, p.payload, p.attempts FROM push_pending p
+      WHERE NOT EXISTS (SELECT 1 FROM push_permanent_failures f WHERE f.item_id = p.item_id)
+      ORDER BY p.id ASC`,
   );
   const seen = new Set(queue.map((q) => q.id));
   let restored = 0;
@@ -833,6 +864,7 @@ export const PUSH_CLAIM_SQL = `INSERT INTO push_pending_claims (item_id, claimed
           SELECT 1 FROM push_pending_claims c
            WHERE c.item_id = p.item_id AND c.claimed_at > ?
         )
+        AND NOT EXISTS (SELECT 1 FROM push_permanent_failures f WHERE f.item_id = p.item_id)
       ORDER BY p.id ASC
       LIMIT ?
      ON CONFLICT(item_id) DO UPDATE SET claimed_at = excluded.claimed_at, claimed_by = excluded.claimed_by
@@ -880,11 +912,26 @@ function claimPending(limit: number): QueueItem[] {
   }
   return claimed;
 }
-/** 队列与库里的待发/放弃数量（面板/排查用）。 */
-export function pushPendingStats(): { pending: number; givenUp: number } {
-  const pending = get<{ n: number }>("SELECT COUNT(*) AS n FROM push_pending WHERE attempts < ?", MAX_SEND_ATTEMPTS)?.n ?? 0;
-  const givenUp = get<{ n: number }>("SELECT COUNT(*) AS n FROM push_pending WHERE attempts >= ?", MAX_SEND_ATTEMPTS)?.n ?? 0;
-  return { pending, givenUp };
+/**
+ * 队列与库里的待发 / 放弃 / 永久失败数量（面板/排查用）。
+ *
+ * 三个数互不重叠：
+ * - `pending`：还能发（attempts < 上限，且没被标永久失败）——面板上的「攒批队列」用它；
+ * - `givenUp`：重试到上限（可重试类错误累计 MAX_SEND_ATTEMPTS 次）后不再发，行留在表里供排查；
+ * - `permanentlyFailed`：4xx 这类配置性错误，一次都不重试，行同样留着带 last_error。
+ * 后两个以前没有任何出口，于是「配置错了整批发不出去」在面板上看起来一切正常。
+ */
+export function pushPendingStats(): { pending: number; givenUp: number; permanentlyFailed: number } {
+  const live = "NOT EXISTS (SELECT 1 FROM push_permanent_failures f WHERE f.item_id = push_pending.item_id)";
+  const pending = get<{ n: number }>(`SELECT COUNT(*) AS n FROM push_pending WHERE attempts < ? AND ${live}`, MAX_SEND_ATTEMPTS)?.n ?? 0;
+  const givenUp = get<{ n: number }>(`SELECT COUNT(*) AS n FROM push_pending WHERE attempts >= ? AND ${live}`, MAX_SEND_ATTEMPTS)?.n ?? 0;
+  // 只有 push_pending 里还有对应待发行的才算：标记比待发行活得久没意义（removePending 会把两者一起删）
+  const permanentlyFailed =
+    get<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM push_permanent_failures f
+        WHERE EXISTS (SELECT 1 FROM push_pending p WHERE p.item_id = f.item_id)`,
+    )?.n ?? 0;
+  return { pending, givenUp, permanentlyFailed };
 }
 
 /** 恢复用：清空内存队列（模拟进程重启），不动数据库。 */
@@ -931,8 +978,15 @@ function scheduleFlush(): void {
   if (!s.enabled || !pushEnabled || s.batchIntervalMin <= 0) return;
   flushTimer = setTimeout(() => {
     flushTimer = null;
-    void flushBatch();
-    scheduleFlush();
+    // 定时器是 `void` 调用的，没有地方接住 rejection：这里漏掉一个 catch，
+    // 认领之后的二次回查 / AI 去重抛错就会变成 unhandledRejection 把整个进程带走。
+    void flushBatch()
+      .catch((err: unknown) => {
+        console.error("[push] 攒批冲刷异常:", err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        scheduleFlush();
+      });
   }, s.batchIntervalMin * 60_000);
   flushTimer.unref?.();
 }
@@ -999,6 +1053,71 @@ export function itemBlock(sourceId: string, it: FreshItem, s: PushSettings, seq?
   if (it.codes.length) lines.push("   码：" + it.codes.join(" / "));
   lines.push("   " + it.url);
   return lines;
+}
+
+/**
+ * Telegram 一条消息的硬上限是 4096（按 UTF-16 长度算，`.length` 只会偏大不会偏小）。
+ * 这里按 4000 切，留几十个字符的余量避免踩边界。
+ */
+export const MAX_MESSAGE_CHARS = 4000;
+
+/**
+ * 续段标题的宽度上界（形如 `📦 续 12/34`）。
+ * 打包时按它预留，最终标题一定不会更宽，所以量出来的段长就是真实段长的上界。
+ */
+const SEGMENT_HEADER_RESERVE = 24;
+
+/** 一条条目渲染好的正文（路由头 + itemBlock 的几行），切段的最小不可分单位。 */
+export type BatchSegmentItem = { id: number; text: string };
+
+/** 一段待发正文，以及它包含的条目 id —— 失败按段重试全靠这个映射。 */
+export type BatchSegment = { text: string; itemIds: number[] };
+
+/** 续段标题：只有真的切成多段时才出现，首段仍然是原来的 batchTitle。 */
+function segmentHeader(index: number, total: number, title: string): string {
+  return index === 0 ? title : `📦 续 ${index + 1}/${total}`;
+}
+
+/**
+ * 攒批正文按**条目边界**切段。
+ *
+ * 为什么必须切：`sendMessage` 正文超 4096 时 Telegram 直接回 HTTP 400，整批一条都发不出去，
+ * 而 maxPerBatch 默认到 20、每个 block 又带标题/来源/分数/AI 理由/兑换码/URL，满批轻易溢出。
+ *
+ * 切法：只在条目之间切（绝不在一个条目的几行中间切），段序保持，每段 ≤ limit。
+ * 返回值里带上「这一段包含哪些 itemId」——发送方据此按段反馈结果：
+ * 成功段的条目写 pushed_at 并删待发行，失败段的条目留在队列里重试，
+ * 所以已成功段的条目绝不会被重发。
+ *
+ * 只有一段时输出与旧的 `[title, "", ...blocks].join("\n").trim()` 逐字节一致
+ * （标题、空行、条目之间一个空行，结尾不留空行）。
+ */
+export function splitBatchIntoSegments(
+  title: string,
+  items: readonly BatchSegmentItem[],
+  limit = MAX_MESSAGE_CHARS,
+): BatchSegment[] {
+  if (!items.length) return [];
+  const groups: BatchSegmentItem[][] = [];
+  let current: BatchSegmentItem[] = [];
+  let currentLen = 0;
+  for (const item of items) {
+    // 渲染长度 = 标题 + 一个空行 + 条目正文 + 条目之间的空行（每多一条多 2 个字符）
+    const headerLen = groups.length === 0 ? Math.max(title.length, SEGMENT_HEADER_RESERVE) : SEGMENT_HEADER_RESERVE;
+    const nextLen = headerLen + 2 + currentLen + item.text.length + 2 * current.length;
+    if (current.length && nextLen > limit) {
+      groups.push(current);
+      current = [];
+      currentLen = 0;
+    }
+    current.push(item);
+    currentLen += item.text.length;
+  }
+  if (current.length) groups.push(current);
+  return groups.map((group, index) => ({
+    text: [segmentHeader(index, groups.length, title), "", group.map((item) => item.text).join("\n\n")].join("\n").trim(),
+    itemIds: group.map((item) => item.id),
+  }));
 }
 
 /* ------------------------------------------------------------------ *
@@ -1208,7 +1327,21 @@ async function flushBatchInner(force: boolean): Promise<number> {
   // 从库里认领（不是从内存数组里 splice）：跨进程入库 / 关掉再打开推送时，内存那份可能是空的
   const rawTake = claimPending(Math.min(s.maxPerBatch, budget));
   if (!rawTake.length) return 0;
+  // 认领已经拿到：从这里开始不管抛什么错，finally 都要把还没成功处理的认领释放掉，
+  // 否则这些条目要等一个租期（5 分钟）才可能被重试。异常也不能再冒到 `void flushBatch()`
+  // 变成 unhandledRejection（定时器那边也补了 catch，这里兜住释放）。
+  try {
+    return await deliverClaimedBatch(rawTake, s);
+  } finally {
+    releaseClaims(rawTake.map((q) => q.id));
+  }
+}
 
+/**
+ * 认领之后的全部工作：二次回查 DB → 标题/AI 去重 → 按条目边界切段 → 逐段发送并逐段落库。
+ * 认领由调用方的 finally 统一释放，这里不必（也不该）自己 releaseClaims。
+ */
+async function deliverClaimedBatch(rawTake: QueueItem[], s: PushSettings): Promise<number> {
   // 二次回查 DB，避免「队列等待期间被用户关闭 / 加了屏蔽词 / 后台 AI 判非福利」仍然发出去
   const ids = rawTake.map((q) => q.id);
   const ph = ids.map(() => "?").join(",");
@@ -1315,54 +1448,76 @@ status: string;
   const discarded = rawTake.filter((q) => !takeIds.has(q.id)).map((q) => q.id);
   if (discarded.length) removePending(discarded);
   if (!take.length) return 0;
-
-  const blocks: string[] = [];
-  take.forEach((q, i) => {
-    if (hasRoutes && q.route) {
-      blocks.push(`[${q.route.header || q.route.name}]`);
-    }
-    blocks.push(...itemBlock(q.sourceId, q.item, s, i + 1, q.subHits ?? []));
-    blocks.push("");
+  // 每条条目先渲染成一块独立正文；路由头属于它下面那一条，切段时不能被切开
+  const rendered: BatchSegmentItem[] = take.map((q, i) => {
+    const lines: string[] = [];
+    if (hasRoutes && q.route) lines.push(`[${q.route.header || q.route.name}]`);
+    lines.push(...itemBlock(q.sourceId, q.item, s, i + 1, q.subHits ?? []));
+    return { id: q.id, text: lines.join("\n") };
   });
   const batchTitle = s.customHeader
     ? `${s.customHeader} · 汇总 ${take.length} 条`
     : `📦 本轮新发现 ${take.length} 条`;
-  const text = [batchTitle, "", ...blocks].join("\n").trim();
+  // 按条目边界切段（一段 ≤ MAX_MESSAGE_CHARS）：只有一段时与旧行为逐字节一致
+  const segments = splitBatchIntoSegments(batchTitle, rendered, MAX_MESSAGE_CHARS);
+  const byId = new Map(take.map((q) => [q.id, q]));
 
-  try {
-    await sendTelegram(text);
-    const now = new Date().toISOString();
-    // 发送成功后**立刻**落库（同一个事务）：删待发行 + 删认领 + 标记 pushed_at。
-    // 崩溃窗口 = 「fetch 返回」到「事务提交」之间，已经压到最小；
-    // 这段窗口里被杀掉，租期到期后同一条会被重新认领再发一次——推送语义是 at-least-once，
-    // 见 docs/deploy.md「推送语义」。
-    tx(() => {
-      for (const q of take) {
-        run("UPDATE items SET pushed_at = ?, title_key = ? WHERE id = ?", now, titleKey(q.item.title), q.id);
-      }
-      removePending(take.map((q) => q.id));
-      logPush("batch", take.map((q) => q.id), text, take.length, true, null, summarizeReasons(take.map((q) => q.reason)));
-    });
-    console.log("[push] 攒批推送 " + take.length + " 条");
-    return take.length;
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.error("[push] 攒批推送失败:", msg);
-    logPush("batch", take.map((q) => q.id), text, 0, false, msg, summarizeReasons(take.map((q) => q.reason)));
-    // 失败：attempts + 1 并记 last_error；到上限的不再回队（那条留在表里供排查），其余照旧回队重试
-    const retryable = markPendingFailure(take.map((q) => q.id), msg);
-    const giveUp = take.filter((q) => !retryable.has(q.id));
-    if (giveUp.length) {
+  let sentCount = 0;
+  for (const [index, segment] of segments.entries()) {
+    const segmentItems = segment.itemIds.map((id) => byId.get(id)!);
+    const segmentIds = segmentItems.map((q) => q.id);
+    if (segment.text.length > MAX_MESSAGE_CHARS && segmentIds.length === 1) {
+      // 单个条目自己就超长，切不动：照样发出去。换来一条明确的 400 + last_error（永久失败），
+      // 比静默丢掉强，也能在面板上看见。
       console.warn(
-        `[push] ${giveUp.length} 条连续失败 ${MAX_SEND_ATTEMPTS} 次，放弃重试（last_error 已记入 push_pending）: ` +
-          giveUp.map((q) => q.id).join(","),
+        `[push] 条目 ${segmentIds[0]} 单条正文 ${segment.text.length} 字符，超过 ${MAX_MESSAGE_CHARS}，可能被 Telegram 拒绝`,
       );
     }
-    // 释放认领：失败的下一次 flush 立刻能重试，不必等租期到期
-    releaseClaims(take.map((q) => q.id));
-    queue.unshift(...take.filter((q) => retryable.has(q.id)));
-    return 0;
+    try {
+      await sendTelegram(segment.text);
+      const now = new Date().toISOString();
+      // 发送成功后**立刻**落库（同一个事务）：删待发行 + 删认领 + 标记 pushed_at，只针对**本段**的条目。
+      // 崩溃窗口 = 「fetch 返回」到「事务提交」之间，已经压到最小；
+      // 这段窗口里被杀掉，租期到期后同一条会被重新认领再发一次——推送语义是 at-least-once，
+      // 见 docs/deploy.md「推送语义」。
+      tx(() => {
+        for (const q of segmentItems) {
+          run("UPDATE items SET pushed_at = ?, title_key = ? WHERE id = ?", now, titleKey(q.item.title), q.id);
+        }
+        removePending(segmentIds);
+        logPush("batch", segmentIds, segment.text, segmentItems.length, true, null, summarizeReasons(segmentItems.map((q) => q.reason)));
+      });
+      sentCount += segmentItems.length;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const where = segments.length > 1 ? `第 ${index + 1}/${segments.length} 段（${segmentIds.length} 条）` : `${segmentIds.length} 条`;
+      console.error("[push] 攒批推送失败（" + where + "）:", msg);
+      logPush("batch", segmentIds, segment.text, 0, false, msg, summarizeReasons(segmentItems.map((q) => q.reason)));
+      // 失败只影响**本段**：按可重试 / 永久失败分类处理，已成功段落里的条目不会回队、不会重发
+      const permanent = isPermanentTelegramError(err);
+      const retryable = markPendingFailure(segmentIds, err);
+      if (permanent) {
+        console.warn(
+          `[push] ${where} 命中永久失败（4xx 配置性问题，不计 attempts、不再重试，last_error 已记入 push_pending）: ` +
+            segmentIds.join(","),
+        );
+      }
+      const giveUp = segmentItems.filter((q) => !retryable.has(q.id) && !permanent);
+      if (giveUp.length) {
+        console.warn(
+          `[push] ${giveUp.length} 条连续失败 ${MAX_SEND_ATTEMPTS} 次，放弃重试（last_error 已记入 push_pending）: ` +
+            giveUp.map((q) => q.id).join(","),
+        );
+      }
+      // 认领统一由 flushBatchInner 的 finally 释放：失败的下一次 flush 立刻能重试，不必等租期到期
+      queue.unshift(...segmentItems.filter((q) => retryable.has(q.id)));
+    }
   }
+
+  if (sentCount) {
+    console.log("[push] 攒批推送 " + sentCount + " 条" + (segments.length > 1 ? "（分 " + segments.length + " 段）" : ""));
+  }
+  return sentCount;
 }
 
 /* ------------------------------------------------------------------ *
@@ -1421,12 +1576,16 @@ export function recentPushLog(limit = 30) {
 export function pushStats() {
   const since = new Date(Date.now() - 3_600_000).toISOString();
   const day = new Date(Date.now() - 86_400_000).toISOString();
+  const pending = pushPendingStats();
   return {
     pushedLastHour: pushedLastHour(),
     pushedLast24h:
       get<{ n: number }>("SELECT COUNT(*) AS n FROM items WHERE pushed_at IS NOT NULL AND pushed_at >= ?", day)?.n ?? 0,
     totalPushed: get<{ n: number }>("SELECT COUNT(*) AS n FROM items WHERE pushed_at IS NOT NULL")?.n ?? 0,
-    queued: queueSize(),
+    // 队列里还能发的条数：不含「已放弃重试」与「永久失败」，那两个单独暴露，否则整批失败会看起来一切正常
+    queued: pending.pending,
+    givenUp: pending.givenUp,
+    permanentlyFailed: pending.permanentlyFailed,
     lastHourLogs: get<{ n: number }>("SELECT COUNT(*) AS n FROM push_log WHERE created_at >= ?", since)?.n ?? 0,
     failures: get<{ n: number }>("SELECT COUNT(*) AS n FROM push_log WHERE ok = 0 AND created_at >= ?", day)?.n ?? 0,
   };

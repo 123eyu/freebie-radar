@@ -309,6 +309,24 @@ export function PushPanel({
                 <span className="text-ink-500">{t("推送失败")}</span>
               </div>
             )}
+            {/* 「已放弃」与「永久失败」必须显示：这两个数以前没有任何出口，
+                配置性错误（bot 被踢 / 文本超限）导致整批发不出去时，面板上只剩 「推送失败」而不见条目。 */}
+            {(stats?.givenUp ?? 0) > 0 && (
+              <div title={t("连续重试 {n} 次仍未成功，已停止重试，行仍留在 push_pending 里", { n: 8 })}>
+                <span className="block font-mono text-[18px] font-semibold tabular-nums text-alert">
+                  {stats?.givenUp ?? 0}
+                </span>
+                <span className="text-ink-500">{t("已放弃重试")}</span>
+              </div>
+            )}
+            {(stats?.permanentlyFailed ?? 0) > 0 && (
+              <div title={t("Telegram 返回 4xx（bot 被踢 / chat_id 错误 / 正文超长），重试无意义，已标永久失败")}>
+                <span className="block font-mono text-[18px] font-semibold tabular-nums text-alert">
+                  {stats?.permanentlyFailed ?? 0}
+                </span>
+                <span className="text-ink-500">{t("永久失败")}</span>
+              </div>
+            )}
           </div>
         </div>
 

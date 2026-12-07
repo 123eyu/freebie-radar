@@ -1,7 +1,7 @@
 import { config } from "./config.ts";
-import { all, get, run } from "./db.ts";
+import { all, get, run, tx } from "./db.ts";
 import { decryptSecret, encryptSecret, maskBotToken } from "./crypto.ts";
-import { detectTelegramChatIds, sendTelegramWith, type DetectedChat } from "./telegram.ts";
+import { detectTelegramChatIds, isPermanentTelegramError, sendTelegramWith, type DetectedChat } from "./telegram.ts";
 import {
   DEFAULT_SETTINGS,
   getPushSettings,
@@ -224,7 +224,18 @@ export function loadUserSubscriptions(userId: number): string[] {
  * 送达记录
  * ------------------------------------------------------------------ */
 
-type DeliveryStatus = "queued" | "sent" | "failed";
+/**
+ * 个人投递行的状态机：queued →（认领）sending → sent / failed，失败可退回 queued。
+ * `sending` 是认领态：行被这个状态占住，别的进程不会再选中它；进程崩溃留下的 `sending`
+ * 由 resetStaleDeliveryClaims 按租期复位。schema 里 status 只是 `TEXT NOT NULL`，没有 CHECK，不用改约束。
+ */
+type DeliveryStatus = "queued" | "sending" | "sent" | "failed";
+
+/** 认领租期：一次 sendMessage 有 15 秒超时，5 分钟足够兜住崩溃，又不至于卡住太久。 */
+const DELIVERY_CLAIM_TTL_MS = 5 * 60_000;
+
+/** 认领者标识：写进 user_push_delivery_claims 便于排查是谁拿着。 */
+const DELIVERY_CLAIM_OWNER = `pid-${process.pid}`;
 
 function recordDelivery(userId: number, itemId: number, status: DeliveryStatus, titleKey: string | null, reason: string, routeName: string | null): boolean {
   const now = new Date().toISOString();
@@ -255,6 +266,78 @@ function markSent(userId: number, itemIds: readonly number[]): void {
     ...itemIds,
   );
   run("UPDATE user_push_configs SET last_pushed_at = ? WHERE user_id = ?", now, userId);
+}
+
+/**
+ * 认领用的条件 UPDATE：只有 `status` 还是 queued 时才把它改成 sending，`changes === 1` 才算拿到。
+ * 导出是为了让测试能直接在同一张表上跑两条连接验证原子性（同 push.ts 的 PUSH_CLAIM_SQL）。
+ */
+export const DELIVERY_CLAIM_SQL = "UPDATE user_push_deliveries SET status = 'sending' WHERE id = ? AND status = 'queued'";
+
+/**
+ * 认领一批待投递行。返回真正拿到手的 delivery id。
+ *
+ * 为什么不能「SELECT 出来就直接发」：SELECT status='queued' 之后、发送之前没有任何中间态，
+ * 两个进程共库会各发一次；发送成功后、写 status='sent' 之前进程被杀，行还停在 queued，
+ * 下一轮整批重发。所以这里做两件事：
+ *   1. 回查当前状态：不是 queued（可能已经被上一轮/别的进程发完写成 sent、或正在 sending、或已 failed）就跳过；
+ *   2. 条件 UPDATE `WHERE id = ? AND status = 'queued'`，只有 changes === 1 才算拿到——
+ *      这是原子判定，另一个连接同时抢同一行时只会有一个拿到。
+ * 状态更新与认领时间写在同一事务里，外部要么看到「queued 且无认领」，要么看到「sending + 认领记录」。
+ */
+function claimDeliveries(rows: readonly { id: number }[]): number[] {
+  const claimed: number[] = [];
+  const now = new Date().toISOString();
+  for (const row of rows) {
+    const current = get<{ status: string }>("SELECT status FROM user_push_deliveries WHERE id = ?", row.id);
+    if (!current || current.status !== "queued") continue;
+    const won = tx(() => {
+      const res = run(DELIVERY_CLAIM_SQL, row.id);
+      if (Number(res.changes) !== 1) return false;
+      run(
+        `INSERT INTO user_push_delivery_claims (delivery_id, claimed_at, claimed_by) VALUES (?, ?, ?)
+         ON CONFLICT(delivery_id) DO UPDATE SET claimed_at = excluded.claimed_at, claimed_by = excluded.claimed_by`,
+        row.id,
+        now,
+        DELIVERY_CLAIM_OWNER,
+      );
+      return true;
+    });
+    if (won) claimed.push(row.id);
+  }
+  return claimed;
+}
+
+/** 放掉认领记录（发送成功 / 失败 / 被过滤掉之后都要放，否则要等租期）。 */
+function releaseDeliveryClaims(deliveryIds: readonly number[]): void {
+  if (!deliveryIds.length) return;
+  const ph = deliveryIds.map(() => "?").join(",");
+  run(`DELETE FROM user_push_delivery_claims WHERE delivery_id IN (${ph})`, ...deliveryIds);
+}
+
+/** 把认领过的行收敛到 queued / failed（成功走 markSent，顺带更新 last_pushed_at）。 */
+function settleDeliveries(deliveryIds: readonly number[], status: "queued" | "failed"): void {
+  if (!deliveryIds.length) return;
+  const ph = deliveryIds.map(() => "?").join(",");
+  run(`UPDATE user_push_deliveries SET status = ? WHERE id IN (${ph})`, status, ...deliveryIds);
+}
+
+/**
+ * 卡住的 `sending` 复位：进程在「发送成功」与「写 status='sent'」之间被杀，行会一直停在 sending。
+ * 超过租期的复位成 queued（推送语义 at-least-once：宁可重发一次也不静默丢）；没有认领记录的
+ * sending 行属于异常残留，一并复位。启动时与每轮冲刷前都调一次，两个进程共库时也能互相兜底。
+ */
+export function resetStaleDeliveryClaims(maxAgeMs = DELIVERY_CLAIM_TTL_MS): number {
+  const staleBefore = new Date(Date.now() - maxAgeMs).toISOString();
+  const res = run(
+    `UPDATE user_push_deliveries SET status = 'queued'
+      WHERE status = 'sending'
+        AND (id IN (SELECT delivery_id FROM user_push_delivery_claims WHERE claimed_at < ?)
+             OR id NOT IN (SELECT delivery_id FROM user_push_delivery_claims))`,
+    staleBefore,
+  );
+  run("DELETE FROM user_push_delivery_claims WHERE claimed_at < ?", staleBefore);
+  return Number(res.changes);
 }
 
 function sentLastHour(userId: number): number {
@@ -539,6 +622,13 @@ async function dispatchForUser(user: ActiveUser, sourceId: string, fresh: FreshI
  * ------------------------------------------------------------------ */
 
 export async function flushUserBatches(force = false, userId?: number): Promise<number> {
+  // 每轮先兜一次崩溃残留：两个进程共库时，A 崩了留下的 sending 要能被 B 捞回来
+  try {
+    const revived = resetStaleDeliveryClaims();
+    if (revived) console.log(`[user-push] ${revived} 条卡住的 sending 投递已复位成 queued`);
+  } catch (err) {
+    console.error("[user-push] 复位 sending 投递失败:", err instanceof Error ? err.message : err);
+  }
   const users = activeUsers(userId);
   if (!users.length) return 0;
   let total = 0;
@@ -587,6 +677,28 @@ async function flushOneUser(user: ActiveUser, force: boolean): Promise<number> {
   );
   if (!rows.length) return 0;
 
+  // 认领：只有拿到 changes === 1 的行才归本次发送。抢不到的行可能正被别的进程发送、
+  // 或者上一轮已经发完写成 sent（回查时已跳过）——它们保持原样，这里一律不碰。
+  const claimedIds = claimDeliveries(rows);
+  if (!claimedIds.length) return 0;
+  const claimedSet = new Set(claimedIds);
+  const mine = rows.filter((row) => claimedSet.has(row.id));
+  try {
+    return await deliverClaimedUserBatch(user, s, mine);
+  } finally {
+    // 兜底：任何没走到 sent/failed 的认领都要放掉，否则要等一个租期
+    releaseDeliveryClaims(claimedIds);
+  }
+}
+
+/** 认领之后的部分：二次回查 → 渲染 → 发送 → 收敛状态。认领由调用方 finally 负责释放。 */
+async function deliverClaimedUserBatch(
+  user: ActiveUser,
+  s: PushSettings,
+  rows: readonly { id: number; item_id: number; reason: string | null; route_name: string | null }[],
+): Promise<number> {
+  if (!rows.length) return 0;
+
   const ids = rows.map((r) => r.item_id);
   const ph = ids.map(() => "?").join(",");
   const dbRows = all<{
@@ -623,7 +735,8 @@ async function flushOneUser(user: ActiveUser, force: boolean): Promise<number> {
   const hasRoutes = s.routes?.some((r) => r.enabled);
 
   // 二次回查：队列等待期间被关闭 / 加了屏蔽词 / AI 改判的，一律不发
-  const picked: { row: (typeof dbRows)[number]; item: FreshItem; subHits: string[]; route: PushRoute | null; reason: string }[] = [];
+  // deliveryId 一定要带上：后面收敛状态、判断「哪些被过滤掉」靠的是投递行 id，不是 item id
+  const picked: { deliveryId: number; row: (typeof dbRows)[number]; item: FreshItem; subHits: string[]; route: PushRoute | null; reason: string }[] = [];
   for (const q of rows) {
     const r = byId.get(q.item_id);
     if (!r || r.status !== "active" || hidden.has(r.id)) continue;
@@ -657,19 +770,13 @@ async function flushOneUser(user: ActiveUser, force: boolean): Promise<number> {
     const subHits = matchUserSubscriptions(item, subKeywords);
     const route = hasRoutes ? matchRoute({ ...item, sourceId: r.source_id }, s.routes) : null;
     if (hasRoutes && !route) continue;
-    picked.push({ row: r, item, subHits, route, reason: q.reason ?? "攒批汇总" });
+    picked.push({ deliveryId: q.id, row: r, item, subHits, route, reason: q.reason ?? "攒批汇总" });
   }
-  const pickedIds = new Set(picked.map((p) => p.item.id));
-  for (const q of rows) {
-    if (!pickedIds.has(q.item_id)) run("UPDATE user_push_deliveries SET status = 'failed' WHERE id = ?", q.id);
-  }
-  if (!picked.length) {
-    // 全被过滤掉：标记为 failed，避免永远卡在队列里
-    for (const q of rows) {
-      run("UPDATE user_push_deliveries SET status = 'failed' WHERE id = ?", q.id);
-    }
-    return 0;
-  }
+  const pickedIds = new Set(picked.map((p) => p.deliveryId));
+  const filteredOut = rows.filter((q) => !pickedIds.has(q.id)).map((q) => q.id);
+  // 被二次回查挡掉的直接标 failed：留在队列里只会每轮重查一遍，永远不会发出去
+  if (filteredOut.length) settleDeliveries(filteredOut, "failed");
+  if (!picked.length) return 0;
 
   const header = picked[0]!.route?.header ?? s.customHeader ?? "📦 资源雷达 · 攒批汇总";
   const lines: string[] = [`${header}（${picked.length} 条）`];
@@ -681,6 +788,7 @@ async function flushOneUser(user: ActiveUser, force: boolean): Promise<number> {
 
   try {
     await sendToUser(user, text);
+    // 成功：markSent 顺带更新 last_pushed_at；认领记录由 flushOneUser 的 finally 统一释放
     markSent(user.userId, picked.map((p) => p.item.id));
     logUserPush(user.userId, "batch", picked.map((p) => p.item.id), text, true, null, null);
     run("UPDATE user_push_configs SET last_flush_at = ? WHERE user_id = ?", new Date().toISOString(), user.userId);
@@ -689,6 +797,11 @@ async function flushOneUser(user: ActiveUser, force: boolean): Promise<number> {
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     logUserPush(user.userId, "batch", picked.map((p) => p.item.id), text, false, msg, null);
+    // 4xx（bot 被踢 / chat_id 错 / 文本超限）退多少轮都一样，直接 failed；
+    // 网络与 5xx 退回 queued，下一轮继续试（沿用这里「失败就留着」的语义）。
+    const permanent = isPermanentTelegramError(err);
+    settleDeliveries(picked.map((p) => p.deliveryId), permanent ? "failed" : "queued");
+    if (permanent) console.warn(`[user-push] 用户 ${user.userId} 命中永久失败（4xx，不再重试）: ${msg}`);
     return 0;
   }
 }
@@ -815,6 +928,13 @@ let userSchedulerStarted = false;
 
 export function startUserPushScheduler(): void {
   userSchedulerStarted = true;
+  // 启动先复位上一次进程崩溃留下的 sending 行，否则它们会一直卡着直到下一次冲刷顺带处理
+  try {
+    const revived = resetStaleDeliveryClaims();
+    if (revived) console.log(`[user-push] ${revived} 条卡住的 sending 投递已复位成 queued`);
+  } catch (err) {
+    console.error("[user-push] 复位 sending 投递失败:", err instanceof Error ? err.message : err);
+  }
   scheduleUserFlush();
 }
 

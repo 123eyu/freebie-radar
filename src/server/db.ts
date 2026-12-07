@@ -618,6 +618,28 @@ const MIGRATIONS: string[] = [
   `
   CREATE INDEX IF NOT EXISTS idx_runs_started ON runs(started_at);
   `,
+  /* v39：推送链路的两个「状态位」，都不给既有表加列。
+     原因和 v34/v37 一样：migrate() 只跑 `current <= v < MIGRATIONS.length` 的那几段，而测试会
+     把 PRAGMA user_version 回拨后重跑一遍；ALTER TABLE ADD COLUMN 第二次执行就撞 duplicate column，
+     所以承载状态一律用 `CREATE TABLE IF NOT EXISTS` 的独立表（天然可重放）。
+
+     push_permanent_failures：4xx 这类配置性错误的落点（400 文本超限、401 token 失效、403 bot 被踢、
+     404 chat 不存在）。push_pending 里的行要保留（last_error 供排查），但不能再被 claimPending 认领、
+     也不能算进「攒批队列」——否则「配置错了整批发不出去」在面板上看起来一切正常。
+     user_push_delivery_claims：个人投递的认领时间。`user_push_deliveries.status='sending'` 表示已被
+     某个进程认领、发送中；这张表只回答「这条 sending 卡了多久」，超过租期复位成 queued（进程崩溃兜底）。 */
+  `
+  CREATE TABLE IF NOT EXISTS push_permanent_failures (
+    item_id   INTEGER PRIMARY KEY,
+    error     TEXT NOT NULL,
+    failed_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS user_push_delivery_claims (
+    delivery_id INTEGER PRIMARY KEY,
+    claimed_at  TEXT NOT NULL,
+    claimed_by  TEXT NOT NULL
+  );
+  `,
 ];
 
 export function dbPath(): string {

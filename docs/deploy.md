@@ -166,6 +166,9 @@ docker compose up -d --build
 - 发送成功后，删待发行、删认领、写 `items.pushed_at` 在**同一个事务**里完成，崩溃窗口只有「HTTP 请求返回 → 事务提交」这一瞬；
 - 如果进程正好在这个窗口里被杀掉，认领行不会被清理，**5 分钟租期**后同一条会被重新认领并再发一次；
 - 数据库与推送是两个系统，没有跨系统事务，所以「零重复」做不到；宁可重复一条，也不要静默丢一条。
+- 一次 flush 的正文超过 Telegram 4096 上限时会**按条目边界切成多段**依次发送，每段单独落库：某段失败只把该段的条目留在队列，已成功段落的条目不会再发；
+- 失败分两类：网络 / 5xx / 429 计入 `attempts`（8 次后放弃，`push_pending.last_error` 保留），4xx（400 正文超限、401 token 失效、403 bot 被踢、404 chat 不存在）属于配置问题，**一次都不重试**，标记落在 `push_permanent_failures`，两类都在推送面板上计数；
+- 个人投递（`user_push_deliveries`）同样先认领再发送：`status='queued'` 用条件 UPDATE 改成 `sending`（`changes === 1` 才算拿到），发送成功写 `sent`、失败回 `queued`（可重试）或 `failed`（永久），崩溃留下的 `sending` 超过 5 分钟租期会复位成 `queued`（认领时间在 `user_push_delivery_claims`）。
 
 要消除重复只能靠下游幂等（例如按 `item.id` 去重）。排查重复推送时先看 `push_pending_claims.claimed_by` 与 `push_log`，再确认是否发生过重启。
 ## 公开站的日报与周报

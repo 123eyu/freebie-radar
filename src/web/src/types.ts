@@ -197,7 +197,12 @@ export type PushPayload = {
     pushedLastHour: number;
     pushedLast24h: number;
     totalPushed: number;
+    /** 队列里还能发的条数（不含已放弃重试 / 永久失败的） */
     queued: number;
+    /** 重试到上限后放弃的条数（留在 push_pending 里供排查） */
+    givenUp: number;
+    /** 4xx 配置性错误、一次都不重试的条数 */
+    permanentlyFailed: number;
     lastHourLogs: number;
     failures: number;
   };
