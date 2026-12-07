@@ -1168,3 +1168,60 @@ test("VPS Cookie 托管：支持 Header/JSON 解析、脱敏查询及触发 xhs-
     mockSrv.close();
   }
 });
+
+/**
+ * selfhost（默认部署形态）没有游客概念：GUEST_HIDDEN_CATEGORIES 自动失效。
+ * 这条与 security.test.ts 的「游客可见性」互为对照——同一批请求在自建模式下行为必须与改动前一致。
+ */
+test("selfhost 模式：隐藏分类不影响 RSS / 日报 / 详情，详情仍带正文", async () => {
+  const selfhostStamp = new Date().toISOString();
+  const seed = (id: number, category: string, status: string, title: string) => run(
+    `INSERT INTO items(id,source_id,external_id,url,url_key,title,title_key,category,kind,score,is_free,obtain,status,content,summary,first_seen_at,last_seen_at,published_at)
+     VALUES(?,'test',?,?,?,?,?,?,'info',90,1,'free',?,?,?,?,?,?)`,
+    id, `selfhost-${id}`, `https://example.com/selfhost/${id}`, `example.com/selfhost/${id}`,
+    title, `selfhost-title-${id}`, category, status, "自建站正文".repeat(100), "摘要",
+    selfhostStamp, selfhostStamp, selfhostStamp,
+  );
+  seed(301, "pan", "active", "自建站网盘资源");
+  run(
+    "INSERT INTO digests(date,item_ids,payload,created_at) VALUES(?,?,?,?)",
+    "2026-02-02", JSON.stringify([301]), JSON.stringify({ text: "自建日报" }), selfhostStamp,
+  );
+
+  const rss = await (await app.request("/rss.xml?limit=100")).text();
+  assert.ok(rss.includes("自建站网盘资源"));
+  const digest = (await (await app.request("/api/digests/2026-02-02")).json()) as { items: { id: number; content?: string }[] };
+  assert.deepEqual(digest.items.map((item) => item.id), [301]);
+  assert.ok(digest.items[0]!.content && digest.items[0]!.content!.length > 0);
+  const detail = (await (await app.request("/api/items/301")).json()) as { content?: string };
+  assert.ok(detail.content && detail.content.length > 0);
+});
+
+/**
+ * 同一族的两条通道在自建站必须保持原样：related 能展开隐藏分类并带正文，日报候选也能进 pan 条目。
+ * 与 security.test.ts 里对应的游客断言互为对照。
+ */
+test("selfhost 模式：related 与日报候选仍包含隐藏分类（没有游客概念）", async () => {
+  const stamp2 = new Date().toISOString();
+  const seed = (id: number, title: string, titleKey: string, category: string) => run(
+    `INSERT INTO items(id,source_id,external_id,url,url_key,title,title_key,category,kind,score,is_free,obtain,status,ai_keep,ai,content,summary,first_seen_at,last_seen_at,published_at)
+     VALUES(?,'test',?,?,?,?,?,?,'freebie',95,1,'free','active',1,'{"keep":true}',?,?,?,?,?)`,
+    id, `selfhost2-${id}`, `https://example.com/selfhost2/${id}`, `example.com/selfhost2/${id}`,
+    title, titleKey, category, "自建站正文".repeat(100), "摘要",
+    stamp2, stamp2, stamp2,
+  );
+  seed(311, "自建站网盘资源：同一门网课（原帖）", "selfhost-pan-key", "pan");
+  seed(312, "免费领取软件授权（自建站）", "selfhost-soft-key", "software");
+  seed(313, "自建站网盘资源：同一门网课（转载）", "selfhost-pan-key", "pan");
+
+  const related = (await (await app.request("/api/items/311/related")).json()) as { items: { id: number; content?: string }[] };
+  const relatedIds = related.items.map((item) => item.id);
+  assert.ok(relatedIds.includes(313));
+  assert.ok(related.items.find((item) => item.id === 313)!.content?.length);
+
+  const { pickDaily, pickWeekly } = await import("../src/server/digest.ts");
+  const dailyIds = pickDaily(new Date(), 50).map((item) => item.id);
+  assert.ok(dailyIds.includes(311) && dailyIds.includes(312));
+  const weeklyIds = pickWeekly(new Date(), 50).map((item) => item.id);
+  assert.ok(weeklyIds.includes(311) && weeklyIds.includes(312));
+});

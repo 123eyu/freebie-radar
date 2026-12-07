@@ -417,6 +417,18 @@ function createClusterScope(): (kind: string | null | undefined, category: strin
  */
 type QueryScope = { userId: number | null; publicMode: boolean; /** 管理员可在公开站查看 review/ignored 等非 active 状态 */ adminView?: boolean };
 
+/**
+ * 游客口径的唯一入口：公开站未登录访客看不到 `GUEST_HIDDEN_CATEGORIES`（默认 pan/course，版权敏感）。
+ * 这条规则只写在 `buildItemsQuery` 里时，RSS / 日报 / 详情 / 相关条目就是后门——凡是「公开可取」的通道都必须经过这里。
+ * 返回 null 表示不隐藏：自建站没有游客概念，已登录用户按账号语义（与 `/api/items` 一致），或没配隐藏分类。
+ * `prefix` 用于带 JOIN 的查询（如 `items.`），避免列名有歧义。
+ */
+function guestHiddenClause(scope: { publicMode: boolean; userId: number | null }, prefix = ""): { clause: string; params: string[] } | null {
+  if (!scope.publicMode || scope.userId !== null || !config.guestHiddenCategories.length) return null;
+  const hidden = config.guestHiddenCategories;
+  return { clause: `COALESCE(${prefix}category, 'other') NOT IN (${hidden.map(() => "?").join(",")})`, params: [...hidden] };
+}
+
 function buildItemsQuery(
   input: Record<string, string | undefined>,
   rules: BlockRule[],
@@ -473,10 +485,10 @@ function buildItemsQuery(
   // 这两个分类聚合的是第三方网盘分享链接，公开展示等于向公众提供侵权作品指引。
   // 只在公开站生效：自部署（SITE_MODE=selfhost）没有游客概念，全部分类可见。
   // 这样「一键切换」只需改 SITE_MODE，不用再单独设 GUEST_HIDDEN_CATEGORIES。
-  if (scope.publicMode && scope.userId === null && config.guestHiddenCategories.length) {
-    const hidden = config.guestHiddenCategories;
-    where.push(`COALESCE(category, 'other') NOT IN (${hidden.map(() => "?").join(",")})`);
-    params.push(...hidden);
+  const guestHidden = guestHiddenClause(scope);
+  if (guestHidden) {
+    where.push(guestHidden.clause);
+    params.push(...guestHidden.params);
   }
   // 反向排除分类：真福利频道要把「网盘资源 / 网课教程」这类长期资料型内容挡在外面
   if (q.excludeCategory) {
@@ -863,15 +875,20 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   app.get("/api/items/:id/related", (c) => {
     const id = Number(c.req.param("id"));
     if (!Number.isFinite(id)) return c.json({ error: "bad id" }, 400);
+    // 与详情同口径：游客拿不到隐藏分类（也不看非 active），并且只给列表字段——正文只走详情。
+    // self 与 members 两条路径都要过，只拦一条等于没拦（members 的池子是按 self 的 kind/category 拉的）。
+    const viewer = identityOf(c);
+    const guest = guestHiddenClause({ publicMode: viewer.siteMode === "public", userId: viewer.user?.id ?? null }, "items.");
     const self = get<ItemRow & { source_name?: string }>(
       `SELECT items.*, s.name AS source_name
          FROM items LEFT JOIN sources s ON s.id = items.source_id
-        WHERE items.id = ?`,
+        WHERE items.id = ?` + (guest ? ` AND ${guest.clause} AND items.status = 'active'` : ""),
       id,
+      ...(guest?.params ?? []),
     );
     if (!self) return c.json({ items: [] });
 
-// 与列表的「N 个来源」用同一个池子：同 (kind, category) 分组的 active 条目。
+    // 与列表的「N 个来源」用同一个池子：同 (kind, category) 分组的 active 条目。
     // 这样徽标数字一定等于展开条数 + 1；列表里那个数字就是这么算出来的。
     const pool = loadClusterPool(self.kind, self.category, clusterSince());
     const index = buildClusterIndex(pool);
@@ -882,12 +899,19 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
       .slice(0, 200);
     if (!memberIds.length) return c.json({ items: [] });
 
+    const placeholders = memberIds.map(() => "?").join(",");
     const members = all<ItemRow & { source_name?: string }>(
-      `SELECT items.*, s.name AS source_name
-         FROM items LEFT JOIN sources s ON s.id = items.source_id
-        WHERE items.id IN (${memberIds.map(() => "?").join(",")})
-        ORDER BY items.score DESC, items.id ASC`,
+      guest
+        // 游客：列表字段（不含正文）+ 同一套可见性；子查询写法避免 LIST_COLUMNS 的裸列名在 JOIN 里歧义
+        ? `SELECT c.*, s.name AS source_name FROM (SELECT ${LIST_COLUMNS} FROM items WHERE items.id IN (${placeholders}) AND ${guest.clause} AND items.status = 'active') c
+             LEFT JOIN sources s ON s.id = c.source_id
+            ORDER BY c.score DESC, c.id ASC`
+        : `SELECT items.*, s.name AS source_name
+             FROM items LEFT JOIN sources s ON s.id = items.source_id
+            WHERE items.id IN (${placeholders})
+            ORDER BY items.score DESC, items.id ASC`,
       ...memberIds,
+      ...(guest?.params ?? []),
     );
     return c.json({
       items: members.map((r) => ({ ...shape(r, [], null), sourceName: r.source_name ?? r.source_id })),
@@ -922,9 +946,16 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   });
 
   app.get("/api/items/:id", (c) => {
-    const row = get<ItemRow>("SELECT * FROM items WHERE id = ?", Number(c.req.param("id")));
-    if (!row) return c.json({ error: "not found" }, 404);
     const id = identityOf(c);
+    // 游客只想拦「隐藏分类」：命中隐藏分类按 404（id 自增可枚举，不能靠猜 id 拿到内容），
+    // 其它分类的详情照旧返回全文——正文是公开站的产品功能，别被这次安全修复顺手砍掉。
+    const guestHidden = guestHiddenClause({ publicMode: id.siteMode === "public", userId: id.user?.id ?? null });
+    const row = get<ItemRow>(
+      "SELECT * FROM items WHERE id = ?" + (guestHidden ? ` AND ${guestHidden.clause}` : ""),
+      Number(c.req.param("id")),
+      ...(guestHidden?.params ?? []),
+    );
+    if (!row) return c.json({ error: "not found" }, 404);
     if (id.siteMode === "public" && !id.isAdmin && row.status !== "active") return c.json({ error: "not found" }, 404);
     const pubUser = id.siteMode === "public" ? (id.user?.id ?? null) : null;
     const subKeywords =
@@ -1642,7 +1673,10 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   });
 
   app.get("/api/hot", (c) => {
-    return c.json(buildHotReport(Number(c.req.query("hours") ?? 24), c.req.query("scope")));
+    const viewer = identityOf(c);
+    // 热点报告是站级聚合，但「能看到哪些分类」是个人的：游客口径传进去，缓存键会跟着变。
+    const guestHidden = guestHiddenClause({ publicMode: viewer.siteMode === "public", userId: viewer.user?.id ?? null });
+    return c.json(buildHotReport(Number(c.req.query("hours") ?? 24), c.req.query("scope"), guestHidden?.params ?? []));
   });
 
   app.get("/api/source-quality", (c) => {
@@ -1692,12 +1726,27 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     } catch {
       text = "";
     }
+    const id = identityOf(c);
+    // 日报和列表共用同一套可见性：游客不能靠「按日期取日报」拿到隐藏分类，也不能看到非 active 的条目。
+    // 游客连带正文一起收紧（id 可枚举，正文是最值得薅的部分）；已登录用户与自建站维持原样。
+    const guestHidden = guestHiddenClause({ publicMode: id.siteMode === "public", userId: id.user?.id ?? null });
+    const digestFilters: string[] = [];
+    const digestParams: SqlValue[] = [];
+    if (id.siteMode === "public" && !id.isAdmin) digestFilters.push("status = 'active'");
+    if (guestHidden) {
+      digestFilters.push(guestHidden.clause);
+      digestParams.push(...guestHidden.params);
+    }
     const rawItems = ids.length
-      ? all<ItemRow>(`SELECT * FROM items WHERE id IN (${ids.map(() => "?").join(",")})`, ...ids)
+      ? all<ItemRow>(
+          `SELECT ${guestHidden ? LIST_COLUMNS : "*"} FROM items WHERE id IN (${ids.map(() => "?").join(",")})` +
+            (digestFilters.length ? ` AND ${digestFilters.join(" AND ")}` : ""),
+          ...ids,
+          ...digestParams,
+        )
       : [];
     const orderMap = new Map(ids.map((id, i) => [id, i]));
     const items = [...rawItems].sort((a, b) => (orderMap.get(a.id) ?? 9999) - (orderMap.get(b.id) ?? 9999));
-    const id = identityOf(c);
     const subKeywords =
       id.siteMode === "public" && id.user
         ? loadUserSubscriptions(id.user.id)
@@ -1707,7 +1756,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
       created_at: row.created_at,
       pushed_at: row.pushed_at,
       text,
-      count: ids.length,
+      count: items.length,
       items: applyUserStates(
         items.map((r) => shape(r, subKeywords)),
         id.siteMode === "public" ? (id.user?.id ?? null) : null,
@@ -2214,7 +2263,9 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     const q = c.req.query();
     const limit = Math.min(Math.max(Number(q.limit ?? 50), 1), 100);
     const rules = loadActiveBlockRules();
-    const items = rssQuery(q, rules, { userId: null, publicMode: false }, limit);
+    // 公开 Feed 一律按**游客**口径取数：公开站隐藏版权敏感分类（guestHiddenClause），
+    // 自建站没有游客概念，同一行代码自动退化成原来的行为。ETag/缓存头也按公开内容缓存。
+    const items = rssQuery(q, rules, { userId: null, publicMode: siteMode === "public" }, limit);
     const qs = new URLSearchParams(q as Record<string, string>).toString();
     return sendFeed(
       c,
@@ -2381,6 +2432,9 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     const limit = Math.min(Math.max(Number(q.limit ?? 50), 1), 100);
     const cfg = getUserPushConfig(user.id);
     const rules = loadUserBlockRules(user.id, cfg.useGlobalBlocks);
+    // 个人 token 是「这个账号」的视角，不是游客：GUEST_HIDDEN_CATEGORIES 只拦未登录访客，
+    // 所以这里 userId = 用户 → guestHiddenClause 返回 null，与登录态 /api/items 的可见范围一致
+    // （个人稿/推送也可能引用 pan/course 的条目，登录用户看得到）。
     let items = rssQuery(q, rules, { userId: user.id, publicMode: true }, mode === "feed" ? limit : 200);
 
     if (mode === "push") {

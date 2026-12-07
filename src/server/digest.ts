@@ -1,4 +1,4 @@
-import { config } from "./config.ts";
+import { config, isPublicSite } from "./config.ts";
 import { all, get, run } from "./db.ts";
 import { CATEGORY_LABEL, dedupeByTitle, KIND_LABEL, type ContentKind, type DedupeEntry } from "./enrich/index.ts";
 import { hasValueSignal, isNoiseTitle } from "./enrich/noise.ts";
@@ -60,6 +60,20 @@ function recentDigestPushed(day: string): { ids: Set<number>; seeds: DedupeEntry
   );
   return { ids, seeds };
 }
+/**
+ * 日报/周报会发布到公开站（网页日报页、RSS、Telegram 频道），所以**生成时**就按公开视图的口径
+ * 剔除隐藏分类：与 `routes.ts` 的 `guestHiddenClause` 同源（同一份 `GUEST_HIDDEN_CATEGORIES`，
+ * 同样只在 `SITE_MODE=public` 生效），区别是这里在生成期一次性定格，不做请求级判断——
+ * 否则正文明日仍会提到网盘/网课标题，游客从 `/api/digests/:date` 的 text 里照样能读到。
+ */
+function digestHiddenCategories(): string[] {
+  return isPublicSite ? config.guestHiddenCategories : [];
+}
+
+/** 拼成 `AND COALESCE(category,'other') NOT IN (?,?)`；没有隐藏分类时返回空串。 */
+function hiddenCategoryFilter(hidden: string[]): string {
+  return hidden.length ? ` AND COALESCE(category, 'other') NOT IN (${hidden.map(() => "?").join(",")})` : "";
+}
 
 export function pickDaily(date = new Date(), topN = config.dailyTopN): DigestItem[] {
   const dayStart = new Date(date);
@@ -67,10 +81,14 @@ export function pickDaily(date = new Date(), topN = config.dailyTopN): DigestIte
   const lookback = new Date(dayStart.getTime() - 2 * 86_400_000).toISOString();
   const now = new Date().toISOString();
 
+  const hidden = digestHiddenCategories();
   const rows = all<DigestItem>(
-    "SELECT id, source_id, title, url, url_key AS urlKey, category, kind, score, expires_at, published_at, price, is_free, obtain, ai, codes FROM items WHERE status = 'active' AND COALESCE(published_at, first_seen_at) >= ? AND (expires_at IS NULL OR expires_at > ?) ORDER BY score DESC, COALESCE(published_at, first_seen_at) DESC LIMIT 400",
+    "SELECT id, source_id, title, url, url_key AS urlKey, category, kind, score, expires_at, published_at, price, is_free, obtain, ai, codes FROM items WHERE status = 'active' AND COALESCE(published_at, first_seen_at) >= ? AND (expires_at IS NULL OR expires_at > ?)" +
+      hiddenCategoryFilter(hidden) +
+      " ORDER BY score DESC, COALESCE(published_at, first_seen_at) DESC LIMIT 400",
     lookback,
     now,
+    ...hidden,
   );
 
   const pushed = recentDigestPushed(dayKey(date));
@@ -236,11 +254,14 @@ export function pickWeekly(date = new Date(), topN = 20): DigestItem[] {
         AND ai_keep = 1
         AND kind != 'noise'
         AND COALESCE(published_at, first_seen_at) >= ?
-        AND (expires_at IS NULL OR expires_at > ?)
+        AND (expires_at IS NULL OR expires_at > ?)` +
+        hiddenCategoryFilter(digestHiddenCategories()) +
+      `
       ORDER BY COALESCE(ai_quality, 0) DESC, score DESC, COALESCE(published_at, first_seen_at) DESC
       LIMIT 600`,
     start.toISOString(),
     now,
+    ...digestHiddenCategories(),
   );
   const rules = loadActiveBlockRules();
   const settings = getPushSettings();
@@ -283,7 +304,8 @@ export function formatWeekly(items: DigestItem[], date = new Date()): string {
   const head = "🛰 资源雷达 · 本周精选（" + range + "）";
   if (!items.length) return head + "\n\n这一周没有新的可领资源，下周见。";
 
-  const hot = buildHotReport(WEEK_DAYS * 24).words.slice(0, 6).map((w) => w.w);
+  // 热词也要过公开视图的口径：周报会被贴到公开站和 Telegram 频道，不能出现网盘/网课的标题词
+  const hot = buildHotReport(WEEK_DAYS * 24, undefined, digestHiddenCategories()).words.slice(0, 6).map((w) => w.w);
   const byCategory = new Map<string, number>();
   for (const it of items) {
     const key = it.category ? (CATEGORY_LABEL[it.category as keyof typeof CATEGORY_LABEL] ?? it.category) : "其它";

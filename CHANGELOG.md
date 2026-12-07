@@ -3,6 +3,27 @@
 
 ## 未发布
 
+### 修复（合规）：游客隐藏分类在 RSS / 日报 / 详情 / 热点 / 相关来源被绕过
+
+- 抽共享口径 `guestHiddenClause(scope)`：公开站未登录访客看不到 `GUEST_HIDDEN_CATEGORIES`（默认 pan/course，
+  版权敏感）。以前这条规则只写在列表查询里，`/rss.xml`、`/api/digests/:date`、`/api/items/:id`、`/api/hot`、
+  `/api/items/:id/related` 五条公开通道全部绕开它——条目 id 自增可枚举，等于隐藏分类的内容能从后门整份拉走
+- `/rss.xml`、`/api/rss`：公开站按游客口径取数（含 `status='active'`）；自建站行为不变
+- `/api/digests/:date`：补 `status='active'` 与隐藏分类过滤，`count` 改为实际返回条数；
+  游客的 payload 用列表字段（本页不渲染正文，详情走 `/api/items/:id`）
+- `/api/items/:id`：游客请求**隐藏分类**的条目返回 404；其它分类的详情照旧返回正文全文
+  （正文是公开站的产品功能，不在这次收紧范围），登录用户与自建站不变
+- `/api/hot`：热点聚合按调用方口径在 SQL 层剔除隐藏分类（热词、分类分布、热点新闻一起干净），
+  并把隐藏口径拼进缓存 bucket key——否则游客的过滤结果会被发给登录用户
+- `/api/items/:id/related`：`self` 与 `members` 两条路径都过游客口径（隐藏分类返回空列表、游客只看 `active`），
+  游客只拿列表字段（不带正文）；登录用户与自建站行为不变
+- 日报/周报**生成期**就按公开视图口径生成（`digestHiddenCategories`）：`pickDaily`、`pickWeekly` 与周报热词
+  一起剔除隐藏分类，不再依赖响应时过滤——否则正文/热词会把网盘条目标题固化进去
+- 个人 token 源（`/rss/u/<token>.xml`）按**账号**口径，不用游客口径：`GUEST_HIDDEN_CATEGORIES` 只拦未登录访客，
+  与登录态 `/api/items` 的可见范围一致
+- 回归测试：`tests/security.test.ts`（public 模式五条通道一致 + 游客详情仍可读正文 + 相关来源不带正文 +
+  日报生成期口径 + 个人源账号口径 + 热点缓存不串）、`tests/routes-and-collect.test.ts`（selfhost 行为不变）
+
 ### 新增：频道（主页顶部大类）可在「站点设置」里自定义
 
 - 频道从编译期常量升级为运行时数据：`shared/channels.ts` 是唯一来源（出厂频道 + 校验 + 口径推导），
