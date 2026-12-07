@@ -402,16 +402,30 @@ RSSHub 确实有 `/weibo/user/:uid`、`/weibo/keyword/:keyword` 路由，但公�
 
 采集器已实现的能力：搜索 + 盯人两种模式可同时配、白名单/排除词（含擦边与私服）、同文案指纹合并（保留互动量最高的一条）、正文首句切标题（按 `。！？，；` 切）。
 ### 9.7 踩坑：改 `SEEDS` 不影响已存在的源
+### 9.7 `SEEDS` 与库里的源：谁能覆盖谁
 
-`ensureSources()` 的 SQL 是 `ON CONFLICT(id) DO UPDATE SET name = excluded.name, kind = excluded.kind` —— **只同步 name / kind，不动 config / enabled / interval_sec**（故意为之：运维台手改过的配置不能被内置值覆盖）。
+`ensureSources()` 现在的规则（`src/server/collectors/index.ts`）：
 
-所以本地调 `SEEDS` 后如果发现行为没变，先查库：
+| 字段 | 行为 |
+|---|---|
+| `name` | **永不覆盖**。管理员在面板上改的名字不会被下一次采集改回 |
+| `kind` | 每次按 `SEEDS` 同步（面板没有编辑入口，属于种子所有权字段） |
+| `config` / `interval_sec` | **只在种子指纹变化时**覆盖（指纹 = `kind + config + intervalSec` 的 sha256，存在 `sources.seed_hash`）；种子没变就保留管理员的调整 |
+| `enabled` | 永不覆盖（面板开关说了算） |
+
+指纹机制解决了「改 `SEEDS` 对老库不生效」的老问题：以前只有 `ensureSources()` 里那 9 条**精确字符串匹配**的老库补丁能升级默认 config，用户把 config 改过一个字符就永远升不上去。那 9 条补丁仍然保留（`deprecated` 注释），只负责「迁移前配置还是某版旧默认值」的库；新增/修改默认配置请直接改 `SEEDS`，指纹会自动生效。
+
+老库首次升级（`seed_hash` 为 NULL）：只回填指纹、**不动**已有 config / interval，避免把管理员手调过的值一次冲掉；随后那 9 条补丁再处理历史默认值。
+
+所以调完 `SEEDS` 发现行为没变时，先查库确认指纹：
 
 ```sql
-SELECT id, enabled, config FROM sources WHERE id = '…';
+SELECT id, enabled, config, interval_sec, seed_hash FROM sources WHERE id = '…';
 ```
 
-实测就踩过：把 `nga-carpool` 的 `categoryHint` 从 `carpool` 改成不设置，重跑后 28 条仍然被判成 `carpool`，原因是库里的旧 config 还在。手动 `UPDATE sources SET config = …` 后才生效。
+`seed_hash` 是内部账本，`/api/sources` 不会返回它。想强制套用当前种子：`UPDATE sources SET seed_hash = NULL WHERE id = '…'`（下次 `ensureSources()` 会回填但不改配置），或者直接 `UPDATE sources SET config = …`。
+
+实测就踩过：把 `nga-carpool` 的 `categoryHint` 从 `carpool` 改成不设置，重跑后 28 条仍然被判成 `carpool`，原因是库里的旧 config 还在（当时只能手动 `UPDATE`）。现在同样的场景只要改 `SEEDS`，指纹一变就会自动套用。
 
 顺带记录 613 版块的分类结论：内容是团购/拼单（`辉山纯牛奶20盒30元`、`三人团 芬达5瓶7.9元`），**既不是 carpool（拼车/合租）也不是 other**：
 

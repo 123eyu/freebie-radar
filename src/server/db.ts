@@ -552,6 +552,17 @@ const MIGRATIONS: string[] = [
   INSERT OR IGNORE INTO external_providers (id, label, builtin, enabled, config, sort, created_at)
     VALUES ('searxng', 'SearXNG · 网页搜索', 1, 0, '{"baseUrl":"","categories":""}', 30, strftime('%Y-%m-%dT%H:%M:%fZ','now'));
   `,
+  /* v33：记住每个采集源上次套用的是哪一版种子（指纹）。
+     种子变了才覆盖 config / interval_sec，没变就不动管理员的调整；name 一律不覆盖。
+     用独立表而不是给 sources 加列：`CREATE TABLE IF NOT EXISTS` 天然幂等，
+     老库重跑迁移（测试里会用 PRAGMA user_version 回拨来模拟）不会撞 duplicate column。 */
+  `
+  CREATE TABLE IF NOT EXISTS source_seed_versions (
+    source_id  TEXT PRIMARY KEY,
+    hash       TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  `,
 ];
 
 export function dbPath(): string {

@@ -3,6 +3,17 @@
 
 ## 未发布
 
+### 修复：采集源升级不再覆盖管理员改名
+
+- `ensureSources()` 的冲突更新不再写 `name`：管理员在面板上改的名字不会被下一次采集（≤90s）静默改回。
+  `kind` 仍按 `SEEDS` 同步（面板没有编辑入口，是种子所有权字段），`enabled` 仍不覆盖
+- 新增迁移 v33：`sources.seed_hash` 记住「上次套用的是哪一版种子」（`kind + config + intervalSec` 的指纹）。
+  种子变了才覆盖 `config` / `interval_sec`；种子没变就不动管理员的调整。
+  老库（`seed_hash` 为 NULL）首轮只回填指纹、不改配置
+- 那 9 条精确字符串匹配的老库补丁保留并标注 `deprecated`：只服务「迁移前配置仍是某版旧默认值」的库，
+  新增/修改默认配置请直接改 `SEEDS`
+- `seed_hash` 是内部账本，`/api/sources` 不返回
+
 ### 修复：频道配置损坏时向管理员显示具体错误
 
 - `getChannelsSnapshot()` 在坏 JSON / 校验失败时除了回退出厂频道，还带回具体原因（`error`）；

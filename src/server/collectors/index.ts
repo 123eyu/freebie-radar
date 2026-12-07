@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { aiEnabled, config, pushEnabled } from "../config.ts";
 import { all, get, run, tx } from "../db.ts";
 import { demoteEditorialGoods, demoteOfflineCategory, enforceFreebieEvidence, enrichItem, FREEBIE_ONLY_SOURCES, isCategory, resolveKind, type Category, type ContentKind } from "../enrich/index.ts";
@@ -462,23 +463,62 @@ type SourceRow = {
   cursor: string | null;
 };
 
+/**
+ * 一版种子的指纹：kind / config / intervalSec 的稳定序列化。
+ * 「种子变了」= 指纹变了，此时才允许覆盖 config 与 interval_sec；
+ * name 永远不覆盖（管理员可以改名，且改名不该被下一次采集静默改回）。
+ */
+function seedFingerprint(s: SourceSeed): string {
+  return createHash("sha256")
+    .update(JSON.stringify({ kind: s.kind, config: s.config ?? {}, intervalSec: s.intervalSec ?? 10800 }))
+    .digest("hex")
+    .slice(0, 32);
+}
+
 export function ensureSources(seeds: SourceSeed[] = SEEDS): void {
   const now = new Date().toISOString();
   for (const s of seeds) {
+    const fingerprint = seedFingerprint(s);
+    const existing = get<{ id: string }>("SELECT id FROM sources WHERE id = ?", s.id);
+    const stored = get<{ hash: string }>("SELECT hash FROM source_seed_versions WHERE source_id = ?", s.id)?.hash;
+    // 三种情况：新源直接按种子建；老库（没有指纹记录）只同步 kind，配置留给下面的 upgrades；
+    // 指纹变了（种子的 config / interval / kind 被改过）才整份套用种子的 config 与周期。
+    const syncSeedState = existing !== undefined && stored !== undefined && stored !== fingerprint;
+    if (!existing) {
+      run(
+        "INSERT INTO sources (id, name, kind, enabled, config, interval_sec, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        s.id,
+        s.name,
+        s.kind,
+        s.enabled === false ? 0 : 1,
+        JSON.stringify(s.config ?? {}),
+        s.intervalSec ?? 10800,
+        now,
+      );
+    } else if (syncSeedState) {
+      run(
+        "UPDATE sources SET kind = ?, config = ?, interval_sec = ? WHERE id = ?",
+        s.kind,
+        JSON.stringify(s.config ?? {}),
+        s.intervalSec ?? 10800,
+        s.id,
+      );
+    } else {
+      // 种子没变：只同步 kind（面板没有 kind 编辑入口），name / config / interval / enabled 都是管理员的
+      run("UPDATE sources SET kind = ? WHERE id = ?", s.kind, s.id);
+    }
     run(
-      `INSERT INTO sources (id, name, kind, enabled, config, interval_sec, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET name = excluded.name, kind = excluded.kind`,
+      `INSERT INTO source_seed_versions (source_id, hash, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(source_id) DO UPDATE SET hash = excluded.hash, updated_at = excluded.updated_at`,
       s.id,
-      s.name,
-      s.kind,
-      s.enabled === false ? 0 : 1,
-      JSON.stringify(s.config ?? {}),
-      s.intervalSec ?? 10800,
+      fingerprint,
       now,
     );
   }
-  // 老库平滑升级：仅当历史源仍是旧版默认 config 时刷新过滤规则，绝不覆盖用户手动修改的配置与启停开关
+  // deprecated：老库的历史默认值补丁。新逻辑（source_seed_versions 指纹）覆盖「种子变了」的常规升级，
+  // 这 9 条只负责「迁移前配置仍是某版旧默认值」的库——字符串精确匹配，用户改过一个字符就不命中。
+  // 保留是刻意的：删掉会让这些库永远升不到新版默认 config；新增种子变更请改 SEEDS，不要再加这里的条目。
+  // 仅当历史源仍是旧版默认 config 时刷新过滤规则，绝不覆盖用户手动修改的配置与启停开关
   const upgrades: Array<[string, string, string]> = [
     [
       "rss-nodeseek",

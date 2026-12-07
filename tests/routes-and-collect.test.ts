@@ -1225,3 +1225,72 @@ test("selfhost 模式：related 与日报候选仍包含隐藏分类（没有游
   const weeklyIds = pickWeekly(new Date(), 50).map((item) => item.id);
   assert.ok(weeklyIds.includes(311) && weeklyIds.includes(312));
 });
+
+/**
+ * B5：种子以前每次采集都 `DO UPDATE SET name=excluded.name`，管理员改的名字 ≤90s 就被改回；
+ * interval_sec / config 又只在「仍是旧版默认字符串」时才升级。
+ * 现在按种子指纹判断：name 永不覆盖，只有种子内容变了才覆盖 config / interval。
+ */
+test("B5：重新 seed 不覆盖管理员改名，只有种子变化才更新 config 与周期", async () => {
+  const { ensureSources } = await import("../src/server/collectors/index.ts");
+  const db = await import("../src/server/db.ts");
+  const base = {
+    id: "b5-seed",
+    name: "种子名 A",
+    kind: "rss",
+    intervalSec: 600,
+    config: { feeds: [{ id: "a", url: "https://example.com/a.xml" }] },
+  };
+  const row = () =>
+    db.get<{ name: string; interval_sec: number; config: string }>(
+      "SELECT name, interval_sec, config FROM sources WHERE id = 'b5-seed'",
+    )!;
+  /** 指纹账本单独一张表：删掉行 = 模拟迁移前的老库（没有记录）。 */
+  const storedHash = () =>
+    db.get<{ hash: string }>("SELECT hash FROM source_seed_versions WHERE source_id = 'b5-seed'")?.hash ?? null;
+
+  try {
+    ensureSources([base]);
+    assert.equal(row().name, "种子名 A");
+
+    // ① 管理员改名后重新 seed：名字必须是管理员的
+    const patch = await app.request("/api/sources/b5-seed", {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "管理员改的名字" }),
+    });
+    assert.equal(patch.status, 200);
+    ensureSources([base]);
+    assert.equal(row().name, "管理员改的名字");
+
+    // ③ 种子没变：老库上的手工调整（周期 + config）不被覆盖
+    db.run(
+      "UPDATE sources SET interval_sec = 900, config = ? WHERE id = 'b5-seed'",
+      JSON.stringify({ feeds: [{ id: "hand", url: "https://example.com/hand.xml" }] }),
+    );
+    ensureSources([base]);
+    assert.equal(row().interval_sec, 900);
+    assert.match(row().config, /hand\.xml/);
+
+    // ② 种子内容变化：config 与周期跟到新种子（名字仍保留管理员的）
+    const next = { ...base, intervalSec: 120, config: { feeds: [{ id: "b", url: "https://example.com/b.xml" }] } };
+    ensureSources([next]);
+    assert.equal(row().interval_sec, 120);
+    assert.match(row().config, /b\.xml/);
+    assert.equal(row().name, "管理员改的名字");
+
+    // 老库语义：删掉指纹记录（等价于迁移前的库）时首轮只回填指纹、不动已有配置
+    db.run("UPDATE sources SET interval_sec = 777 WHERE id = 'b5-seed'");
+    db.run("DELETE FROM source_seed_versions WHERE source_id = 'b5-seed'");
+    ensureSources([next]);
+    assert.equal(row().interval_sec, 777);
+    assert.ok(storedHash());
+    // 回填之后指纹相同了，再跑一次也不动
+    db.run("UPDATE sources SET interval_sec = 888 WHERE id = 'b5-seed'");
+    ensureSources([next]);
+    assert.equal(row().interval_sec, 888);
+  } finally {
+    db.run("DELETE FROM sources WHERE id = 'b5-seed'");
+    db.run("DELETE FROM source_seed_versions WHERE source_id = 'b5-seed'");
+  }
+});
