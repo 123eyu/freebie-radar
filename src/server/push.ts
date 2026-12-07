@@ -934,9 +934,19 @@ export function pushPendingStats(): { pending: number; givenUp: number; permanen
   return { pending, givenUp, permanentlyFailed };
 }
 
-/** 恢复用：清空内存队列（模拟进程重启），不动数据库。 */
+/**
+ * 恢复用：清空内存队列（模拟进程重启），不动数据库。
+ *
+ * 定时器与调度标志一起清掉：只清 `queue` 会把上一轮测试挂的 flush 定时器留到下一轮，
+ * 定时器到点后用新的用例状态再发一次，跨用例串味且难查。
+ */
 export function resetPushQueueForTests(): void {
   queue = [];
+  if (flushTimer) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  schedulerStarted = false;
 }
 
 function trimQueue(): void {

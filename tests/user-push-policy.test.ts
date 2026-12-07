@@ -16,6 +16,7 @@ const {
   pushInstant,
   queueSize,
   resetPushQueueForTests,
+  restorePending,
   savePushSettings,
 } = pushMod;
 const {
@@ -186,9 +187,16 @@ test("Slice 1: push.ts 原地匯出 decide、canEnterBatch 與 resetPushQueueFor
     { ...batchOnlyItem, id: id1, title: "佇列測試一", score: 90 },
     { ...batchOnlyItem, id: id2, title: "佇列測試二", score: 88 },
   ]);
-  assert.ok(queueSize() >= 1, "超限項目應進入記憶體佇列");
+  const queuedBeforeReset = queueSize();
+  assert.ok(queuedBeforeReset >= 1, "超限項目應進入佇列（#22 起佇列以 push_pending 表為準）");
+  // #22 後 queueSize() 讀的是 push_pending 表，resetPushQueueForTests 只清記憶體副本（模擬進程重啟）。
+  // 所以「記憶體被清空」的直接證據是 restorePending 能把表裡的行原樣恢復回來：
+  // 記憶體 seen 集合若不是空的，這些行會被當成已在佇列而全部跳過。
   resetPushQueueForTests();
-  assert.equal(queueSize(), 0, "resetPushQueueForTests 應清空記憶體佇列");
+  assert.equal(queueSize(), queuedBeforeReset, "reset 只清記憶體副本，落庫的待發行仍保留");
+  assert.equal(restorePending().restored, queuedBeforeReset, "resetPushQueueForTests 真的清空了記憶體佇列");
+  assert.equal(queueSize(), queuedBeforeReset, "恢復後不會重複入隊");
+  run("DELETE FROM push_pending");
 });
 
 test("Slice 2: 個人路由套用 maxPrice（多路由不錯配）且空 kinds 排除 noise", async () => {
