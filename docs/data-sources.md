@@ -417,6 +417,8 @@ RSSHub 确实有 `/weibo/user/:uid`、`/weibo/keyword/:keyword` 路由，但公�
 
 老库首次升级（`source_seed_versions` 里没有这一行）：只回填指纹、**不动**已有 config / interval，避免把管理员手调过的值一次冲掉；随后那 9 条补丁再处理历史默认值。
 
+`enabled` 的语义要单独说：它是**新建行的默认值**，只在 `INSERT` 时写一次。之后无论是 seed 的日常同步、还是指纹变化那一次 `config` 覆盖，都**不会**动 `enabled`——管理员的启停开关永远优先。反过来也要记住：把某个源在种子里改成 `enabled: false`，只对**新库**生效，已经存在的老库不会因此被关掉。所以「生产上手动关掉的源」如果想让新机器也默认关，必须同时改 `SEEDS`（2026-12-07 已按生产实况补了 16 个：bili-freebies、cheapshark-free、rss-chinanews-scroll/world、rss-freebieshark/freeflys/freestufftimes/heyitsfree、rss-lowendtalk、rss-ozbargain、rss-reddit-apphookup/efreebies/freebies/freeebooks/freegames/freegamesonsteam）。
+
 所以调完 `SEEDS` 发现行为没变时，先查库确认指纹：
 
 ```sql
