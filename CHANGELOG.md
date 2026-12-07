@@ -3,6 +3,19 @@
 
 ## 未发布
 
+### 性能：正则屏蔽命中持久化，列表不再实时重算
+
+- 正则规则没法下推成 SQL，以前在列表请求里拉 `status='active'` 全表逐条跑 JS 正则，
+  缓存键是「规则签名 + active 条数 + maxId」——**插入任意一条条目就让缓存失效**，下一次列表请求重算一遍
+  （linux.do 每 90 秒采一次，等于列表周期性付这笔钱）
+- 新增迁移 v34 `blocked_items(item_id PRIMARY KEY → items ON DELETE CASCADE, rule_id, matched_at)`：
+  正则命中预先落表，`buildItemsQuery` 退化为 `id NOT IN (SELECT item_id FROM blocked_items)`，请求里不再有任何 JS 扫描
+- 写入侧：`persist()` 对本次新插入的条目匹配一次（O(条目数 × 规则数)），命中立刻落表——**新条目马上被屏蔽，不靠阈值**
+- 规则侧：屏蔽规则的新增 / 启停 / 删除与预设导入后，后台重建一次（500 行一批、批间让出事件循环），
+  先在内存里算完再整体替换；重建期间旧集合一直可用，失败时原样保留（不会变成「空集合＝全放行」）
+- 回填：`settings.blocklist_regex_backfill` 记规则指纹，老库首次启动跑一次，重复启动零操作
+- 关键词规则不动，继续走原来的 SQL `NOT LIKE` 下推
+
 ### 运维：清理 `runs` 与 `external_cache`
 
 - 数据保留策略新增两项：**采集运行记录（`runs`）默认 30 天**、**外部检索缓存（`external_cache`）默认 7 天**。

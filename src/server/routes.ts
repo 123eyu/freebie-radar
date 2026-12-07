@@ -102,6 +102,7 @@ import {
   PRESET_NOISE_PATTERNS,
   type BlockRule,
 } from "./enrich/blocklist.ts";
+import { blockRebuildInFlight, blockedItemCount, rebuildRegexBlocked } from "./enrich/blocked-store.ts";
 import {
   CATEGORY_DESC,
   CATEGORY_GROUPS,
@@ -690,36 +691,15 @@ function buildItemsQuery(
       }
     }
     if (regexRules.length) {
-      // 正则规则没法下推成 SQL，只能拉全表逐条跑 JS 正则。5000+ 行每次请求都扫一遍要 5-6 秒，
-      // 所以按「规则签名 + 数据版本」缓存结果，规则或条目数变了才重算。
-      const signature = regexRules.map((r) => r.id + ":" + r.pattern + ":" + r.scope).join("|");
-      const version = get<{ n: number; maxId: number }>(
-        "SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS maxId FROM items WHERE status = 'active'",
-      );
-      const cacheKey = signature + "#" + (version?.n ?? 0) + "#" + (version?.maxId ?? 0);
-      if (regexBlockCache.key !== cacheKey) {
-        const candidates = all<{ id: number; source_id: string; title: string; summary: string | null }>(
-          "SELECT id, source_id, title, summary FROM items WHERE status = 'active'",
-        );
-        const compiled = regexRules.map((r) => compileRule(r));
-        const ids: number[] = [];
-        for (const row of candidates) {
-          const text = row.title + " " + (row.summary ?? "");
-          if (compiled.some((fn) => fn(text, row.source_id))) ids.push(row.id);
-        }
-        regexBlockCache = { key: cacheKey, ids };
-      }
-      if (regexBlockCache.ids.length) {
-        where.push(`id NOT IN (${regexBlockCache.ids.map(() => "?").join(",")})`);
-        params.push(...regexBlockCache.ids);
-      }
+      // 正则没法下推成 SQL，但命中结果已经持久化在 blocked_items（见 enrich/blocked-store.ts）：
+      // 这里只做一次 NOT IN 子查询。以前是「拉全表跑 JS 正则 + 按 (规则签名, active 条数, maxId) 缓存」，
+      // 插入任意一条 active 条目就让缓存失效，下一次请求要重算 5-6 秒。
+      where.push("id NOT IN (SELECT item_id FROM blocked_items)");
     }
   }
 
   return { where, params, subKeywords };
 }
-/** 正则屏蔽规则的扫描结果缓存（见 buildItemsQuery 里的说明）。 */
-let regexBlockCache: { key: string; ids: number[] } = { key: "", ids: [] };
 /**
  * 公开读接口白名单：浏览、搜索、导出、健康检查都不需要密码。
  * 其余（推送/推送规则/AI/清理/屏蔽词/订阅/运维/采集）一律需要 ADMIN_TOKEN。
@@ -1135,8 +1115,18 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     return c.json({ channels: result.channels, defaultChannels: DEFAULT_CHANNELS, version: result.version });
   });
   // ---- 屏蔽词管理 ----
+  /**
+   * 规则变动后重建正则命中集合（见 enrich/blocked-store.ts）。
+   * 后台跑：先在内存里分批算完再一次性替换，旧集合在重建完成前一直可用，
+   * 所以规则刚保存后的几秒内新规则尚未生效——这是有意的，不能为了「立刻生效」把列表卡住。
+   */
+  const rebuildBlockedAsync = (reason: string) => {
+    void rebuildRegexBlocked()
+      .then((result) => console.log(`[blocklist] ${reason}后重建命中 ${result.blocked}/${result.scanned} 条，用时 ${result.tookMs}ms`))
+      .catch((err) => console.error(`[blocklist] ${reason}后重建失败，沿用旧集合:`, err instanceof Error ? err.message : String(err)));
+  };
   app.get("/api/block-rules", (c) => {
-    return c.json(blockRuleStats());
+    return c.json({ ...blockRuleStats(), blockedItems: blockedItemCount(), rebuilding: blockRebuildInFlight() });
   });
 
   app.post("/api/block-rules", async (c) => {
@@ -1158,6 +1148,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
           now,
         );
       }
+      rebuildBlockedAsync("导入预设规则");
       return c.json({ ok: true, added: PRESET_NOISE_PATTERNS.length });
     }
 
@@ -1173,6 +1164,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
       scope,
       now,
     );
+    rebuildBlockedAsync("新增/修改规则");
     return c.json({ ok: true });
   });
 
@@ -1181,11 +1173,13 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     const body = (await c.req.json().catch(() => ({}))) as { enabled?: boolean };
     if (typeof body.enabled !== "boolean") return c.json({ error: "enabled required" }, 400);
     run("UPDATE block_rules SET enabled = ? WHERE id = ?", body.enabled ? 1 : 0, id);
+    rebuildBlockedAsync("启停规则");
     return c.json({ ok: true });
   });
 
   app.delete("/api/block-rules/:id", (c) => {
     run("DELETE FROM block_rules WHERE id = ?", Number(c.req.param("id")));
+    rebuildBlockedAsync("删除规则");
     return c.json({ ok: true });
   });
 

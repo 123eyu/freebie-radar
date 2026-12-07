@@ -6,6 +6,7 @@ import { calibrateScoreByObtain, resolveDbMergeKey } from "../enrich/alias.ts";
 import { getAiSettings, matchesEntryNoise, shouldPassSourceToAi, shouldReview, type AiVerdict } from "../enrich/ai.ts";
 import { enqueueForAi, reviewFreshNow, setPostReviewHandler } from "../enrich/ai-queue.ts";
 import { isBlocked, loadActiveBlockRules } from "../enrich/blocklist.ts";
+import { syncBlockedForItems } from "../enrich/blocked-store.ts";
 import { getRetention } from "../retention.ts";
 import { hasCookieConfiguredForSource } from "../cookie-store.ts";
 import { getPushSettings, pushInstant, pushReviewedByIds } from "../instant.ts";
@@ -636,6 +637,8 @@ function persist(
   let inserted = 0;
   const fresh: FreshItem[] = [];
   let skipped = 0;
+  /** 本次新插入的条目（给 blocked_items 做增量匹配用） */
+  const insertedRows: { id: number; source_id: string; title: string; summary: string | null }[] = [];
   const now = new Date().toISOString();
   const staleCutoffMs = Date.now() - Math.max(getRetention().keptDays, 7) * 86_400_000;
   const srcHints = getSourceHints(sourceId);
@@ -876,6 +879,12 @@ const scoreCtx = {
           now,
         );
         inserted += 1;
+        insertedRows.push({
+          id: Number(res.lastInsertRowid),
+          source_id: sourceId,
+          title: e.title,
+          summary: e.summary ?? null,
+        });
         fresh.push({
           id: Number(res.lastInsertRowid),
           title: e.title,
@@ -905,6 +914,16 @@ canonicalId: null,
     }
   });
 
+  // 写入侧增量匹配正则屏蔽规则（O(条目数 × 规则数)），命中结果落 blocked_items。
+  // 列表查询只读这张表，所以这里不做的话新条目要等到下一次全量重建才会被屏蔽。
+  if (insertedRows.length) {
+    try {
+      syncBlockedForItems(insertedRows);
+    } catch (err) {
+      // 屏蔽结果写失败不能影响入库：宁可少屏蔽一条，也不能丢数据
+      console.error("[blocklist] 写入屏蔽结果失败:", err instanceof Error ? err.message : String(err));
+    }
+  }
   return { inserted, skipped, fresh };
 }
 

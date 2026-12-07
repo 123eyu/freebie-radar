@@ -563,6 +563,19 @@ const MIGRATIONS: string[] = [
     updated_at TEXT NOT NULL
   );
   `,
+  /* v34：正则屏蔽的命中结果持久化。
+     正则没法下推成 SQL，以前每次列表请求拉全表 5000+ 行跑 JS 正则（5-6 秒），
+     只要插入一条 active 条目缓存就失效重算。现在把命中落到这张表，查询退化为 NOT IN 子查询。
+     item_id 外键 ON DELETE CASCADE：getDb() 每连接都开 PRAGMA foreign_keys=ON，
+     条目被 retention 或手动删除时这里的行自动消失，不需要额外的孤儿清理任务。 */
+  `
+  CREATE TABLE IF NOT EXISTS blocked_items (
+    item_id    INTEGER PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+    rule_id    TEXT NOT NULL,
+    matched_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_blocked_items_rule ON blocked_items(rule_id);
+  `,
 ];
 
 export function dbPath(): string {
