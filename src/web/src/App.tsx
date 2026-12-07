@@ -421,6 +421,8 @@ export function App() {
 
   // 公开站未登录时，个人状态全部落 localStorage；登录后用 /api/me/* 云同步
   const guestMode = isPublicSite && !me;
+  // 点赞只对公开站登录用户开放：访客没有云端个人状态，自建站用的是 items 全局状态
+  const canLike = isPublicSite && Boolean(me);
   const syncGuest = useCallback(() => setGuest(readGuest()), []);
 
   // 入站公告按版本提示，不阻断首次浏览；完整说明由用户主动打开。
@@ -1731,6 +1733,7 @@ export function App() {
                   {visible.map((item) => (
                     <Fragment key={item.id}>
                       <CompactRow
+                        canLike={canLike}
                         item={item}
                         showSummary={showRowSummary}
                         sourceName={sourceName}
@@ -1782,6 +1785,7 @@ export function App() {
                 >
                   {visible.map((item) => (
                     <ItemCard
+                      canLike={canLike}
                       key={item.id}
                       item={item}
                       sourceName={sourceName}
@@ -2159,6 +2163,7 @@ export function App() {
 
       {detail && (
         <ItemDetailDrawer
+          canLike={canLike}
           item={detail}
           loading={detailLoading}
           error={detailError}

@@ -241,6 +241,7 @@ function shape(row: ItemRow, keywords: string[] = [], blockedBy: string | null =
     ai,
     starred: row.starred === 1,
     read: Boolean(row.read_at),
+    liked: false,
     raw: undefined,
     matched: matchKeywords(row, keywords),
     blockedBy,
@@ -252,9 +253,9 @@ function shape(row: ItemRow, keywords: string[] = [], blockedBy: string | null =
  * items 表里的 starred / read_at 是自建站的全局状态，公开站不能拿来给用户看，
  * 否则 A 的收藏会显示成 B 的收藏。
  */
-function applyUserStates<T extends { id: number; starred: boolean; read: boolean }>(list: T[], userId: number | null): T[] {
+function applyUserStates<T extends { id: number; starred: boolean; liked: boolean; read: boolean }>(list: T[], userId: number | null): T[] {
   if (!list.length) return list;
-  if (!userId) return isPublicSite ? list.map((item) => ({ ...item, starred: false, read: false })) : list;
+  if (!userId) return isPublicSite ? list.map((item) => ({ ...item, starred: false, liked: false, read: false })) : list;
   const states = loadUserStates(
     userId,
     list.map((x) => x.id),
@@ -263,6 +264,7 @@ function applyUserStates<T extends { id: number; starred: boolean; read: boolean
     const s = states.get(it.id);
     it.starred = s?.starred ?? false;
     it.read = s?.read ?? false;
+    it.liked = s?.liked ?? false;
     if (s?.hidden) Object.assign(it, { status: "ignored" });
   }
   return list;
@@ -1977,24 +1979,26 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   function upsertUserState(
     userId: number,
     itemId: number,
-    patch: { hidden?: boolean; starred?: boolean; read?: boolean },
+    patch: { hidden?: boolean; starred?: boolean; liked?: boolean; read?: boolean },
   ): void {
     const now = new Date().toISOString();
-    const cur = get<{ hidden: number; starred: number; read_at: string | null }>(
-      "SELECT hidden, starred, read_at FROM user_item_states WHERE user_id = ? AND item_id = ?",
+    const cur = get<{ hidden: number; starred: number; liked: number; read_at: string | null }>(
+      "SELECT hidden, starred, liked, read_at FROM user_item_states WHERE user_id = ? AND item_id = ?",
       userId,
       itemId,
     );
     const hidden = patch.hidden ?? (cur?.hidden === 1);
     const starred = patch.starred ?? (cur?.starred === 1);
+    const liked = patch.liked !== undefined ? patch.liked : cur?.liked === 1;
     const readAt = patch.read === undefined ? (cur?.read_at ?? null) : patch.read ? now : null;
     run(
-      "INSERT INTO user_item_states (user_id, item_id, hidden, starred, read_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) " +
-        "ON CONFLICT(user_id, item_id) DO UPDATE SET hidden = excluded.hidden, starred = excluded.starred, read_at = excluded.read_at, updated_at = excluded.updated_at",
+      "INSERT INTO user_item_states (user_id, item_id, hidden, starred, liked, read_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) " +
+        "ON CONFLICT(user_id, item_id) DO UPDATE SET hidden = excluded.hidden, starred = excluded.starred, liked = excluded.liked, read_at = excluded.read_at, updated_at = excluded.updated_at",
       userId,
       itemId,
       hidden ? 1 : 0,
       starred ? 1 : 0,
+      liked ? 1 : 0,
       readAt,
       now,
     );
@@ -2004,9 +2008,10 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     const userId = currentUserId(c);
     const itemId = Number(c.req.param("id"));
     if (!Number.isFinite(itemId)) return c.json({ error: "bad id" }, 400);
-    const body = (await c.req.json().catch(() => ({}))) as { starred?: boolean; status?: string; read?: boolean };
-    const patch: { hidden?: boolean; starred?: boolean; read?: boolean } = {};
+    const body = (await c.req.json().catch(() => ({}))) as { starred?: boolean; liked?: boolean; status?: string; read?: boolean };
+    const patch: { hidden?: boolean; starred?: boolean; liked?: boolean; read?: boolean } = {};
     if (typeof body.starred === "boolean") patch.starred = body.starred;
+    if (typeof body.liked === "boolean") patch.liked = body.liked;
     if (typeof body.read === "boolean") patch.read = body.read;
     if (body.status === "ignored") patch.hidden = true;
     else if (body.status === "active") patch.hidden = false;
@@ -2027,6 +2032,8 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     for (const itemId of ids) {
       if (body.action === "read") upsertUserState(userId, itemId, { read: true });
       else if (body.action === "unread") upsertUserState(userId, itemId, { read: false });
+      else if (body.action === "like") upsertUserState(userId, itemId, { liked: true });
+      else if (body.action === "unlike") upsertUserState(userId, itemId, { liked: false });
       else if (body.action === "ignore") upsertUserState(userId, itemId, { hidden: true });
       else if (body.action === "restore") upsertUserState(userId, itemId, { hidden: false });
       else return c.json({ error: "unsupported action" }, 400);

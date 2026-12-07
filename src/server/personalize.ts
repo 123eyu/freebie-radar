@@ -32,6 +32,7 @@ const RATIO_DAMPING = 0.5;
 /** 全局加权平均非正时的分母兜底：否则「被关闭多的分类」会因符号翻转被抬高 */
 const MIN_BASELINE = 0.01;
 const STARRED_WEIGHT = 1;
+const LIKED_WEIGHT = 0.5;
 const READ_WEIGHT = 0.2;
 const HIDDEN_WEIGHT = -0.5;
 /** SQLite 单条语句的参数上限远大于此，分块只是避免极端用户把 IN 列表撑爆 */
@@ -48,12 +49,13 @@ export function positionWeight(position: number): number {
 }
 
 /**
- * 一条状态行的行为权重：收藏 1.0 > 打开过原文 0.2 > 关闭 -0.5。
+ * 一条状态行的行为权重：收藏 1.0 > 点赞 0.5 > 打开过原文 0.2 > 关闭 -0.5。
  * 「取最大值不叠加」：收藏的人多半也点开过，相加会把收藏虚增成 1.2，
  * 所以按上面的优先级取一个，未命中返回 0（不是 0 与负权重的 max）。
  */
-export function behaviorWeight(state: { starred: number; read_at: string | null; hidden: number }): number {
+export function behaviorWeight(state: { starred: number; liked?: number; read_at: string | null; hidden: number }): number {
   if (state.starred === 1) return STARRED_WEIGHT;
+  if (state.liked === 1) return LIKED_WEIGHT;
   if (state.read_at) return READ_WEIGHT;
   if (state.hidden === 1) return HIDDEN_WEIGHT;
   return 0;
@@ -180,8 +182,8 @@ function clampMultiplier(value: number): number {
 function loadBehaviorWeights(userId: number, ids: number[], now: number): Map<number, number> {
   const map = new Map<number, number>();
   for (const chunk of chunks(ids)) {
-    const rows = all<{ item_id: number; starred: number; read_at: string | null; hidden: number; updated_at: string }>(
-      `SELECT item_id, starred, read_at, hidden, updated_at FROM user_item_states
+    const rows = all<{ item_id: number; starred: number; liked: number; read_at: string | null; hidden: number; updated_at: string }>(
+      `SELECT item_id, starred, liked, read_at, hidden, updated_at FROM user_item_states
         WHERE user_id = ? AND item_id IN (${chunk.map(() => "?").join(",")})`,
       userId,
       ...chunk,

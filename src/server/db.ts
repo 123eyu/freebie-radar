@@ -8,7 +8,10 @@ let dbGeneration = 0;
 
 const SCHEMA_VERSION = 1;
 
-const MIGRATIONS: string[] = [
+/** 迁移既可以是 SQL 脚本，也可以是带守卫的函数（SQLite 没有 ADD COLUMN IF NOT EXISTS）。 */
+type Migration = string | ((conn: DatabaseSync) => void);
+
+const MIGRATIONS: Migration[] = [
   /* v1 */ `
   CREATE TABLE IF NOT EXISTS sources (
     id           TEXT PRIMARY KEY,
@@ -640,6 +643,16 @@ const MIGRATIONS: string[] = [
     claimed_by  TEXT NOT NULL
   );
   `,
+  /* v40：点赞（个人信号，不参与全局排序）。
+     SQLite 没有 ADD COLUMN IF NOT EXISTS，而测试会回拨 user_version 重跑迁移，
+     直接 ALTER 第二次会撞 duplicate column；这里用函数守卫先查 PRAGMA table_info。 */
+  (conn) => {
+    const columns = conn.prepare("PRAGMA table_info(user_item_states)").all() as { name: string }[];
+    if (!columns.some((column) => column.name === "liked")) {
+      conn.exec("ALTER TABLE user_item_states ADD COLUMN liked INTEGER NOT NULL DEFAULT 0");
+    }
+    conn.exec("CREATE INDEX IF NOT EXISTS idx_uis_user_liked ON user_item_states(user_id, liked)");
+  },
 ];
 
 export function dbPath(): string {
@@ -679,7 +692,9 @@ export function migrate(): number {
   const row = conn.prepare("PRAGMA user_version").get() as { user_version: number } | undefined;
   const current = Number(row?.user_version ?? 0);
   for (let v = current; v < MIGRATIONS.length; v += 1) {
-    conn.exec(MIGRATIONS[v]!);
+    const migration = MIGRATIONS[v]!;
+    if (typeof migration === "string") conn.exec(migration);
+    else migration(conn);
     conn.exec(`PRAGMA user_version = ${v + 1}`);
   }
   return Math.max(current, MIGRATIONS.length);

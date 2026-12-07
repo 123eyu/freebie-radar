@@ -30,6 +30,7 @@ export type Item = {
   read: boolean;
   status: string;
   starred: boolean;
+  liked: boolean;
   ai: { keep?: boolean; reason?: string; category?: string; obtain?: string; quality?: number } | null;
   first_seen_at: string;
   last_seen_at: string;
