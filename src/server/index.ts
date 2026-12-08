@@ -25,6 +25,7 @@ import { registerSecurity } from "./security.ts";
 import { reconcileFixedSourceCategories } from "./source-settings.ts";
 import { refreshTitleAliasMap } from "./enrich/alias.ts";
 import { getSiteFeedToken, loginRequiredActive, loginRequiredIgnoredReason, siteFeedTokenSource } from "./login-wall.ts";
+import { redactLogLine } from "./log-redact.ts";
 
 migrate();
 ensureSources();
@@ -60,10 +61,8 @@ const app = new Hono();
 registerSecurity(app);
 // JSON 接口动辄几十 KB，先压缩再发；/api/items?limit=100 从 75KB 降到 ~15KB
 app.use("*", compress());
-app.use("*", logger((message, ...rest) => console.log(
-  message.replace(/\/rss\/u\/[^?\s\u001b]+/g, "/rss/u/[redacted]").replace(/([?&](?:code|state|invite)=)[^&\s\u001b]+/g, "$1[redacted]"),
-  ...rest,
-)));
+// 访问日志含 query：先过一遍脱敏，别让站点级 token / OAuth code 落盘（见 log-redact.ts）
+app.use("*", logger((message, ...rest) => console.log(redactLogLine(message), ...rest)));
 
 app.get("/health", async (c) => {
   const row = getDb().prepare("SELECT 1 AS ok").get() as { ok: number } | undefined;

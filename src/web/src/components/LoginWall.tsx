@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { AlertTriangle, Github, Loader2, Lock, LogIn, Ticket } from "lucide-react";
+import { AlertTriangle, Github, Loader2, Lock, LogIn, ShieldCheck, Ticket } from "lucide-react";
 import type { Bootstrap } from "../lib/session.ts";
 import { t } from "../lib/i18n.ts";
 import { HASH_MESSAGES } from "./AuthModal.tsx";
@@ -11,7 +11,16 @@ import { HASH_MESSAGES } from "./AuthModal.tsx";
  * 刻意不复用 AuthModal：那是「浏览中顺手登录」的浮层，这里是「进站唯一的门」，
  * 两者信息密度与失败提示都不一样（这里要能完整走完邀请码注册）。
  */
-export function LoginWall({ boot, initialHash }: { boot: Bootstrap; initialHash?: string | null }) {
+export function LoginWall({
+  boot,
+  initialHash,
+  onAdmin,
+}: {
+  boot: Bootstrap;
+  initialHash?: string | null;
+  /** 站长入口：登录墙不能把没建成员账号的站长锁在管理区外 */
+  onAdmin?: () => void;
+}) {
   const inviteRequired = initialHash === "invite-required";
   const [invite, setInvite] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
@@ -184,6 +193,21 @@ export function LoginWall({ boot, initialHash }: { boot: Bootstrap; initialHash?
           <p className="text-[11px] leading-relaxed text-ink-500">
             {t("站点不开放自助注册：新账号需要邀请码或由站长创建。")}
           </p>
+
+          {/* 站长入口：管理区认的是 ADMIN_TOKEN，不是成员身份；没有这个入口，
+              没建成员账号的站长开了登录墙就再也进不去管理区。 */}
+          {onAdmin && (
+            <div className="flex items-center justify-between gap-2 border-t border-ink-100 pt-2.5">
+              <span className="text-[11px] text-ink-500">{t("站长？")}</span>
+              <button
+                type="button"
+                onClick={onAdmin}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-accent hover:underline"
+              >
+                <ShieldCheck size={11} /> {t("管理员登录")}
+              </button>
+            </div>
+          )}
         </div>
       </div>
     </div>

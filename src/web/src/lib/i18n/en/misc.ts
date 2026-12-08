@@ -37,6 +37,8 @@ export const EN_MISC: Record<string, string> = {
 
   // LoginWall（登录墙首屏）
   "需要登录": "Sign-in required",
+  "站长？": "Site owner?",
+  "管理员登录": "Admin sign-in",
   "本站不开放匿名浏览：登录后才能查看福利列表、频道、统计与 RSS 订阅。":
     "Anonymous browsing is disabled: sign in to view the feed, channels, stats and RSS.",
   "站点当前已关闭登录入口，请联系站长。": "Sign-in is currently disabled — please contact the site owner.",

@@ -64,6 +64,7 @@ import {
   type GuestState,
 } from "./lib/session.ts";
 import { AuthModal } from "./components/AuthModal.tsx";
+import { shouldShowLoginWall } from "./lib/loginWall.ts";
 import { WelcomeModal } from "./components/WelcomeModal.tsx";
 import { LoginWall } from "./components/LoginWall.tsx";
 import { RssModal } from "./components/RssModal.tsx";
@@ -411,10 +412,17 @@ export function App() {
     else if (item.right > bounds.right) nav.scrollLeft += item.right - bounds.right;
   }, [tab, me?.id, adminReady]);
   const isPublicSite = bootData?.siteMode === "public";
-  // 登录墙：未登录时首屏只渲染登录页（bootstrap 还没回来时先按旧行为渲染，拿到后再切）
-  // 管理员（ADMIN_TOKEN）不受登录墙影响：服务端同样放行 isAdmin，
-  // 否则没建本地账号的站长开了登录墙就再也进不去管理区。
+  // 登录墙分两层判断，别合并成一个布尔：
+  // · wallMode = 数据闸门。登录墙生效期间一个数据请求都不发（连管理入口页后面的列表也不发）。
+  // · wallScreen = 首屏短路。默认连工作台都不渲染，唯一例外是当前就在管理入口（#admin）——
+  //   那是 ADMIN_TOKEN 的地盘，不该被成员登录墙挡住。判定拆到 lib/loginWall.ts，便于测试。
   const wallMode = Boolean(bootData?.loginRequired && !me && !bootData.isAdmin);
+  const wallScreen = shouldShowLoginWall({
+    loginRequired: Boolean(bootData?.loginRequired),
+    // 已用 ADMIN_TOKEN 通过管理校验的身份也算「进来了」：服务端同样按 isAdmin 放行
+    signedIn: Boolean(me) || Boolean(bootData?.isAdmin),
+    adminEntry: tab === "admin",
+  });
   // 公开站对游客隐藏的分类（/api/site/bootstrap 下发）：空态说明不再硬编码 preset === "pan"
   const guestHidden = bootData?.guestHiddenCategories ?? [];
   const [authOpen, setAuthOpen] = useState(false);
@@ -1106,7 +1114,7 @@ export function App() {
   );
 
   // 登录墙：未登录访客只看得到登录页，工作台一个节点都不渲染（首屏就是登录）
-  if (wallMode && bootData) return <LoginWall boot={bootData} initialHash={authHash} />;
+  if (wallScreen && bootData) return <LoginWall boot={bootData} initialHash={authHash} onAdmin={() => handleTab("admin")} />;
   return (
     <div className="workspace-shell flex min-h-screen flex-col bg-surface lg:flex-row">
       {/* 左侧连续导轨（移动端为顶部收拢区） */}

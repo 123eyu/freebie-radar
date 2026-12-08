@@ -127,7 +127,7 @@ docker compose --profile cf up -d --build
 | `/api/site/bootstrap` | 前端第一屏要判断「是否登录墙、当前是谁」 |
 | `/api/ingest` | 自带 `INGEST_TOKEN`，是采集器回传而不是读接口 |
 | `/health`、静态资源 | 不在 `/api/*`、`/rss` 前缀里 |
-| 管理员（`ADMIN_TOKEN`） | 那是另一套凭据，挡掉会让没建本地账号的站长进不了管理区 |
+| 管理员（`ADMIN_TOKEN`） | 那是另一套凭据，不是成员权限。登录页底部的「站长？/ 管理员登录」进 `#admin`，两侧都按 isAdmin 放行 |
 
 其余出口——`/api/items`、`/api/items/:id`、`/api/items/:id/related`、`/api/stats`、`/api/hot`、`/api/digests`、`/api/digests/:date`、`/api/taxonomy`、`/api/export`、`/api/sources`、`/rss.xml`、`/api/rss`——未登录一律 401。守卫只有一处实现（`src/server/login-wall.ts` 的 `loginWallReject`），新增读接口不用手写一遍，默认就被挡住。
 
@@ -146,6 +146,7 @@ ADMIN_TOKEN=<够长的随机串>      # 否则管理区锁死，连自己都改�
 2. 访问首页应当只看到登录页；直接 `curl /api/items` 应当得到 401。
 3. 进「管理区 → 站点设置 → 登录墙」复制站点级 Feed 链接（`/rss.xml?token=...`）分发；泄漏时点「重置」，旧链接立即失效。
 4. 若把 `SITE_FEED_TOKEN` 写死在环境变量里，面板只能读取不能重置（接口返回 409），换 token 要改部署配置并重启。
+5. 站长自己想进后台：登录页底部「站长？ / 管理员登录」→ `#admin` → 填 `ADMIN_TOKEN`。这条路径只认管理凭据，不会给游客任何成员权限。
 
 登录墙开启时 `/rss.xml` 与 `/api/rss` 的行为：无 `token` 的未登录请求 401，错 token 401，对 token 200；**已登录成员不需要 token**（站内 RSS 弹窗发的就是无 token 链接）。关闭 `LOGIN_REQUIRED` 时 `/rss.xml` 完全回到改动前：任何人不带 token 都能读。
 
