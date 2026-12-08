@@ -176,3 +176,29 @@ GitHub OAuth App 里的 Redirect URI 必须与上面**逐字符一致**（末尾
 带 `X-Radar-Secret` 头（填了校验密钥时）。可直接对接 Bark、飞书、钉钉、Slack、自建服务。
 
 **QQ 为什么不用官方 Bot**：QQ 官方机器人只有被动回复（必须带 `msg_id`，同一条最多回 5 条），没有主动推送通道，定时推福利做不到。可行路径是 NapCat / Lagrange 这类 OneBot 实现，它们暴露 HTTP 接口，填成 webhook 地址即可。
+
+## 12. 登录墙（`LOGIN_REQUIRED`）与站点级 Feed Token
+
+公开站默认「不登录也能读，只是看不到隐藏分类」。想让内容对搜索引擎之外的匿名访客完全不可见，开登录墙：
+
+```env
+SITE_MODE=public
+LOGIN_REQUIRED=1
+LINUXDO_CLIENT_ID=...       # 任一登录方式即可（LINUX DO / GitHub）
+LINUXDO_CLIENT_SECRET=...
+SITE_FEED_TOKEN=            # 留空：首次启动生成并写入 settings 表
+```
+
+- 生效条件：`SITE_MODE=public` **且** 配了任一登录方式。`selfhost` 下忽略（启动日志会写明），因为自建站没有「访客」这个概念。
+- 未登录访客：首屏只渲染登录页（OAuth 按钮 + 邀请码入口），列表、频道、统计一个都不渲染；`/api/items`、`/api/stats`、`/api/hot`、`/api/digests`、`/api/digests/:date`、`/api/taxonomy`、`/api/export`、`/api/items/:id`、`/api/items/:id/related` 等读接口一律 `401 {"error":"login_required","loginRequired":true}`。
+- 放行：`/api/auth/*`（含 `/api/auth/check`、OAuth 回调、`/api/auth/dev-login`）、`/api/site/bootstrap`、`/api/ingest`（自带 `INGEST_TOKEN`）、`/health`、静态资源，以及持 `ADMIN_TOKEN` 的管理员。守卫只有 `src/server/login-wall.ts` 一处实现，新读接口默认被挡。
+- 前端拿到 `loginRequired` 是走 `/api/site/bootstrap`：前端据此决定「首屏只渲染登录页」，不需要额外接口。
+
+Feed：
+
+- 开启登录墙时 `/rss.xml`（含别名 `/api/rss`）只认 `?token=<站点级 token>`；无 token / 错 token 的未登录请求 401，token 正确 200。已登录成员不需要 token。
+- token 来源优先级：`SITE_FEED_TOKEN` 环境变量 → `settings.site_feed_token`（没有就生成一把写进去）。管理区和面板都能重置，但环境变量接管时面板重置会返回 409（`SITE_FEED_TOKEN` 由部署配置管理）。
+- 重置立即生效：token 每个请求现读，进程内没有缓存；已分发的订阅链接需要重新分发。
+- 关闭 `LOGIN_REQUIRED` 时 `/rss.xml` 行为完全不变（不带 token 也能读）。
+
+> 为什么不做第三种 `SITE_MODE`：`siteMode === "public"` 在代码里有二十多处判断，改枚举会顺手改掉「游客口径」「个人状态隔离」等既有语义。登录墙只是 public 之上的一个开关，关掉时逐条回到改动前。

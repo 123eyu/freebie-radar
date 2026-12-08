@@ -151,6 +151,24 @@ export const EN_ADMIN: Record<string, string> = {
   "注册名额上限": "Registration slots",
   "0 = 不限；满了只挡新注册，老用户照常登录":
     "0 = unlimited; when full only new sign-ups are blocked, existing users still log in",
+  // 登录墙（LOGIN_REQUIRED + 站点级 Feed Token）
+  "登录墙": "Sign-in wall",
+  "开启后未登录访客只看得到登录页；RSS 订阅改用站点级 token。开关由 LOGIN_REQUIRED 环境变量控制，改完重启生效。":
+    "When on, visitors only see the sign-in page and RSS uses the site-level token. The switch lives in the LOGIN_REQUIRED env var — restart to apply.",
+  "生效中": "Active",
+  "未启用": "Off",
+  "未登录访客访问任何数据接口都会得到 401，只有 OAuth 登录与站点元信息放行。":
+    "Signed-out visitors get 401 on every data endpoint; only OAuth sign-in and site metadata pass.",
+  "当前访客可匿名浏览；开启需要 SITE_MODE=public 且配好任一登录方式。":
+    "Visitors can browse anonymously right now; enabling needs SITE_MODE=public and at least one configured sign-in method.",
+  "站点级 Feed 链接": "Site-level feed URL",
+  "重置": "Reset",
+  "重置失败": "Reset failed",
+  "已重置，旧链接立即失效": "Reset — the old URL stops working immediately",
+  "token 来自 SITE_FEED_TOKEN 环境变量，面板改不了；要换请在部署配置里修改后重启。":
+    "The token comes from the SITE_FEED_TOKEN env var and cannot be changed here; edit the deployment config and restart.",
+  "重置后旧 token 立即失效，已分发的订阅链接需要重新分发。":
+    "Resetting invalidates the old token immediately; already-shared feed URLs must be redistributed.",
   "邀请码": "Invite codes",
   "核销是原子的（BEGIN IMMEDIATE + 条件 UPDATE），并发不会超发；老用户永远免码。":
     "Redemption is atomic (BEGIN IMMEDIATE + conditional UPDATE), so concurrency never over-issues; existing users never need a code.",

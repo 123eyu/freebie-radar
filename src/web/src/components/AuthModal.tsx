@@ -4,7 +4,7 @@ import type { Bootstrap } from "../lib/session.ts";
 import { t } from "../lib/i18n.ts";
 import { Dialog } from "./Dialog.tsx";
 
-const HASH_MESSAGES: Record<string, string> = {
+export const HASH_MESSAGES: Record<string, string> = {
   "login-disabled": t("站点当前已关闭登录"),
   "login-unconfigured": t("站点还没配置 LINUX DO 登录凭据"),
   "login-failed": t("登录失败，请重试"),

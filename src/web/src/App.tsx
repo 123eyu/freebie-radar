@@ -65,6 +65,7 @@ import {
 } from "./lib/session.ts";
 import { AuthModal } from "./components/AuthModal.tsx";
 import { WelcomeModal } from "./components/WelcomeModal.tsx";
+import { LoginWall } from "./components/LoginWall.tsx";
 import { RssModal } from "./components/RssModal.tsx";
 import { DEFAULT_CHANNELS, FIXED_VIEW_KEYS, KIND_LABEL, KIND_ORDER, OBTAIN_HINT, OBTAIN_LABEL, SOURCE_GROUPS, categoriesForPreset, categoryLabelForPreset, formatInterval, groupOfSource, visibleChannels, type ChannelConfig, type ChannelLoadStatus } from "./lib/sources.ts";
 
@@ -410,6 +411,10 @@ export function App() {
     else if (item.right > bounds.right) nav.scrollLeft += item.right - bounds.right;
   }, [tab, me?.id, adminReady]);
   const isPublicSite = bootData?.siteMode === "public";
+  // 登录墙：未登录时首屏只渲染登录页（bootstrap 还没回来时先按旧行为渲染，拿到后再切）
+  // 管理员（ADMIN_TOKEN）不受登录墙影响：服务端同样放行 isAdmin，
+  // 否则没建本地账号的站长开了登录墙就再也进不去管理区。
+  const wallMode = Boolean(bootData?.loginRequired && !me && !bootData.isAdmin);
   // 公开站对游客隐藏的分类（/api/site/bootstrap 下发）：空态说明不再硬编码 preset === "pan"
   const guestHidden = bootData?.guestHiddenCategories ?? [];
   const [authOpen, setAuthOpen] = useState(false);
@@ -674,13 +679,13 @@ export function App() {
   }, []);
   const identityScope = `${me?.id ?? "guest"}:${adminReady}`;
   // 频道配置没回来之前不取数：未知/过期的 preset 交给服务端会退化成全站流，见 feedStateReady。
-  const stats = useApi<Stats>(feedReady ? (statsQuery ? `/api/stats?${statsQuery}` : "/api/stats") : null, identityScope);
+    const stats = useApi<Stats>(feedReady && !wallMode ? (statsQuery ? `/api/stats?${statsQuery}` : "/api/stats") : null, identityScope);
   const guestIds = guestMode && (preset === "starred" || preset === "hidden")
     ? `&ids=${(preset === "starred" ? guest.starred : guest.hidden).slice(0, 100).join(",") || "0"}` : "";
   // 用请求口径（降级时是固定视图）而不是 state 里的频道 preset
   // 用请求口径（降级时是固定视图）而不是 state 里的频道 preset；query 是 memo 化的，
   // 不能在这里重新 buildFeedQuery —— 那会让 since 每次渲染都变、请求串持续触发重发（S5）。
-  const items = useApi<{ total: number; items: Item[] }>(feedItemsUrl(feedReady, query, guestIds + personalizeQueryFlag(sort, personalSort, Boolean(me))), identityScope);
+  const items = useApi<{ total: number; items: Item[] }>(feedItemsUrl(feedReady && !wallMode, query, guestIds + personalizeQueryFlag(sort, personalSort, Boolean(me))), identityScope);
   // A workspace is explicit; administrator authentication never replaces personal settings.
   const effectiveScope = configurationScope(workspaceScope, isPublicSite, Boolean(me));
   const rulesBase = bootData ? configurationBase(workspaceScope, isPublicSite, Boolean(me), adminReady) : null;
@@ -688,7 +693,7 @@ export function App() {
   const canConfigure = Boolean(rulesBase);
   const configScopeKey = identityScope + ":" + effectiveScope;
   const subs = useApi<{ subscriptions: Subscription[] }>(rulesBase ? rulesBase + "/subscriptions" : null, configScopeKey);
-  const sources = useApi<{ sources: Source[] }>("/api/sources", identityScope);
+    const sources = useApi<{ sources: Source[] }>(wallMode ? null : "/api/sources", identityScope);
   const runs = useApi<{ runs: Run[] }>(adminReady ? "/api/runs?limit=40" : null);
   const blockRules = useApi<{ rules: BlockRule[]; totalBlocked: number; presets: BlockPreset[] }>(
     rulesBase ? rulesBase + "/block-rules" : null,
@@ -1100,6 +1105,8 @@ export function App() {
     />
   );
 
+  // 登录墙：未登录访客只看得到登录页，工作台一个节点都不渲染（首屏就是登录）
+  if (wallMode && bootData) return <LoginWall boot={bootData} initialHash={authHash} />;
   return (
     <div className="workspace-shell flex min-h-screen flex-col bg-surface lg:flex-row">
       {/* 左侧连续导轨（移动端为顶部收拢区） */}

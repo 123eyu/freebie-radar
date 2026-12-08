@@ -5,6 +5,7 @@ import {
   Copy,
   DownloadCloud,
   Loader2,
+  Lock,
   Megaphone,
   RefreshCw,
   ShieldCheck,
@@ -48,6 +49,8 @@ type AdminUser = {
   starred: number;
   push_enabled: number;
 };
+
+type FeedToken = { token: string; source: "env" | "settings"; loginRequired: boolean; url: string };
 
 type BuildInfo = {
   version: string;
@@ -118,6 +121,7 @@ export function SiteAdminPanel({ onPublicConfigChange }: { onPublicConfigChange?
   const [inviteUses, setInviteUses] = useState(1);
   const [inviteDays, setInviteDays] = useState(0);
   const [inviteNote, setInviteNote] = useState("");
+  const [feedToken, setFeedToken] = useState<FeedToken | null>(null);
 
   const notify = useCallback((m: string) => {
     setMsg(m);
@@ -125,11 +129,13 @@ export function SiteAdminPanel({ onPublicConfigChange }: { onPublicConfigChange?
   }, []);
 
   const loadAll = useCallback(async () => {
-    const [ov, inv, usr] = await Promise.all([
+    const [ov, inv, usr, feed] = await Promise.all([
       fetch("/api/admin/overview", { headers: authHeaders() }).then((r) => (r.ok ? r.json() : null)),
       fetch("/api/admin/invites", { headers: authHeaders() }).then((r) => (r.ok ? r.json() : null)),
       fetch("/api/admin/users?limit=200", { headers: authHeaders() }).then((r) => (r.ok ? r.json() : null)),
+      fetch("/api/admin/site-feed-token", { headers: authHeaders() }).then((r) => (r.ok ? r.json() : null)),
     ]);
+    if (feed) setFeedToken(feed as FeedToken);
     if (ov) {
       setAccess(ov.access as Access);
       setOnboarding(ov.onboarding as Onboarding);
@@ -296,6 +302,74 @@ export function SiteAdminPanel({ onPublicConfigChange }: { onPublicConfigChange?
         )}
       </Section>
 
+      <Section icon={Lock} title={t("登录墙")} desc={t("开启后未登录访客只看得到登录页；RSS 订阅改用站点级 token。开关由 LOGIN_REQUIRED 环境变量控制，改完重启生效。")}>
+        <div className="flex flex-wrap items-center gap-2 text-[12px]">
+          <span
+            className={
+              "rounded px-2 py-0.5 font-mono " +
+              (feedToken?.loginRequired ? "bg-alert-subtle text-alert" : "bg-ink-100 text-ink-600")
+            }
+          >
+            LOGIN_REQUIRED {feedToken?.loginRequired ? t("生效中") : t("未启用")}
+          </span>
+          <span className="text-ink-500">
+            {feedToken?.loginRequired
+              ? t("未登录访客访问任何数据接口都会得到 401，只有 OAuth 登录与站点元信息放行。")
+              : t("当前访客可匿名浏览；开启需要 SITE_MODE=public 且配好任一登录方式。")}
+          </span>
+        </div>
+
+        {feedToken && (
+          <div className="rounded-lg border border-ink-200 bg-surface-hover p-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[12px] font-medium text-ink-900">{t("站点级 Feed 链接")}</span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(feedToken.url);
+                      notify(t("已复制"));
+                    } catch {
+                      /* clipboard 不可用时用户可以手动选择 */
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-md border border-ink-200 bg-surface px-2 py-1 text-[12px] font-medium text-ink-700 hover:bg-ink-100"
+                >
+                  <Copy size={12} /> {t("复制")}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy !== null || feedToken.source === "env"}
+                  onClick={async () => {
+                    setBusy("feed-token");
+                    try {
+                      const res = await fetch("/api/admin/site-feed-token", { method: "POST", headers: authHeaders() });
+                      const data = (await res.json().catch(() => ({}))) as typeof feedToken | { error?: string };
+                      if (!res.ok) return notify((data as { error?: string }).error ?? t("重置失败"));
+                      setFeedToken(data as typeof feedToken);
+                      notify(t("已重置，旧链接立即失效"));
+                    } finally {
+                      setBusy(null);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-md border border-ink-200 bg-surface px-2 py-1 text-[12px] font-medium text-ink-700 hover:bg-ink-100 disabled:opacity-60"
+                >
+                  {busy === "feed-token" ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />} {t("重置")}
+                </button>
+              </div>
+            </div>
+            <code className="mt-1.5 block overflow-x-auto rounded border border-ink-200 bg-surface px-2 py-1.5 font-mono text-[11px] whitespace-nowrap text-ink-700">
+              {feedToken.url}
+            </code>
+            <p className="mt-1 text-[11px] leading-relaxed text-ink-500">
+              {feedToken.source === "env"
+                ? t("token 来自 SITE_FEED_TOKEN 环境变量，面板改不了；要换请在部署配置里修改后重启。")
+                : t("重置后旧 token 立即失效，已分发的订阅链接需要重新分发。")}
+            </p>
+          </div>
+        )}
+      </Section>
       <Section icon={Ticket} title={t("邀请码")} desc={t("为新用户生成邀请码，可设置使用次数与有效期；已有账号无需重复注册。")}>
         <div className="flex flex-wrap items-end gap-2">
           {[

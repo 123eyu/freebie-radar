@@ -13,6 +13,7 @@ import {
 import { createHttp } from "./http.ts";
 import { randomToken, signToken, timingSafeEqualStr, verifySignedToken } from "./crypto.ts";
 import { adminHostAllowed } from "./security.ts";
+import { loginMethodsConfigured, loginRequiredActive } from "./login-wall.ts";
 import {
   admissionBlocked,
   findUserByLinuxdoId,
@@ -321,6 +322,9 @@ export function registerAuthRoutes(app: Hono): void {
       suspendUserSessionsOnClose: id.access.suspendUserSessionsOnClose,
       minTrustLevel: id.access.minTrustLevel,
       oauthConfigured: linuxdoConfigured,
+      // 登录墙：前端据此决定「首屏只渲染登录页」。false 时前端行为与改动前一致。
+      loginRequired: loginRequiredActive,
+      loginMethodsConfigured,
       githubConfigured,
       devMockEnabled,
       adminConfigured: Boolean(config.adminToken),

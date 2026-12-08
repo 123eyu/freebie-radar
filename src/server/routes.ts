@@ -46,6 +46,7 @@ import {
 import { buildRssXml, rssEtag, type RssItem } from "./rss.ts";
 import { checkForUpdate, getBuildInfo, getUpdateJob, hostUpdateCommand, runUpdate } from "./updater.ts";
 import { isPublicSite, siteMode } from "./config.ts";
+import { feedTokenAccepted, getSiteFeedToken, loginRequiredActive, loginWallReject, resetSiteFeedToken, siteFeedTokenSource } from "./login-wall.ts";
 import {
   addCustomRssSource,
   BUILTIN_SOURCE_IDS,
@@ -784,6 +785,8 @@ export function registerApi(app: Hono) {
    * 鉴权分层（顺序即优先级）：
    *   1. 采集回传：独立 INGEST_TOKEN，自己校验
    *   2. 登录/站点元信息：公开
+   *   2.5 登录墙（LOGIN_REQUIRED=1）：剩下的所有出口对未登录访客一律 401，
+   *       放行清单见 login-wall.ts 的 loginWallExemptPath——少一个出口就是后门。
    *   3. /api/me/*：必须登录，且站点没暂停个人功能
    *   4. 公开只读 GET
    *   5. 其余：仅 ADMIN_TOKEN（OAuth 登录不构成管理权限）
@@ -796,6 +799,10 @@ export function registerApi(app: Hono) {
 
     if (path.startsWith("/api/ingest")) return next();
     if (path.startsWith("/api/auth/") || path === "/api/site/bootstrap") return next();
+
+    // 登录墙：未登录访客连读接口都拿不到（管理员用 ADMIN_TOKEN 时不受影响）
+    const wall = loginWallReject(c, identity);
+    if (wall) return wall;
 
     if (path.startsWith("/api/me/")) {
       if (!identity.user) return c.json({ error: "需要登录", needLogin: true }, 401);
@@ -2376,6 +2383,28 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     return c.json({ onboarding: saveOnboarding(body as never) });
   });
 
+  /* 登录墙的站点级 Feed Token：读一次拿链接，POST 重置后旧链接立即失效。 */
+  app.get("/api/admin/site-feed-token", (c) => {
+    const token = getSiteFeedToken();
+    const origin = (config.publicBaseUrl || new URL(c.req.url).origin).replace(/\/+$/, "");
+    return c.json({
+      token,
+      source: siteFeedTokenSource(),
+      loginRequired: loginRequiredActive,
+      url: `${origin}/rss.xml?token=${encodeURIComponent(token)}`,
+    });
+  });
+
+  app.post("/api/admin/site-feed-token", (c) => {
+    // 环境变量是站长显式配置的凭据：面板重置不了，也不要假装能重置
+    if (siteFeedTokenSource() === "env") {
+      return c.json({ error: "SITE_FEED_TOKEN 由环境变量管理，请在部署配置里修改", source: "env" }, 409);
+    }
+    const token = resetSiteFeedToken();
+    const origin = (config.publicBaseUrl || new URL(c.req.url).origin).replace(/\/+$/, "");
+    return c.json({ token, source: "settings", loginRequired: loginRequiredActive, url: `${origin}/rss.xml?token=${encodeURIComponent(token)}` });
+  });
+
   app.get("/api/admin/update/check", async (c) => {
     try {
       return c.json(await checkForUpdate());
@@ -2467,12 +2496,19 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
 
   const publicFeed = (c: any) => {
     const q = c.req.query();
-    const limit = Math.min(Math.max(Number(q.limit ?? 50), 1), 100);
+    // 登录墙开启时站点级 Feed 只认 ?token=；已登录成员照常可读（站内 RSS 弹窗发的是无 token 链接）。
+    // 这里的判断和 /api/rss 共用：两个路由是同一个 handler，别只在一处加校验。
+    if (!feedTokenAccepted(c, { user: identityOf(c).user })) {
+      return c.json({ error: "login_required", loginRequired: true }, 401);
+    }
+    // token 是凭据，不进 selfUrl（否则订阅回显里会带出站点级 token）
+    const { token: _feedToken, ...feedQuery } = q;
+    const limit = Math.min(Math.max(Number(feedQuery.limit ?? 50), 1), 100);
     const rules = loadActiveBlockRules();
     // 公开 Feed 一律按**游客**口径取数：公开站隐藏版权敏感分类（guestHiddenClause），
     // 自建站没有游客概念，同一行代码自动退化成原来的行为。ETag/缓存头也按公开内容缓存。
-    const items = rssQuery(q, rules, { userId: null, publicMode: siteMode === "public" }, limit);
-    const qs = new URLSearchParams(q as Record<string, string>).toString();
+    const items = rssQuery(feedQuery, rules, { userId: null, publicMode: siteMode === "public" }, limit);
+    const qs = new URLSearchParams(feedQuery as Record<string, string>).toString();
     return sendFeed(
       c,
       items,
