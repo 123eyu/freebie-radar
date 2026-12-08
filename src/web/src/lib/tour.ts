@@ -85,14 +85,60 @@ export const ONBOARDING_SEEN_PREFIX = "radar_onboarding_seen_v";
  * 首次部署 = 自建站，或公开站但没开登录墙（开了登录墙的话访客只看得到登录页，
  * 不会有频道/筛选这些目标，导览只留给站长在后台手动「查看导览」）。
  */
+/**
+ * 是否在进站时自动开始导览。
+ * 首次部署 = 自建站，或公开站但没开登录墙（开了登录墙的话访客只看得到登录页，
+ * 不会有频道/筛选这些目标，导览只留给站长在后台手动「查看导览」）。
+ *
+ * 判定顺序是 **手动重放 > 会话抑制 > 自动开始**：`suppressed` 是「这次会话里空计划已经
+ * 判定过一次，别再反复开」的内存标记（不写 localStorage，刷新即忘）。
+ */
 export function shouldAutoStartTour(input: {
   tourEnabled: boolean;
   siteMode: "selfhost" | "public";
   loginRequired: boolean;
   seen: boolean;
+  /** 本会话已经有一次「打开后计划为空」，不再自动尝试 */
+  suppressed?: boolean;
 }): boolean {
   if (!input.tourEnabled) return false;
   if (input.seen) return false;
+  if (input.suppressed) return false;
   if (input.siteMode === "public" && input.loginRequired) return false;
   return true;
+}
+
+/** 关闭原因：正常关闭（走过/跳过/Esc/完成）与「打开后一个目标都没有」要区别对待 */
+export type TourCloseReason = "done" | "empty";
+
+/**
+ * 关闭之后的副作用：
+ * - done  → 记 seen（同一版本不再自动弹），不抑制会话；
+ * - empty → **不记 seen**（用户根本没看到导览），只在本会话里抑制，避免每次 boot 重载都重试。
+ */
+export function tourCloseOutcome(reason: TourCloseReason): { seen: boolean; suppressSession: boolean } {
+  return reason === "empty" ? { seen: false, suppressSession: true } : { seen: true, suppressSession: false };
+}
+
+/**
+ * 读 seen 标记。storage 传 null（隐私模式下连 `window.localStorage` 都取不到）或读的时候抛错，
+ * 都按**已看过**处理：宁可少弹一次，也不要在每次刷新时对着同一个用户弹导览。
+ */
+export function tourSeen(storage: Pick<Storage, "getItem"> | null | undefined, version: number): boolean {
+  if (!storage) return true;
+  try {
+    return Boolean(storage.getItem(tourSeenKey(version)));
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * 开始导览的状态迁移（纯函数，便于测试）：
+ * 手动重放永远优先，并清掉会话抑制；自动开始遇到抑制就不开。
+ */
+export function applyTourStart(suppressed: boolean, cause: "manual" | "auto"): { open: boolean; suppressed: boolean } {
+  if (cause === "manual") return { open: true, suppressed: false };
+  if (suppressed) return { open: false, suppressed: true };
+  return { open: true, suppressed: false };
 }

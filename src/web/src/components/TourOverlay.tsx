@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, X } from "lucide-react";
 import { t } from "../lib/i18n.ts";
-import { planTour, type TourStep } from "../lib/tour.ts";
+import { planTour, type TourCloseReason, type TourStep } from "../lib/tour.ts";
+import { findVisibleTourTarget, measureTourTarget, type TourRect } from "../lib/tourDom.ts";
 
 /**
  * 聚光灯导览的绘制层。
@@ -11,60 +12,109 @@ import { planTour, type TourStep } from "../lib/tour.ts";
  * 也不会把「导览」这个概念渗进业务组件。
  *
  * 遮罩用 4 块面板围出一个洞（不是 box-shadow 假洞）：box-shadow 的暗区不接收指针事件，
- * 点一下就会漏到页面上；4 块面板既给出真实的洞，又能挡住洞外的误触。
+ * 点一下就会漏到页面上；4 块面板既给出真实的洞，又挡住洞外误触。
+ *
+ * 计划会「长大」：首屏可能先渲染频道条、后渲染筛选条，所以打开后 2.5 秒内用
+ * MutationObserver 去抖重算一次计划；空计划要量两次（rAF + 800ms）才算数，
+ * 否则会误判成「没有目标」并把自动导览永久跳过。
  */
 
-type Rect = { top: number; left: number; width: number; height: number };
+/** 打开后多久内继续观察 DOM 变化（首屏渲染延迟的窗口） */
+const PLAN_WATCH_MS = 2500;
+const PLAN_DEBOUNCE_MS = 200;
+/** 空计划判定：rAF 量一次，再等这么久量第二次 */
+const EMPTY_RECHECK_MS = 800;
 
 const HOLE_PADDING = 8;
 const CARD_WIDTH = 320;
 const GAP = 12;
 
-/**
- * 同一个 data-tour 可能出现多个（桌面/移动两套壳）：取第一个**可见**的。
- * 元素存在但被 display:none 或尺寸为 0 也算「不在场」，该步跳过而不是画个空洞。
- */
-function findTarget(target: string | null): HTMLElement | null {
-  if (!target) return null;
-  for (const el of document.querySelectorAll<HTMLElement>(`[data-tour="${target}"]`)) {
-    const box = el.getBoundingClientRect();
-    if (box.width >= 4 && box.height >= 4) return el;
-  }
-  return null;
-}
-
-function measure(target: string | null): Rect | null {
-  const el = findTarget(target);
-  if (!el) return null;
-  const box = el.getBoundingClientRect();
-  return { top: box.top, left: box.left, width: box.width, height: box.height };
-}
-
-export function TourOverlay({ open, steps, onClose }: { open: boolean; steps: TourStep[]; onClose: () => void }) {
+export function TourOverlay({
+  open,
+  steps,
+  onClose,
+}: {
+  open: boolean;
+  steps: TourStep[];
+  /** done = 正常关闭（写 seen）；empty = 打开后没有目标（不写 seen，只抑制本会话） */
+  onClose: (reason: TourCloseReason) => void;
+}) {
   const [index, setIndex] = useState(0);
-
-  const [rect, setRect] = useState<Rect | null>(null);
+  const [plan, setPlan] = useState<TourStep[]>([]);
+  const [rect, setRect] = useState<TourRect | null>(null);
   const [reducedMotion, setReducedMotion] = useState(false);
   const [narrow, setNarrow] = useState(false);
   const cardRef = useRef<HTMLDivElement | null>(null);
+  const planRef = useRef<TourStep[]>([]);
+  const seenPlanRef = useRef(false);
 
-  const finish = useCallback(() => {
-    setIndex(0);
-    onClose();
-  }, [onClose]);
+  const recompute = useCallback(() => {
+    const next = planTour(steps, (target) => measureTourTarget(target) !== null);
+    const prev = planRef.current;
+    // 同一个计划就不要换引用：换引用会让下面的定位 effect 反复重跑、气泡跳来跳去
+    const same = prev.length === next.length && prev.every((step, i) => step.id === next[i]?.id);
+    if (!same) {
+      planRef.current = next;
+      setPlan(next);
+    }
+    if (next.length > 0) seenPlanRef.current = true;
+    return next;
+  }, [steps]);
 
-  // 打开时同步解析步骤：元素是否存在取决于当前布局与频道状态。
-  // 用 useMemo 而不是 effect，避免「先渲染空计划再补」导致的闪烁与空态误判。
-  const plan = useMemo(
-    () => (open ? planTour(steps, (target) => measure(target) !== null) : []),
-    [open, steps],
+  const close = useCallback(
+    (reason: TourCloseReason) => {
+      setIndex(0);
+      onClose(reason);
+    },
+    [onClose],
   );
-  // 每次重新打开都回到第一页
-  useEffect(() => {
-    if (open) setIndex(0);
-  }, [open]);
 
-  const step = plan[index] ?? null;
+  // 打开：先量一次，rAF 再量一次；800ms 后仍为空才判定「这次真的没有目标」
+  useEffect(() => {
+    if (!open) return;
+    setIndex(0);
+    setPlan([]);
+    planRef.current = [];
+    seenPlanRef.current = false;
+    recompute();
+    const raf = requestAnimationFrame(() => recompute());
+    const timer = window.setTimeout(() => {
+      if (seenPlanRef.current) return;
+      if (recompute().length === 0) close("empty");
+    }, EMPTY_RECHECK_MS);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.clearTimeout(timer);
+    };
+  }, [open, recompute, close]);
+
+  // 首屏是分块渲染的：2.5 秒内盯着 DOM，去抖后重算计划（新出现的步骤自动补进来）
+  useEffect(() => {
+    if (!open) return;
+    if (typeof MutationObserver === "undefined") return;
+    let debounce: number | null = null;
+    const schedule = () => {
+      if (debounce !== null) window.clearTimeout(debounce);
+      debounce = window.setTimeout(() => {
+        debounce = null;
+        recompute();
+      }, PLAN_DEBOUNCE_MS);
+    };
+    const observer = new MutationObserver(schedule);
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true });
+    const stop = window.setTimeout(() => {
+      observer.disconnect();
+      if (debounce !== null) window.clearTimeout(debounce);
+    }, PLAN_WATCH_MS);
+    return () => {
+      observer.disconnect();
+      if (debounce !== null) window.clearTimeout(debounce);
+      window.clearTimeout(stop);
+    };
+  }, [open, recompute]);
+
+  const step = plan[Math.min(index, Math.max(0, plan.length - 1))] ?? null;
+  const activeIndex = Math.min(index, Math.max(0, plan.length - 1));
 
   useEffect(() => {
     if (!open) return;
@@ -83,12 +133,12 @@ export function TourOverlay({ open, steps, onClose }: { open: boolean; steps: To
     return () => window.removeEventListener("resize", onResize);
   }, [open]);
 
-  // 目标不在视口里先滚进来，再量位置；滚动/缩放后重新量（元素可能跟着动）
+  // 目标不在视口里先滚进来，再量位置；滚动/缩放/计划变化后重新量（元素可能跟着动）
   useEffect(() => {
     if (!open || !step) return;
-    const el = findTarget(step.target);
+    const el = findVisibleTourTarget(step.target);
     if (el) el.scrollIntoView({ block: "center", inline: "nearest", behavior: reducedMotion ? "auto" : "smooth" });
-    const sync = () => setRect(measure(step.target));
+    const sync = () => setRect(measureTourTarget(step.target));
     sync();
     window.addEventListener("resize", sync);
     window.addEventListener("scroll", sync, true);
@@ -98,7 +148,19 @@ export function TourOverlay({ open, steps, onClose }: { open: boolean; steps: To
       window.removeEventListener("scroll", sync, true);
       window.clearTimeout(timer);
     };
-  }, [open, step, reducedMotion]);
+  }, [open, step, plan, reducedMotion]);
+
+  // 洞里的点击会改动布局（切频道、展开筛选）：下一帧补量一次，别让洞停在旧位置
+  useEffect(() => {
+    if (!open) return;
+    const onClick = () => {
+      requestAnimationFrame(() => {
+        setRect(measureTourTarget(planRef.current[Math.min(index, Math.max(0, planRef.current.length - 1))]?.target ?? null));
+      });
+    };
+    document.addEventListener("click", onClick, true);
+    return () => document.removeEventListener("click", onClick, true);
+  }, [open, index]);
 
   // 焦点进气泡：否则 Tab 会跑到背后的工作台上
   useEffect(() => {
@@ -111,14 +173,14 @@ export function TourOverlay({ open, steps, onClose }: { open: boolean; steps: To
       setIndex((current) => {
         const next = current + delta;
         if (next < 0) return 0;
-        if (next >= plan.length) {
-          finish();
+        if (next >= planRef.current.length) {
+          close("done");
           return current;
         }
         return next;
       });
     },
-    [finish, plan.length],
+    [close],
   );
 
   // Esc 跳过；Tab 锁在气泡内的可聚焦元素之间
@@ -127,7 +189,7 @@ export function TourOverlay({ open, steps, onClose }: { open: boolean; steps: To
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
-        finish();
+        close("done");
         return;
       }
       if (event.key !== "Tab") return;
@@ -145,7 +207,7 @@ export function TourOverlay({ open, steps, onClose }: { open: boolean; steps: To
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [finish, open]);
+  }, [close, open]);
 
   const cardStyle = useMemo<React.CSSProperties>(() => {
     if (!rect || narrow) return {};
@@ -169,14 +231,14 @@ export function TourOverlay({ open, steps, onClose }: { open: boolean; steps: To
     : null;
 
   return (
-    <div className={`fixed inset-0 z-[70] ${reducedMotion ? "" : "tour-fade"}`} role="presentation">
+    <div className={`pointer-events-none fixed inset-0 z-[70] ${reducedMotion ? "" : "tour-fade"}`} role="presentation">
       {/* 遮罩：有洞时用 4 块面板围出来，洞里的页面保持可见（也允许用户点） */}
       {hole ? (
         <>
-          <div className="fixed inset-x-0 top-0 bg-ink-950/45" style={{ height: hole.top }} aria-hidden="true" />
-          <div className="fixed inset-x-0 bottom-0 bg-ink-950/45" style={{ top: hole.top + hole.height }} aria-hidden="true" />
-          <div className="fixed left-0 bg-ink-950/45" style={{ top: hole.top, height: hole.height, width: hole.left }} aria-hidden="true" />
-          <div className="fixed right-0 bg-ink-950/45" style={{ top: hole.top, height: hole.height, left: hole.left + hole.width }} aria-hidden="true" />
+          <div className="pointer-events-auto fixed inset-x-0 top-0 bg-ink-950/45" style={{ height: hole.top }} aria-hidden="true" />
+          <div className="pointer-events-auto fixed inset-x-0 bottom-0 bg-ink-950/45" style={{ top: hole.top + hole.height }} aria-hidden="true" />
+          <div className="pointer-events-auto fixed left-0 bg-ink-950/45" style={{ top: hole.top, height: hole.height, width: hole.left }} aria-hidden="true" />
+          <div className="pointer-events-auto fixed right-0 bg-ink-950/45" style={{ top: hole.top, height: hole.height, left: hole.left + hole.width }} aria-hidden="true" />
           <div
             className={`pointer-events-none fixed rounded-lg ring-2 ring-accent ${reducedMotion ? "" : "tour-ring"}`}
             style={{ top: hole.top, left: hole.left, width: hole.width, height: hole.height }}
@@ -184,7 +246,7 @@ export function TourOverlay({ open, steps, onClose }: { open: boolean; steps: To
           />
         </>
       ) : (
-        <div className="fixed inset-0 bg-ink-950/45" aria-hidden="true" />
+        <div className="pointer-events-auto fixed inset-0 bg-ink-950/45" aria-hidden="true" />
       )}
 
       <div
@@ -193,13 +255,13 @@ export function TourOverlay({ open, steps, onClose }: { open: boolean; steps: To
         aria-modal="true"
         aria-labelledby="tour-step-title"
         tabIndex={-1}
-        className="panel fixed z-[71] space-y-2.5 p-4 shadow-xl outline-none"
+        className="panel pointer-events-auto fixed z-[71] space-y-2.5 p-4 shadow-xl outline-none"
         style={narrow ? { position: "fixed", left: 16, right: 16, bottom: 16 } : cardStyle}
       >
         <div className="flex items-start justify-between gap-2">
           <div>
             <div className="font-mono text-[11px] text-ink-400">
-              {index + 1}/{plan.length}
+              {activeIndex + 1}/{plan.length}
             </div>
             <h2 id="tour-step-title" className="text-[14px] font-semibold text-ink-950">
               {step?.title}
@@ -207,7 +269,7 @@ export function TourOverlay({ open, steps, onClose }: { open: boolean; steps: To
           </div>
           <button
             type="button"
-            onClick={finish}
+            onClick={() => close("done")}
             className="rounded p-1 text-ink-400 hover:bg-ink-100 hover:text-ink-900"
             title={t("跳过导览")}
             aria-label={t("跳过导览")}
@@ -219,14 +281,14 @@ export function TourOverlay({ open, steps, onClose }: { open: boolean; steps: To
         <p className="text-[12px] leading-relaxed text-ink-600">{step?.body}</p>
 
         <div className="flex items-center justify-between gap-2 pt-0.5">
-          <button type="button" onClick={finish} className="text-[12px] text-ink-500 hover:text-ink-900">
+          <button type="button" onClick={() => close("done")} className="text-[12px] text-ink-500 hover:text-ink-900">
             {t("跳过")}
           </button>
           <div className="flex items-center gap-1.5">
             <button
               type="button"
               onClick={() => move(-1)}
-              disabled={index === 0}
+              disabled={activeIndex === 0}
               className="inline-flex items-center gap-1 rounded-lg border border-ink-200 bg-surface px-2.5 py-1 text-[12px] font-medium text-ink-700 hover:bg-ink-100 disabled:opacity-40"
             >
               <ChevronLeft size={12} /> {t("上一步")}
@@ -236,14 +298,14 @@ export function TourOverlay({ open, steps, onClose }: { open: boolean; steps: To
               onClick={() => move(1)}
               className="inline-flex items-center gap-1 rounded-lg bg-solid px-2.5 py-1 text-[12px] font-medium text-on-solid hover:bg-solid-hover"
             >
-              {index + 1 === plan.length ? t("完成") : t("下一步")} <ChevronRight size={12} />
+              {activeIndex + 1 === plan.length ? t("完成") : t("下一步")} <ChevronRight size={12} />
             </button>
           </div>
         </div>
 
         {/* 屏幕阅读器播报：视觉上隐藏，但每步变化都会念出来 */}
         <p aria-live="polite" className="sr-only">
-          {t("第 {n} 步，共 {total} 步：{title}", { n: index + 1, total: plan.length, title: step?.title ?? "" })}
+          {t("第 {n} 步，共 {total} 步：{title}", { n: activeIndex + 1, total: plan.length, title: step?.title ?? "" })}
         </p>
       </div>
     </div>

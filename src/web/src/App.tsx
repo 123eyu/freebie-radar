@@ -69,7 +69,8 @@ import { WelcomeModal } from "./components/WelcomeModal.tsx";
 import { LoginWall } from "./components/LoginWall.tsx";
 import { RssModal } from "./components/RssModal.tsx";
 import { TourOverlay } from "./components/TourOverlay.tsx";
-import { shouldAutoStartTour, tourSeenKey, tourSteps } from "./lib/tour.ts";
+import { applyTourStart, shouldAutoStartTour, tourCloseOutcome, tourSeen, tourSeenKey, tourSteps, type TourCloseReason } from "./lib/tour.ts";
+import { anyVisibleTourTarget } from "./lib/tourDom.ts";
 import { DEFAULT_CHANNELS, FIXED_VIEW_KEYS, KIND_LABEL, KIND_ORDER, OBTAIN_HINT, OBTAIN_LABEL, SOURCE_GROUPS, categoriesForPreset, categoryLabelForPreset, formatInterval, groupOfSource, visibleChannels, type ChannelConfig, type ChannelLoadStatus } from "./lib/sources.ts";
 
 // 管理区 / 次要 Tab 的大面板按需加载：首屏只发资源流真正要用的代码
@@ -82,6 +83,18 @@ const OpsPanel = lazy(async () => ({ default: (await import("./components/OpsPan
 const SiteAdminPanel = lazy(async () => ({ default: (await import("./components/SiteAdminPanel.tsx")).SiteAdminPanel }));
 const UserPushPanel = lazy(async () => ({ default: (await import("./components/UserPushPanel.tsx")).UserPushPanel }));
 const ChannelsPanel = lazy(async () => ({ default: (await import("./components/ChannelsPanel.tsx")).ChannelsPanel }));
+
+/** 自动开始导览：等首屏出现第一个可见的 [data-tour]，最多等这么久 */
+const TOUR_TARGET_WAIT_MS = 3000;
+
+/** 隐私模式下连 window.localStorage 都取不到：返回 null，由 tourSeen 按「已看过」处理 */
+function readTourStorage(): Storage | null {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
 import type {
   BlockPreset,
   BlockRule,
@@ -434,6 +447,11 @@ export function App() {
   const [rssOpen, setRssOpen] = useState(false);
   /** 首次部署的聚光灯导览（独立于入站公告，见 lib/tour.ts） */
   const [tourOpen, setTourOpen] = useState(false);
+  /**
+   * 「这次会话里打开后判定为空计划」的内存标记（不写 localStorage）：只挡自动开始，
+   * 后台「查看导览」手动重放会把它清掉。用 ref 是因为它只影响后续判定，不需要触发渲染。
+   */
+  const tourSuppressedRef = useRef(false);
   const [guest, setGuest] = useState<GuestState>(() => readGuest());
 
   // 公开站未登录时，个人状态全部落 localStorage；登录后用 /api/me/* 云同步
@@ -457,17 +475,17 @@ export function App() {
    * 首次部署自动开始聚光灯导览（独立的 seen 键，版本自增后所有人重看一次）。
    * 公开站开了登录墙时不自动开始：访客只看得到登录页，频道/筛选这些目标根本不存在。
    */
+  /**
+   * 首次部署自动开始聚光灯导览（独立的 seen 键，版本自增后所有人重看一次）。
+   *
+   * 判定顺序：手动重放 > 会话抑制 > 自动开始（见 lib/tour.ts 的 shouldAutoStartTour / applyTourStart）。
+   * 打开时机不再是固定 900ms，而是「等首屏出现第一个看得见的 [data-tour]」，最多等 3 秒：
+   * 固定延时在慢机器上会量到空页面，那时 TourOverlay 会把这次判成「没有目标」，反而更糟。
+   */
   useEffect(() => {
     const ob = bootData?.onboarding;
     if (!bootData || !ob) return;
-    let seen = false;
-    try {
-      // 老数据里没有 tourVersion：按 1 处理，与后端默认值一致
-      seen = Boolean(localStorage.getItem(tourSeenKey(ob.tourVersion ?? 1)));
-    } catch {
-      // 隐私模式读不到 localStorage：当作已看过，别每次刷新都弹
-      seen = true;
-    }
+    const seen = tourSeen(readTourStorage(), ob.tourVersion ?? 1);
     const shouldStart = shouldAutoStartTour({
       // 老数据没有这个字段 = 默认开启（与后端默认值一致）
       tourEnabled: ob.tourEnabled !== false,
@@ -476,19 +494,41 @@ export function App() {
       // 没合入时等于「没有登录墙」，行为就是现在的公开站；合并后可以直接换成 bootData.loginRequired。
       loginRequired: Boolean((bootData as { loginRequired?: boolean }).loginRequired),
       seen,
+      suppressed: tourSuppressedRef.current,
     });
     if (!shouldStart) return;
-    // 等首屏（频道条、筛选条、搜索框）都渲染出来再量位置
-    const timer = window.setTimeout(() => setTourOpen(true), 900);
-    return () => window.clearTimeout(timer);
+
+    let cancelled = false;
+    let raf = 0;
+    const startedAt = performance.now();
+    const tick = () => {
+      if (cancelled) return;
+      const ready = anyVisibleTourTarget();
+      if (ready || performance.now() - startedAt > TOUR_TARGET_WAIT_MS) {
+        const next = applyTourStart(tourSuppressedRef.current, "auto");
+        if (next.open) setTourOpen(true);
+        return;
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+    };
   }, [bootData]);
 
-  // 后台「查看导览」按钮触发：同一次会话里手动重放，不写 seen
+  // 后台「查看导览」按钮触发：同一次会话里手动重放，不写 seen，并清掉会话抑制
   useEffect(() => {
-    const start = () => setTourOpen(true);
+    const start = () => {
+      const next = applyTourStart(tourSuppressedRef.current, "manual");
+      tourSuppressedRef.current = next.suppressed;
+      if (next.open) setTourOpen(true);
+    };
     window.addEventListener("radar-start-tour", start);
     return () => window.removeEventListener("radar-start-tour", start);
   }, []);
+
 
   // OAuth 回跳带 #invite-required / #login-* 时自动开登录弹窗并显示对应错误
   useEffect(() => {
@@ -512,8 +552,14 @@ export function App() {
     }
   }, [bootData?.onboarding]);
 
-  const closeTour = useCallback(() => {
+  const closeTour = useCallback((reason: TourCloseReason) => {
     setTourOpen(false);
+    const outcome = tourCloseOutcome(reason);
+    if (outcome.suppressSession) {
+      // 空计划：用户根本没看到导览，不能记 seen（否则以后再也不弹），只在本会话里抑制
+      tourSuppressedRef.current = true;
+    }
+    if (!outcome.seen) return;
     const ob = bootData?.onboarding;
     if (!ob) return;
     try {
