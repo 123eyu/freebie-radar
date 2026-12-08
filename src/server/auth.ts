@@ -18,6 +18,8 @@ import { loginMethodsConfigured, loginWallActive } from "./login-wall.ts";
 import {
   admissionBlocked,
   findLocalUser,
+  isPasswordUsernameConflict,
+  PASSWORD_USERNAME_CONFLICT,
   setUserPassword,
   findUserByLinuxdoId,
   getAccessControl,
@@ -623,7 +625,13 @@ function finishLogin(c: Context, profile: LinuxdoProfile, invite: string): Respo
       if (!given) return c.json({ error: "请输入当前密码" }, 400);
       if (!(await verifyPassword(given, current))) return c.json({ error: "当前密码不正确" }, 403);
     }
-    setUserPassword(id.user.id, await hashPassword(body!.newPassword!));
+    try {
+      setUserPassword(id.user.id, await hashPassword(body!.newPassword!));
+    } catch (err) {
+      // 用户名在「能密码登录的账号」之间唯一：同名已被占用时 409，而不是 500
+      if (isPasswordUsernameConflict(err)) return c.json({ error: PASSWORD_USERNAME_CONFLICT }, 409);
+      throw err;
+    }
     return c.json({ ok: true });
   });
 

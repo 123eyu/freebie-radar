@@ -20,7 +20,8 @@ const SITE_FEED_TOKEN_KEY = "site_feed_token";
 /** 本地账号（账号密码登录）也算一种登录方式：没有 OAuth 也有路可走 */
 export function hasLocalAccounts(): boolean {
   try {
-    return Boolean(get<{ one: number }>("SELECT 1 AS one FROM users WHERE linuxdo_id IS NULL LIMIT 1"));
+    // 判定口径与 findLocalUser 一致：能密码登录的才算一种登录方式（OAuth 账号后补密码也算）
+    return Boolean(get<{ one: number }>("SELECT 1 AS one FROM users WHERE password_hash IS NOT NULL LIMIT 1"));
   } catch {
     // 迁移前表还不存在：当作没有本地账号
     return false;

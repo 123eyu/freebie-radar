@@ -116,6 +116,7 @@ test("v41 迁移：重建 users 表，id 与外键引用不变、sessions 仍然
   );
 
   // 模拟 v41 之前的老库：补丁列与本地账号索引都不存在
+  db.getDb().exec("DROP INDEX IF EXISTS idx_users_password_username");
   db.getDb().exec("DROP INDEX IF EXISTS idx_users_local_username");
   db.getDb().exec("ALTER TABLE users DROP COLUMN password_hash");
   db.getDb().exec("ALTER TABLE users DROP COLUMN password_updated_at");
@@ -143,6 +144,11 @@ test("v41 迁移：重建 users 表，id 与外键引用不变、sessions 仍然
   assert.equal(me.status, 200);
   const meBody = (await me.json()) as { user?: { id: number } };
   assert.equal(meBody.user?.id, userId, "老会话在重建后必须仍然有效");
+
+  // 两条部分唯一索引都要在：一条管「本地账号之间不重名」，一条管「能密码登录的账号之间不重名」
+  const indexes = db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'users'").map((r) => r.name);
+  assert.ok(indexes.includes("idx_users_local_username"), `缺少本地账号唯一索引，实际 ${indexes.join(",")}`);
+  assert.ok(indexes.includes("idx_users_password_username"), `缺少密码登录用户名唯一索引，实际 ${indexes.join(",")}`);
 });
 
 test("v41 迁移可重复执行：user_version 回拨再跑一次不报错、不漏行", () => {
@@ -284,11 +290,93 @@ test("设置密码：OAuth 账号首次不需要旧密码；之后修改必须�
   assert.equal(ok.status, 200);
 
   const row = db.get<{ username: string }>("SELECT username FROM users WHERE id = ?", userId)!;
-  // OAuth 账号只能走 OAuth 登录，这里只验证密码本身被换掉
+  // OAuth 账号设完密码也要能用密码登录：findLocalUser 按 password_hash IS NOT NULL 认账号
   const hash = db.get<{ password_hash: string }>("SELECT password_hash FROM users WHERE id = ?", userId)!.password_hash;
   assert.equal(await pw.verifyPassword("second-password", hash), true);
   assert.equal(await pw.verifyPassword("first-password", hash), false);
   assert.ok(row.username);
+});
+
+/* ------------------------------------------------------------------ *
+ * 评审必修 3：findLocalUser 语义（OAuth 账号能设密码就能密码登录，同名先占）
+ * ------------------------------------------------------------------ */
+
+test("OAuth 账号设了密码之后可以用密码登录（不再只认 linuxdo_id IS NULL）", async () => {
+  pw.resetPasswordLimiterForTests();
+  const userId = makeOauthUser();
+  const cookie = sessionFor(userId);
+  const name = db.get<{ username: string }>("SELECT username FROM users WHERE id = ?", userId)!.username;
+
+  const set = await app.request("/api/auth/password/set", {
+    method: "POST",
+    headers: { "content-type": "application/json", cookie },
+    body: JSON.stringify({ newPassword: "oauth-password" }),
+  });
+  assert.equal(set.status, 200);
+
+  const res = await login(name, "oauth-password");
+  assert.equal(res.status, 200, "OAuth 账号设完密码必须能走密码登录");
+  setCookieFrom(res);
+
+  // 大小写不敏感同样成立
+  assert.equal((await login(name.toUpperCase(), "oauth-password")).status, 200);
+});
+
+test("同名冲突：另一个账号已占用该用户名做密码登录时，设密码返回 409", async () => {
+  pw.resetPasswordLimiterForTests();
+  const name = `Clash${next()}`;
+
+  // 先建本地账号占用这个用户名
+  await createLocal(name, "password-123");
+
+  // 再造一个同名（大小写不同也算）的 OAuth 账号，它去设密码时要被挡住
+  const oauthId = makeOauthUser();
+  db.run("UPDATE users SET username = ? WHERE id = ?", name.toUpperCase(), oauthId);
+  const cookie = sessionFor(oauthId);
+  const res = await app.request("/api/auth/password/set", {
+    method: "POST",
+    headers: { "content-type": "application/json", cookie },
+    body: JSON.stringify({ newPassword: "oauth-password" }),
+  });
+  assert.equal(res.status, 409);
+  const body = (await res.json()) as { error?: string };
+  assert.match(body.error ?? "", /该用户名已被其他账号用于密码登录/);
+
+  // 原账号不受影响，密码登录照旧
+  assert.equal((await login(name, "password-123")).status, 200);
+  // 冲突方没有拿到密码哈希
+  assert.equal(db.get<{ hash: string | null }>("SELECT password_hash AS hash FROM users WHERE id = ?", oauthId)!.hash, null);
+});
+
+test("同名冲突：管理员给 OAuth 账号重置密码同样 409，不会把原账号挤掉", async () => {
+  pw.resetPasswordLimiterForTests();
+  const name = `AdminClash${next()}`;
+  const localId = await createLocal(name, "password-123");
+
+  const oauthId = makeOauthUser();
+  db.run("UPDATE users SET username = ? WHERE id = ?", name.toLowerCase(), oauthId);
+  const res = await app.request(`/api/admin/users/${oauthId}/password`, {
+    method: "POST",
+    headers: ADMIN,
+    body: JSON.stringify({ password: "admin-set-pass" }),
+  });
+  assert.equal(res.status, 409);
+  assert.equal((await login(name, "password-123")).status, 200, "本地账号的密码不能被顶掉");
+  assert.equal(db.get<{ id: number }>("SELECT id FROM users WHERE id = ?", localId)?.id, localId);
+});
+
+test("本地账号之间的同名仍然 409（两条部分唯一索引各管一段）", async () => {
+  const name = `LocalDup${next()}`;
+  await createLocal(name, "password-123");
+  const res = await app.request("/api/admin/users/local", {
+    method: "POST",
+    headers: ADMIN,
+    body: JSON.stringify({ username: name.toUpperCase(), password: "password-456" }),
+  });
+  assert.equal(res.status, 409);
+  // 旧密码仍然有效，说明第二次创建真的没落库
+  pw.resetPasswordLimiterForTests();
+  assert.equal((await login(name, "password-123")).status, 200);
 });
 
 test("密码规则：短于 8 位被拒", async () => {

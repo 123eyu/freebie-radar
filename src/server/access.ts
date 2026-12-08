@@ -351,15 +351,16 @@ export function countUsers(): number {
 
 /* ------------------------------------------------------------------ *
  * 本地账号（账号密码登录）
- *   linuxdo_id IS NULL 的行就是本地账号；OAuth 账号（正数 LINUX DO / 负数 GitHub）
- *   不参与用户名密码登录，也不会被这里的 UNIQUE(lower(username)) 索引约束。
+ *   能密码登录的行用 password_hash IS NOT NULL 认，不再看 linuxdo_id：OAuth 账号后补密码后
+ *   也应该能走密码登录（否则 UI 让他设了密码却永远登不进来）。同一用户名在「能密码登录的
+ *   账号」之间唯一（部分唯一索引 WHERE password_hash IS NOT NULL），先设密码者占用。
  * ------------------------------------------------------------------ */
 
 export type LocalUserRow = { id: number; username: string; password_hash: string | null; disabled: number };
 
 export function findLocalUser(username: string): LocalUserRow | undefined {
   return get<LocalUserRow>(
-    "SELECT id, username, password_hash, disabled FROM users WHERE linuxdo_id IS NULL AND LOWER(username) = LOWER(?)",
+    "SELECT id, username, password_hash, disabled FROM users WHERE password_hash IS NOT NULL AND LOWER(username) = LOWER(?)",
     username,
   );
 }
@@ -382,6 +383,18 @@ export function createLocalUser(username: string, passwordHash: string): LocalUs
     now,
   );
   return { id: Number(res.lastInsertRowid), username, password_hash: passwordHash, disabled: 0 };
+}
+
+/** 能密码登录的账号之间用户名唯一（idx_users_password_username），冲突统一成这句 409 文案 */
+export const PASSWORD_USERNAME_CONFLICT = "该用户名已被其他账号用于密码登录，请换一个用户名或联系管理员";
+
+/**
+ * SQLite 对表达式索引报的是索引名（`UNIQUE constraint failed: index 'idx_users_password_username'`），
+ * 老版本可能只报列名，两种写法都认，避免升级 SQLite 后漏判成 500。
+ */
+export function isPasswordUsernameConflict(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err ?? "");
+  return message.includes("idx_users_password_username") || (message.includes("UNIQUE constraint failed: users") && message.includes("username"));
 }
 
 export function setUserPassword(id: number, passwordHash: string): boolean {

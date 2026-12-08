@@ -664,7 +664,10 @@ const MIGRATIONS: Migration[] = [
   (conn) => {
     const columns = conn.prepare("PRAGMA table_info(users)").all() as { name: string }[];
     if (columns.some((column) => column.name === "password_hash")) {
+      // 守卫分支也要补齐两条部分唯一索引：迁移可能只跑到一半（老库刚加完列），
+      // 索引不在这里补，就只能等下一次重建表。
       conn.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_local_username ON users(LOWER(username)) WHERE linuxdo_id IS NULL");
+      conn.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_password_username ON users(LOWER(username)) WHERE password_hash IS NOT NULL");
       return;
     }
     conn.exec("PRAGMA foreign_keys = OFF");
@@ -691,7 +694,11 @@ const MIGRATIONS: Migration[] = [
             FROM users;
         DROP TABLE users;
         ALTER TABLE users_v41 RENAME TO users;
+        -- 本地账号（没有 OAuth id）之间用户名唯一
         CREATE UNIQUE INDEX idx_users_local_username ON users(LOWER(username)) WHERE linuxdo_id IS NULL;
+        -- 能密码登录的账号之间用户名唯一：OAuth 账号后补密码后也进这个集合，
+        -- 与「先设密码者占用该用户名」的语义一致（同名时后设者 409，见 auth.ts）
+        CREATE UNIQUE INDEX idx_users_password_username ON users(LOWER(username)) WHERE password_hash IS NOT NULL;
       `);
       const dangling = conn.prepare("PRAGMA foreign_key_check").all();
       if (dangling.length) throw new Error(`users 重建后出现 ${dangling.length} 条悬空外键引用`);

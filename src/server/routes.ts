@@ -31,6 +31,8 @@ import {
   toggleInviteCode,
   countUsers,
   createLocalUser,
+  isPasswordUsernameConflict,
+  PASSWORD_USERNAME_CONFLICT,
   setUserPassword,
   usernameTaken,
 } from "./access.ts";
@@ -2382,7 +2384,14 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     const badPassword = validatePassword(body?.password);
     if (badPassword) return c.json({ error: badPassword }, 400);
     if (usernameTaken(username)) return c.json({ error: "该用户名已被占用（OAuth 账号或本地账号）" }, 409);
-    const user = createLocalUser(username, await hashPassword(body!.password!));
+    let user;
+    try {
+      user = createLocalUser(username, await hashPassword(body!.password!));
+    } catch (err) {
+      // usernameTaken 拦的是全部用户名，这里兜住并发：两个人同时建同名账号时只有一个能成功
+      if (isPasswordUsernameConflict(err)) return c.json({ error: PASSWORD_USERNAME_CONFLICT }, 409);
+      throw err;
+    }
     return c.json({ ok: true, user: { id: user.id, username: user.username } });
   });
 
@@ -2401,7 +2410,13 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     }
     const generated = given ? "" : randomToken(9).replace(/[^A-Za-z0-9]/g, "").slice(0, 12);
     const password = given || generated;
-    if (!setUserPassword(id, await hashPassword(password))) return c.json({ error: "用户不存在" }, 404);
+    try {
+      if (!setUserPassword(id, await hashPassword(password))) return c.json({ error: "用户不存在" }, 404);
+    } catch (err) {
+      // 给 OAuth 账号设密码时，用户名可能已经被另一个「能密码登录」的账号占用
+      if (isPasswordUsernameConflict(err)) return c.json({ error: PASSWORD_USERNAME_CONFLICT }, 409);
+      throw err;
+    }
     return c.json({ ok: true, password: given ? undefined : password });
   });
 

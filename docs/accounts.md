@@ -47,7 +47,9 @@ SESSION_SECRET=
 
 ## 3.5 账号密码登录（本地账号）
 
-除了 LINUX DO / GitHub OAuth，站点还支持**本地账号**：没有第三方 id，只有用户名与密码。适合「不想让成员必须注册某个平台」的部署，也是纯内网/自托管的默认登录方式。
+除了 LINUX DO / GitHub OAuth，站点还支持**账号密码登录**：没有第三方 id、只有用户名与密码的本地账号，或者给已有 OAuth 账号后补一个密码。适合「不想让成员必须注册某个平台」的部署，也是纯内网/自托管的默认登录方式。
+
+判定口径是 **`password_hash IS NOT NULL`**（不再看 `linuxdo_id IS NULL`）：OAuth 账号在「我的 → 账号与密码」里设了密码之后，同样可以在「账号密码」tab 登录，两套入口并存。
 
 ### 怎么建账号
 
@@ -84,7 +86,8 @@ SESSION_SECRET=
   → 复制全部行（保留 id）
   → DROP TABLE users
   → ALTER TABLE users_v41 RENAME TO users
-  → CREATE UNIQUE INDEX idx_users_local_username ON users(LOWER(username)) WHERE linuxdo_id IS NULL
+  → CREATE UNIQUE INDEX idx_users_local_username    ON users(LOWER(username)) WHERE linuxdo_id IS NULL
+  → CREATE UNIQUE INDEX idx_users_password_username ON users(LOWER(username)) WHERE password_hash IS NOT NULL
   → PRAGMA foreign_key_check 确认无悬空引用
 ```
 
@@ -92,7 +95,10 @@ SESSION_SECRET=
 
 - `sessions` / `user_item_states` / `invite_redemptions` / `user_push_*` 都 `REFERENCES users(id)`，重建期间必须 `PRAGMA foreign_keys = OFF`（在事务外设置，事务里设置是空操作），否则 `DROP TABLE` 会失败或把子表级联删掉。
 - 复制时**保留 id**：外键只认 id，重新分配等于把所有关联打断。
-- `LOWER(username)` 的唯一索引是**部分索引**（`WHERE linuxdo_id IS NULL`），所以 OAuth 账号之间、OAuth 与本地账号同名都不冲突。
+- 两条 `LOWER(username)` 的**部分唯一索引**，各管一段：
+  - `idx_users_local_username`（`WHERE linuxdo_id IS NULL`）：本地账号之间不重名，OAuth 账号不参与；
+  - `idx_users_password_username`（`WHERE password_hash IS NOT NULL`）：**能密码登录的账号**之间不重名——OAuth 账号后补密码后就进这个集合。
+- 同名语义定死为「**先设密码者占用**」：OAuth 账号设密码或管理员重置密码时，若这个用户名已被另一个能密码登录的账号占用，返回 `409`（`该用户名已被其他账号用于密码登录，请换一个用户名或联系管理员`），原账号的密码不受影响。
 - 迁移可重复执行：守卫查 `password_hash` 列是否存在，测试会回拨 `PRAGMA user_version` 验一遍。
 - 升级后老会话照常有效（`sessions` 行没动），ID 不变。
 
@@ -100,7 +106,7 @@ SESSION_SECRET=
 
 **Q：能不能加「注册」按钮？** 不加。账号要么由管理员创建，要么走邀请码 + OAuth；开放注册会让 AI 一审成本与滥用风险直接暴露给公网。
 
-**Q：本地账号的用户名和 OAuth 用户名会冲突吗？** 不会。本地账号之间按 `LOWER(username)` 唯一；OAuth 账号的用户名只是展示字段（可能重复）。用同一手机号/邮箱做唯一键是另一件事，这里没做。
+**Q：本地账号的用户名和 OAuth 用户名会冲突吗？** 分两种情况：OAuth 账号**没设密码**时用户名只是展示字段，可以和本地账号同名；**一旦某个账号设了密码**（本地账号，或 OAuth 账号后补密码），它就占用了这个用户名，另一个账号再设同名密码会 `409`。用同一手机号/邮箱做唯一键是另一件事，这里没做。
 
 **Q：忘记密码怎么办？** 管理员在「已注册用户」里重置，或直接在服务器上改 `users.password_hash`（不推荐）；没有邮件找回。
 
