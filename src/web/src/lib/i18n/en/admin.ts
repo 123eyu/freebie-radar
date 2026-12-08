@@ -188,8 +188,8 @@ export const EN_ADMIN: Record<string, string> = {
   "停用": "Disable",
   "删除": "Delete",
   "已注册用户（{n}）": "Registered users ({n})",
-  "封禁会同时清掉该用户的登录态；个人 Bot 推送也会随之停用。":
-    "Banning also clears that user's session; their personal bot push stops as well.",
+  "封禁会同时清掉该用户的登录态；个人 Bot 推送也会随之停用。本地账号没有第三方授权，只能由管理员在这里创建。":
+    "Banning also clears that user's session; their personal bot push stops as well. Local accounts have no third-party login and can only be created here by the administrator.",
   "还没有用户": "No users yet",
   "收藏 {starred} · 关闭 {hidden}": "starred {starred} · hidden {hidden}",
   "· 个人推送": "· personal push",

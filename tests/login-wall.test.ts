@@ -96,8 +96,8 @@ before(() => {
 after(() => db.closeDb());
 
 test("配置：LOGIN_REQUIRED=1 + public + 有 OAuth 时登录墙生效", () => {
-  assert.equal(wall.loginRequiredActive, true);
-  assert.equal(wall.loginMethodsConfigured, true);
+  assert.equal(wall.loginWallActive(), true);
+  assert.equal(wall.loginMethodsConfigured(), true);
   assert.equal(wall.loginRequiredIgnoredReason(), null);
 });
 

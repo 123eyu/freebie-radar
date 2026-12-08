@@ -45,6 +45,65 @@ SESSION_SECRET=
   2. 直接登录 → 回调发现是新用户且没带码 → 跳回前端补码（10 分钟签名凭证，过期需重新登录）
 - 老用户永远免码；`停止新注册` 只拦新用户
 
+## 3.5 账号密码登录（本地账号）
+
+除了 LINUX DO / GitHub OAuth，站点还支持**本地账号**：没有第三方 id，只有用户名与密码。适合「不想让成员必须注册某个平台」的部署，也是纯内网/自托管的默认登录方式。
+
+### 怎么建账号
+
+站点**不开放自助注册**（定位就是「不开放注册」）。本地账号只有两条来路：
+
+1. 管理区 → 站点设置 → 已注册用户：`POST /api/admin/users/local`（面板上也能建），用户名 `3~32` 位 `[A-Za-z0-9_.-]`，初始密码 `8~128` 位。
+2. 管理员给已有 OAuth 账号补一个密码：`POST /api/admin/users/:id/password`（不传 `password` 时生成一次性初始密码，只返回这一次）。
+
+登录入口在登录弹窗/登录页的「账号密码」tab；登录成功后与 OAuth 完全同权（同一个 `sessions` 表、同一套个人状态）。
+
+### 安全细节
+
+| 项 | 做法 |
+| --- | --- |
+| 哈希 | `node:crypto` 的 `scrypt`，`N=16384 r=8 p=1`（OWASP 下限，16 MiB 内存），每用户 16 字节随机 salt，格式 `scrypt$N$r$p$salt$hash` |
+| 校验 | `timingSafeEqual`；参数跟着哈希存，以后调参不用迁移老密码 |
+| 账号不存在 | 也走一遍真实 scrypt（`burnPasswordCheck`），否则响应快慢就是「这个用户名有没有注册」的答案 |
+| 失败限流 | 同一账号 **或** 同一 IP 5 分钟内 10 次失败 → 锁 5 分钟，返回 `429` + `Retry-After`（内存计数，进程重启即清零） |
+| 密码规则 | 8~128 字符；`disabled=1` 的账号密码正确也拒绝登录（403） |
+| 先校验后判封禁 | 先验密码再返回「已停用」，避免把封禁状态变成用户名探针 |
+
+### 改密码
+
+- 已登录用户在「我的」页顶部「账号与密码」里改：`POST /api/auth/password/set`。
+- **已有密码必须验证旧密码**；OAuth 账号第一次设置密码不需要（当前会话本身就证明身份）。
+- 管理员重置会直接覆盖哈希：旧密码立即失效，但已登录的会话不会被踢（登录态与密码是两件事）。
+
+### v41 迁移（老库升级）
+
+`linuxdo_id` 原来是 `INTEGER NOT NULL UNIQUE`，挡住本地账号；SQLite 又不能去掉 `NOT NULL` 或追加 `UNIQUE`，所以 v41 走**重建表**：
+
+```
+新建 users_v41（linuxdo_id 可空 + password_hash + password_updated_at）
+  → 复制全部行（保留 id）
+  → DROP TABLE users
+  → ALTER TABLE users_v41 RENAME TO users
+  → CREATE UNIQUE INDEX idx_users_local_username ON users(LOWER(username)) WHERE linuxdo_id IS NULL
+  → PRAGMA foreign_key_check 确认无悬空引用
+```
+
+要点（踩过就知道为什么不能省）：
+
+- `sessions` / `user_item_states` / `invite_redemptions` / `user_push_*` 都 `REFERENCES users(id)`，重建期间必须 `PRAGMA foreign_keys = OFF`（在事务外设置，事务里设置是空操作），否则 `DROP TABLE` 会失败或把子表级联删掉。
+- 复制时**保留 id**：外键只认 id，重新分配等于把所有关联打断。
+- `LOWER(username)` 的唯一索引是**部分索引**（`WHERE linuxdo_id IS NULL`），所以 OAuth 账号之间、OAuth 与本地账号同名都不冲突。
+- 迁移可重复执行：守卫查 `password_hash` 列是否存在，测试会回拨 `PRAGMA user_version` 验一遍。
+- 升级后老会话照常有效（`sessions` 行没动），ID 不变。
+
+### 常见问题
+
+**Q：能不能加「注册」按钮？** 不加。账号要么由管理员创建，要么走邀请码 + OAuth；开放注册会让 AI 一审成本与滥用风险直接暴露给公网。
+
+**Q：本地账号的用户名和 OAuth 用户名会冲突吗？** 不会。本地账号之间按 `LOWER(username)` 唯一；OAuth 账号的用户名只是展示字段（可能重复）。用同一手机号/邮箱做唯一键是另一件事，这里没做。
+
+**Q：忘记密码怎么办？** 管理员在「已注册用户」里重置，或直接在服务器上改 `users.password_hash`（不推荐）；没有邮件找回。
+
 ## 4. 个人状态隔离是怎么做的
 
 - 公开站下 `/api/items`、`/api/stats`、条目详情、日报都会按当前登录用户的 `user_item_states` 过滤

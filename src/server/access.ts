@@ -1,6 +1,6 @@
 import { all, get, run, txImmediate } from "./db.ts";
 import { config, isPublicSite } from "./config.ts";
-import { generateInviteCode } from "./crypto.ts";
+import { generateInviteCode, randomToken } from "./crypto.ts";
 
 /* ------------------------------------------------------------------ *
  * 运营配置：登录/注册开关、入站公告
@@ -307,7 +307,8 @@ export function findUserByLinuxdoId(linuxdoId: number) {
 
 export type AdminUserRow = {
   id: number;
-  linuxdo_id: number;
+  /** 本地账号（账号密码登录）没有 OAuth id，这里是 NULL */
+  linuxdo_id: number | null;
   username: string;
   name: string | null;
   avatar_url: string | null;
@@ -346,4 +347,49 @@ export function setUserDisabled(id: number, disabled: boolean): boolean {
 
 export function countUsers(): number {
   return get<{ n: number }>("SELECT COUNT(*) AS n FROM users")?.n ?? 0;
+}
+
+/* ------------------------------------------------------------------ *
+ * 本地账号（账号密码登录）
+ *   linuxdo_id IS NULL 的行就是本地账号；OAuth 账号（正数 LINUX DO / 负数 GitHub）
+ *   不参与用户名密码登录，也不会被这里的 UNIQUE(lower(username)) 索引约束。
+ * ------------------------------------------------------------------ */
+
+export type LocalUserRow = { id: number; username: string; password_hash: string | null; disabled: number };
+
+export function findLocalUser(username: string): LocalUserRow | undefined {
+  return get<LocalUserRow>(
+    "SELECT id, username, password_hash, disabled FROM users WHERE linuxdo_id IS NULL AND LOWER(username) = LOWER(?)",
+    username,
+  );
+}
+
+export function usernameTaken(username: string): boolean {
+  return Boolean(get<{ id: number }>("SELECT id FROM users WHERE LOWER(username) = LOWER(?)", username));
+}
+
+/** 管理员创建本地账号（没有 OAuth id，也没有邀请码核销：账号本身就是管理者发的） */
+export function createLocalUser(username: string, passwordHash: string): LocalUserRow {
+  const now = new Date().toISOString();
+  const res = run(
+    `INSERT INTO users (linuxdo_id, username, name, avatar_url, trust_level, disabled, rss_token, invited_by_id, created_at, last_login_at, password_hash, password_updated_at)
+     VALUES (NULL, ?, NULL, NULL, 0, 0, ?, NULL, ?, ?, ?, ?)`,
+    username,
+    randomToken(24),
+    now,
+    now,
+    passwordHash,
+    now,
+  );
+  return { id: Number(res.lastInsertRowid), username, password_hash: passwordHash, disabled: 0 };
+}
+
+export function setUserPassword(id: number, passwordHash: string): boolean {
+  const res = run("UPDATE users SET password_hash = ?, password_updated_at = ? WHERE id = ?", passwordHash, new Date().toISOString(), id);
+  return Number(res.changes) > 0;
+}
+
+/** 会话里要展示「设置密码 / 修改密码」，所以把是否存在密码一并查出来 */
+export function userHasPassword(id: number): boolean {
+  return Boolean(get<{ has_password: number }>("SELECT password_hash IS NOT NULL AS has_password FROM users WHERE id = ?", id)?.has_password);
 }

@@ -3,13 +3,16 @@ import { t } from "./i18n.ts";
 
 export type SessionUser = {
   id: number;
-  linuxdoId: number;
+  /** 本地账号（账号密码登录）为 null；负数 = GitHub */
+  linuxdoId: number | null;
   username: string;
   name: string | null;
   avatarUrl: string | null;
   trustLevel: number;
   rssToken: string;
   disabled: boolean;
+  /** 是否已设置密码（OAuth 账号可以后补） */
+  hasPassword?: boolean;
 };
 
 export type Onboarding = {
@@ -32,6 +35,8 @@ export type Bootstrap = {
   minTrustLevel: number;
   oauthConfigured: boolean;
   githubConfigured: boolean;
+  /** 本地账号（账号密码）登录可用 */
+  passwordLogin?: boolean;
   devMockEnabled: boolean;
   adminConfigured: boolean;
   adminLocked: boolean;

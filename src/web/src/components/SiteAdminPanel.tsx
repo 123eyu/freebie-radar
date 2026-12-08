@@ -4,6 +4,7 @@ import {
   Check,
   Copy,
   DownloadCloud,
+  KeyRound,
   Loader2,
   Lock,
   Megaphone,
@@ -122,6 +123,11 @@ export function SiteAdminPanel({ onPublicConfigChange }: { onPublicConfigChange?
   const [inviteDays, setInviteDays] = useState(0);
   const [inviteNote, setInviteNote] = useState("");
   const [feedToken, setFeedToken] = useState<FeedToken | null>(null);
+  const [localName, setLocalName] = useState("");
+  const [localPass, setLocalPass] = useState("");
+  const [resetFor, setResetFor] = useState<number | null>(null);
+  const [resetPass, setResetPass] = useState("");
+  const [issued, setIssued] = useState<string | null>(null);
 
   const notify = useCallback((m: string) => {
     setMsg(m);
@@ -481,7 +487,7 @@ export function SiteAdminPanel({ onPublicConfigChange }: { onPublicConfigChange?
         </div>
       </Section>
 
-      <Section icon={Users} title={t("已注册用户（{n}）", { n: users.length })} desc={t("封禁会同时清掉该用户的登录态；个人 Bot 推送也会随之停用。")}>
+            <Section icon={Users} title={t("已注册用户（{n}）", { n: users.length })} desc={t("封禁会同时清掉该用户的登录态；个人 Bot 推送也会随之停用。本地账号没有第三方授权，只能由管理员在这里创建。")}>
         <div className="max-h-[280px] divide-y divide-ink-100 overflow-auto rounded-lg border border-ink-200">
           {users.length === 0 && <div className="px-3 py-6 text-center text-[12px] text-ink-500">{t("还没有用户")}</div>}
           {users.map((u) => (
@@ -494,6 +500,17 @@ export function SiteAdminPanel({ onPublicConfigChange }: { onPublicConfigChange?
               </span>
               <span className="text-ink-400">{t("最近 {date}", { date: u.last_login_at.slice(0, 10) })}</span>
               {u.disabled === 1 && <span className="rounded bg-alert-subtle px-1.5 py-0.5 text-alert">{t("已封禁")}</span>}
+              <button
+                type="button"
+                onClick={() => {
+                  setResetFor(resetFor === u.id ? null : u.id);
+                  setResetPass("");
+                  setIssued(null);
+                }}
+                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[12px] text-ink-600 hover:bg-ink-100"
+              >
+                <KeyRound size={11} /> {t("重置密码")}
+              </button>
               <button
                 type="button"
                 onClick={async () => {
@@ -512,8 +529,92 @@ export function SiteAdminPanel({ onPublicConfigChange }: { onPublicConfigChange?
                 {u.disabled === 1 ? <Check size={11} /> : <Ban size={11} />}
                 {u.disabled === 1 ? t("解封") : t("封禁")}
               </button>
+              {resetFor === u.id && (
+                <div className="flex w-full flex-wrap items-center gap-2 rounded-md border border-ink-200 bg-surface-hover px-2 py-1.5">
+                  <input
+                    value={resetPass}
+                    onChange={(e) => setResetPass(e.target.value)}
+                    placeholder={t("新密码（留空则生成一次性密码）")}
+                    maxLength={128}
+                    className="w-[220px] rounded border border-ink-200 bg-surface px-2 py-1 font-mono text-[12px] text-ink-950 outline-none focus:border-accent"
+                  />
+                  <button
+                    type="button"
+                    disabled={busy !== null}
+                    onClick={async () => {
+                      setBusy("reset-password");
+                      try {
+                        const res = await fetch("/api/admin/users/" + u.id + "/password", {
+                          method: "POST",
+                          headers: jsonAuth(),
+                          body: JSON.stringify(resetPass ? { password: resetPass } : {}),
+                        });
+                        const data = (await res.json().catch(() => ({}))) as { password?: string; error?: string };
+                        if (!res.ok) return notify(data.error ?? t("重置失败"));
+                        setIssued(data.password ?? t("已重置，旧密码立即失效"));
+                        setResetPass("");
+                      } finally {
+                        setBusy(null);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md bg-solid px-2 py-1 text-[12px] font-medium text-on-solid hover:bg-solid-hover disabled:opacity-60"
+                  >
+                    {busy === "reset-password" ? <Loader2 size={11} className="animate-spin" /> : <KeyRound size={11} />} {t("确认重置")}
+                  </button>
+                  {issued && <code className="rounded bg-surface px-1.5 py-0.5 font-mono text-[11px] text-deal">{issued}</code>}
+                </div>
+              )}
             </div>
           ))}
+        </div>
+
+        {/* 本地账号（账号密码登录）：站点不开放自助注册，只能在这里发号 */}
+        <div className="flex flex-wrap items-end gap-2">
+          <label className="block">
+            <span className="block text-[12px] text-ink-600">{t("本地账号用户名")}</span>
+            <input
+              value={localName}
+              onChange={(e) => setLocalName(e.target.value)}
+              placeholder="member-01"
+              maxLength={32}
+              className="mt-1 w-[160px] rounded-lg border border-ink-200 bg-surface px-2 py-1.5 font-mono text-[12px] text-ink-950 outline-none focus:border-accent"
+            />
+          </label>
+          <label className="block">
+            <span className="block text-[12px] text-ink-600">{t("初始密码")}</span>
+            <input
+              value={localPass}
+              onChange={(e) => setLocalPass(e.target.value)}
+              placeholder={t("至少 8 位")}
+              maxLength={128}
+              className="mt-1 w-[180px] rounded-lg border border-ink-200 bg-surface px-2 py-1.5 font-mono text-[12px] text-ink-950 outline-none focus:border-accent"
+            />
+          </label>
+          <button
+            type="button"
+            disabled={busy !== null || !localName.trim() || localPass.length < 8}
+            onClick={async () => {
+              setBusy("create-local");
+              try {
+                const res = await fetch("/api/admin/users/local", {
+                  method: "POST",
+                  headers: jsonAuth(),
+                  body: JSON.stringify({ username: localName.trim(), password: localPass }),
+                });
+                const data = (await res.json().catch(() => ({}))) as { error?: string };
+                if (!res.ok) return notify(data.error ?? t("创建失败"));
+                notify(t("已创建本地账号 {name}", { name: localName.trim() }));
+                setLocalName("");
+                setLocalPass("");
+                void loadAll();
+              } finally {
+                setBusy(null);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-ink-200 bg-surface px-3 py-1.5 text-[12px] font-medium text-ink-700 hover:bg-ink-100 disabled:opacity-60"
+          >
+            {busy === "create-local" ? <Loader2 size={12} className="animate-spin" /> : <KeyRound size={12} />} {t("创建本地账号")}
+          </button>
         </div>
       </Section>
 

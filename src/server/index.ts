@@ -24,7 +24,7 @@ import { getBuildInfo } from "./updater.ts";
 import { registerSecurity } from "./security.ts";
 import { reconcileFixedSourceCategories } from "./source-settings.ts";
 import { refreshTitleAliasMap } from "./enrich/alias.ts";
-import { getSiteFeedToken, loginRequiredActive, loginRequiredIgnoredReason, siteFeedTokenSource } from "./login-wall.ts";
+import { getSiteFeedToken, loginRequiredIgnoredReason, loginWallActive, siteFeedTokenSource } from "./login-wall.ts";
 import { redactLogLine } from "./log-redact.ts";
 
 migrate();
@@ -36,7 +36,7 @@ if (rerouted) console.log(`[sources] 固定分类已重整 ${rerouted} 条历史
 // 登录墙：只在 public 站 + 配了登录方式时生效；不生效时说明原因，别让站长配了没反应还找不到原因。
 const loginWallIgnored = loginRequiredIgnoredReason();
 if (loginWallIgnored) console.warn(`[auth] LOGIN_REQUIRED=1 未生效：${loginWallIgnored}`);
-if (loginRequiredActive) {
+if (loginWallActive()) {
   // 站点级 Feed Token 在启动时就落库，避免「第一次抓 RSS 时才生成」的时机差异
   getSiteFeedToken();
   console.log(`[auth] 登录墙已开启：未登录访客只能看到登录页；/rss.xml 需要站点级 token（来源：${siteFeedTokenSource()}）`);

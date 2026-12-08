@@ -61,7 +61,7 @@ before(() => {
 after(() => db.closeDb());
 
 test("selfhost + LOGIN_REQUIRED=1：登录墙不生效，并给出忽略原因", () => {
-  assert.equal(wall.loginRequiredActive, false);
+  assert.equal(wall.loginWallActive(), false);
   const reason = wall.loginRequiredIgnoredReason();
   assert.ok(reason && reason.includes("SITE_MODE=selfhost"), `忽略原因应说明是自建站，实际 ${reason}`);
 });

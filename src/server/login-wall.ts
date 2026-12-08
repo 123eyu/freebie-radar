@@ -17,18 +17,31 @@ import { get, run } from "./db.ts";
 
 const SITE_FEED_TOKEN_KEY = "site_feed_token";
 
-/** 配了任一登录方式才谈得上登录墙——否则开启后连站长都进不来 */
-export const loginMethodsConfigured = linuxdoConfigured || githubConfigured;
+/** 本地账号（账号密码登录）也算一种登录方式：没有 OAuth 也有路可走 */
+export function hasLocalAccounts(): boolean {
+  try {
+    return Boolean(get<{ one: number }>("SELECT 1 AS one FROM users WHERE linuxdo_id IS NULL LIMIT 1"));
+  } catch {
+    // 迁移前表还不存在：当作没有本地账号
+    return false;
+  }
+}
 
+/** 配了任一登录方式才谈得上登录墙——否则开启后连站长都进不来 */
+export function loginMethodsConfigured(): boolean {
+  return linuxdoConfigured || githubConfigured || hasLocalAccounts();
+}
 /**
  * 登录墙是否真正生效：public 站 + LOGIN_REQUIRED=1 + 至少一种登录方式。
  * selfhost 下恒为 false（启动日志会说明原因），测试里也靠这个判断等价性。
  */
-export const loginRequiredActive = isPublicSite && config.loginRequired && loginMethodsConfigured;
+export function loginWallActive(): boolean {
+  return isPublicSite && config.loginRequired && loginMethodsConfigured();
+}
 
 /** 为什么没生效——启动日志用；返回 null 表示生效或根本没开 */
 export function loginRequiredIgnoredReason(): string | null {
-  if (!config.loginRequired || loginRequiredActive) return null;
+  if (!config.loginRequired || loginWallActive()) return null;
   if (!isPublicSite) return "SITE_MODE=selfhost 没有访客与成员之分";
   return "没有配置任何登录方式（LINUXDO_CLIENT_ID/SECRET 或 GITHUB_CLIENT_ID/SECRET）";
 }
@@ -89,7 +102,7 @@ export function loginWallExemptPath(path: string): boolean {
  * 那是另一套凭据，挡掉会让「没建本地账号的站长」在登录墙开启后打不开设置页。
  */
 export function loginWallReject(c: Context, identity: { user: unknown; isAdmin: boolean }): Response | null {
-  if (!loginRequiredActive) return null;
+  if (!loginWallActive()) return null;
   if (identity.user || identity.isAdmin) return null;
   if (loginWallExemptPath(c.req.path)) return null;
   return c.json({ error: "login_required", loginRequired: true }, 401);
@@ -97,7 +110,7 @@ export function loginWallReject(c: Context, identity: { user: unknown; isAdmin: 
 
 /** 站点级 Feed 是否接受这次请求：登录墙关闭时恒为 true */
 export function feedTokenAccepted(c: Context, identity: { user: unknown }): boolean {
-  if (!loginRequiredActive) return true;
+  if (!loginWallActive()) return true;
   // 已登录成员不需要 token：站内「RSS 订阅」弹窗发的就是不带 token 的公开链接。
   if (identity.user) return true;
   const given = (c.req.query("token") ?? "").trim();

@@ -2,7 +2,9 @@ import type { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import { catalogWithStatus, deleteProvider, exportAllProviders, exportProvider, importProviders, installCatalogEntry, listProviderRows, saveProvider, searchExternal, testProvider } from "./external/index.ts";
 import { all, get, run, tx, dbRevision, type SqlValue } from "./db.ts";
+import { randomToken } from "./crypto.ts";
 import { registerSecurity, registerPublicCache, limitUserAction, adminHostAllowed } from "./security.ts";
+import { hashPassword, validateLocalUsername, validatePassword } from "./password.ts";
 import { reconcileSourceCategory, getSourceHints, getManualClassification } from "./source-settings.ts";
 import { getClassificationSettings, readClassificationAudit, saveClassificationSettings } from "./classification-settings.ts";
 import { buildCategoryMultipliers, reorderByPreference } from "./personalize.ts";
@@ -28,6 +30,9 @@ import {
   setUserDisabled,
   toggleInviteCode,
   countUsers,
+  createLocalUser,
+  setUserPassword,
+  usernameTaken,
 } from "./access.ts";
 import {
   detectTelegramChatIds,
@@ -46,7 +51,7 @@ import {
 import { buildRssXml, rssEtag, type RssItem } from "./rss.ts";
 import { checkForUpdate, getBuildInfo, getUpdateJob, hostUpdateCommand, runUpdate } from "./updater.ts";
 import { isPublicSite, siteMode } from "./config.ts";
-import { feedTokenAccepted, getSiteFeedToken, loginRequiredActive, loginWallReject, resetSiteFeedToken, siteFeedTokenSource } from "./login-wall.ts";
+import { feedTokenAccepted, getSiteFeedToken, loginWallActive, loginWallReject, resetSiteFeedToken, siteFeedTokenSource } from "./login-wall.ts";
 import {
   addCustomRssSource,
   BUILTIN_SOURCE_IDS,
@@ -2368,6 +2373,38 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
 
   app.get("/api/admin/users", (c) => c.json({ users: listUsers(Number(c.req.query("limit") ?? 200)) }));
 
+  /* 本地账号（账号密码登录）：站点不开放自助注册，账号只能由管理员在这里创建。 */
+  app.post("/api/admin/users/local", async (c) => {
+    const body = (await c.req.json().catch(() => null)) as { username?: string; password?: string } | null;
+    const username = (body?.username ?? "").trim();
+    const badName = validateLocalUsername(username);
+    if (badName) return c.json({ error: badName }, 400);
+    const badPassword = validatePassword(body?.password);
+    if (badPassword) return c.json({ error: badPassword }, 400);
+    if (usernameTaken(username)) return c.json({ error: "该用户名已被占用（OAuth 账号或本地账号）" }, 409);
+    const user = createLocalUser(username, await hashPassword(body!.password!));
+    return c.json({ ok: true, user: { id: user.id, username: user.username } });
+  });
+
+  /**
+   * 管理员重置密码：带 password 就直接设成它；不带就生成一次性初始密码并**只回这一次**。
+   * 重置后该用户的旧密码立即失效（哈希被覆盖），已登录会话不强制下线——登录态与密码是两件事。
+   */
+  app.post("/api/admin/users/:id/password", async (c) => {
+    const id = Number(c.req.param("id"));
+    if (!Number.isInteger(id) || id <= 0) return c.json({ error: "用户 ID 无效" }, 400);
+    const body = (await c.req.json().catch(() => ({}))) as { password?: string } | null;
+    const given = (body?.password ?? "").trim();
+    if (given) {
+      const bad = validatePassword(given);
+      if (bad) return c.json({ error: bad }, 400);
+    }
+    const generated = given ? "" : randomToken(9).replace(/[^A-Za-z0-9]/g, "").slice(0, 12);
+    const password = given || generated;
+    if (!setUserPassword(id, await hashPassword(password))) return c.json({ error: "用户不存在" }, 404);
+    return c.json({ ok: true, password: given ? undefined : password });
+  });
+
   app.patch("/api/admin/users/:id", async (c) => {
     const body = (await c.req.json().catch(() => ({}))) as { disabled?: boolean };
     if (typeof body.disabled !== "boolean") return c.json({ error: "disabled required" }, 400);
@@ -2390,7 +2427,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     return c.json({
       token,
       source: siteFeedTokenSource(),
-      loginRequired: loginRequiredActive,
+      loginRequired: loginWallActive(),
       url: `${origin}/rss.xml?token=${encodeURIComponent(token)}`,
     });
   });
@@ -2402,7 +2439,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     }
     const token = resetSiteFeedToken();
     const origin = (config.publicBaseUrl || new URL(c.req.url).origin).replace(/\/+$/, "");
-    return c.json({ token, source: "settings", loginRequired: loginRequiredActive, url: `${origin}/rss.xml?token=${encodeURIComponent(token)}` });
+    return c.json({ token, source: "settings", loginRequired: loginWallActive(), url: `${origin}/rss.xml?token=${encodeURIComponent(token)}` });
   });
 
   app.get("/api/admin/update/check", async (c) => {

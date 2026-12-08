@@ -62,7 +62,7 @@ before(() => {
 after(() => db.closeDb());
 
 test("LOGIN_REQUIRED 未设置：登录墙不生效", () => {
-  assert.equal(wall.loginRequiredActive, false);
+  assert.equal(wall.loginWallActive(), false);
   assert.equal(wall.loginRequiredIgnoredReason(), null, "没开启就不该打「未生效」日志");
 });
 

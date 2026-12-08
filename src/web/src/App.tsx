@@ -67,6 +67,7 @@ import { AuthModal } from "./components/AuthModal.tsx";
 import { shouldShowLoginWall } from "./lib/loginWall.ts";
 import { WelcomeModal } from "./components/WelcomeModal.tsx";
 import { LoginWall } from "./components/LoginWall.tsx";
+import { AccountPanel } from "./components/AccountPanel.tsx";
 import { RssModal } from "./components/RssModal.tsx";
 import { TourOverlay } from "./components/TourOverlay.tsx";
 import { applyTourStart, shouldAutoStartTour, tourCloseOutcome, tourSeen, tourSeenKey, tourSteps, type TourCloseReason } from "./lib/tour.ts";
@@ -1170,7 +1171,7 @@ export function App() {
       )}
       <span
         className="hidden min-w-0 truncate text-[12px] font-medium text-ink-800 sm:inline"
-        title={`${me.name ?? me.username} · ${me.linuxdoId < 0 ? "GitHub" : t("LINUX DO 信任等级 {level}", { level: me.trustLevel })}`}
+        title={`${me.name ?? me.username} · ${me.linuxdoId === null ? t("本地账号") : me.linuxdoId < 0 ? "GitHub" : t("LINUX DO 信任等级 {level}", { level: me.trustLevel })}`}
       >
         {me.name ?? me.username}
       </span>
@@ -2158,7 +2159,12 @@ export function App() {
             {bootData.loginEnabled && <button type="button" className="rounded-md bg-solid px-4 py-2 text-[13px] text-on-solid" onClick={() => { setAuthHash(null); setAuthOpen(true); }}>{t("登录")}</button>}
             <button type="button" className="scope-link ml-3" onClick={() => handleTab("feed")}>{t("回到资源流")}</button>
           </div>}
-          {me && tab === "me" && bootData && <UserPushPanel key={me.id} boot={bootData} />}
+          {me && tab === "me" && bootData && (
+            <div className="space-y-3">
+              <AccountPanel boot={bootData} />
+              <UserPushPanel key={me.id} boot={bootData} />
+            </div>
+          )}
           {adminReady && tab === "site" && (
             <ChannelsPanel
               channels={channels}

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { AlertTriangle, Github, Loader2, Lock, LogIn, ShieldCheck, Ticket } from "lucide-react";
+import { AlertTriangle, Github, KeyRound, Loader2, Lock, LogIn, ShieldCheck, Ticket } from "lucide-react";
 import type { Bootstrap } from "../lib/session.ts";
 import { t } from "../lib/i18n.ts";
 import { HASH_MESSAGES } from "./AuthModal.tsx";
@@ -23,6 +23,10 @@ export function LoginWall({
 }) {
   const inviteRequired = initialHash === "invite-required";
   const [invite, setInvite] = useState("");
+  // 纯本地账号部署没有 OAuth，默认就落在密码表单上
+  const [mode, setMode] = useState<"oauth" | "password">(boot.oauthConfigured || boot.githubConfigured ? "oauth" : "password");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(initialHash ? (HASH_MESSAGES[initialHash] ?? null) : null);
 
@@ -47,6 +51,29 @@ export function LoginWall({
         return;
       }
       // 会话已经种好，整页重载让首屏按登录态重新渲染
+      window.location.href = "/";
+    } catch {
+      setError(t("网络异常，请重试"));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const submitPassword = async () => {
+    if (!username.trim() || !password) return;
+    setBusy("password");
+    setError(null);
+    try {
+      const res = await fetch("/api/auth/password/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ username: username.trim(), password }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        setError(data.error ?? t("登录失败，请重试"));
+        return;
+      }
       window.location.href = "/";
     } catch {
       setError(t("网络异常，请重试"));
@@ -106,13 +133,35 @@ export function LoginWall({
             </div>
           )}
 
+          {boot.loginEnabled && (boot.oauthConfigured || boot.githubConfigured) && (
+            <div role="tablist" aria-label={t("登录方式")} className="flex gap-1 rounded-lg border border-ink-200 bg-surface-hover p-0.5">
+              {(["oauth", "password"] as const).map((key) => (
+                <button
+                  key={key}
+                  type="button"
+                  role="tab"
+                  aria-selected={mode === key}
+                  onClick={() => {
+                    setMode(key);
+                    setError(null);
+                  }}
+                  className={
+                    "flex-1 rounded-md px-2 py-1.5 text-[12px] font-medium transition-colors " +
+                    (mode === key ? "bg-surface text-ink-950 shadow-sm" : "text-ink-600 hover:text-ink-900")
+                  }
+                >
+                  {key === "oauth" ? t("OAuth 登录") : t("账号密码")}
+                </button>
+              ))}
+            </div>
+          )}
           {!boot.loginEnabled ? (
             <p className="rounded-md border border-ink-200 bg-surface-hover px-3 py-2 text-[12px] text-ink-600">
               {t("站点当前已关闭登录入口，请联系站长。")}
             </p>
           ) : (
             <>
-              {showInviteInput && (
+              {showInviteInput && mode === "oauth" && (
                 <label className="block">
                   <span className="text-[12px] font-medium text-ink-700">{t("邀请码")}</span>
                   <input
@@ -142,6 +191,44 @@ export function LoginWall({
                   {busy === "invite" ? <Loader2 size={14} className="animate-spin" /> : <Ticket size={14} />}
                   {t("验证并完成注册")}
                 </button>
+              ) : mode === "password" ? (
+                <form
+                  className="space-y-2.5"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void submitPassword();
+                  }}
+                >
+                  <label className="block">
+                    <span className="text-[12px] font-medium text-ink-700">{t("用户名")}</span>
+                    <input
+                      value={username}
+                      onChange={(e) => setUsername(e.target.value)}
+                      autoComplete="username"
+                      maxLength={32}
+                      className="mt-1 w-full rounded-lg border border-ink-200 bg-surface px-2.5 py-2 text-[13px] text-ink-950 outline-none focus:border-accent"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="text-[12px] font-medium text-ink-700">{t("密码")}</span>
+                    <input
+                      type="password"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      autoComplete="current-password"
+                      maxLength={128}
+                      className="mt-1 w-full rounded-lg border border-ink-200 bg-surface px-2.5 py-2 text-[13px] text-ink-950 outline-none focus:border-accent"
+                    />
+                  </label>
+                  <button
+                    type="submit"
+                    disabled={busy !== null || !username.trim() || !password}
+                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-solid px-3 py-2 text-[13px] font-medium text-on-solid hover:bg-solid-hover disabled:opacity-60"
+                  >
+                    {busy === "password" ? <Loader2 size={14} className="animate-spin" /> : <KeyRound size={14} />}
+                    {t("登录")}
+                  </button>
+                </form>
               ) : (
                 <>
                   <button
