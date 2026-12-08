@@ -18,6 +18,10 @@ export type Onboarding = {
   content: string;
   showGuideCards: boolean;
   version: number;
+  /** 聚光灯导览总开关 */
+  tourEnabled?: boolean;
+  /** 导览版本号（独立于公告版本） */
+  tourVersion?: number;
 };
 
 export type Bootstrap = {

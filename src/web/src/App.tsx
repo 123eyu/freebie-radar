@@ -68,6 +68,8 @@ import { shouldShowLoginWall } from "./lib/loginWall.ts";
 import { WelcomeModal } from "./components/WelcomeModal.tsx";
 import { LoginWall } from "./components/LoginWall.tsx";
 import { RssModal } from "./components/RssModal.tsx";
+import { TourOverlay } from "./components/TourOverlay.tsx";
+import { shouldAutoStartTour, tourSeenKey, tourSteps } from "./lib/tour.ts";
 import { DEFAULT_CHANNELS, FIXED_VIEW_KEYS, KIND_LABEL, KIND_ORDER, OBTAIN_HINT, OBTAIN_LABEL, SOURCE_GROUPS, categoriesForPreset, categoryLabelForPreset, formatInterval, groupOfSource, visibleChannels, type ChannelConfig, type ChannelLoadStatus } from "./lib/sources.ts";
 
 // 管理区 / 次要 Tab 的大面板按需加载：首屏只发资源流真正要用的代码
@@ -430,6 +432,8 @@ export function App() {
   const [welcomeOpen, setWelcomeOpen] = useState(false);
   const [firstVisitNotice, setFirstVisitNotice] = useState(false);
   const [rssOpen, setRssOpen] = useState(false);
+  /** 首次部署的聚光灯导览（独立于入站公告，见 lib/tour.ts） */
+  const [tourOpen, setTourOpen] = useState(false);
   const [guest, setGuest] = useState<GuestState>(() => readGuest());
 
   // 公开站未登录时，个人状态全部落 localStorage；登录后用 /api/me/* 云同步
@@ -448,6 +452,43 @@ export function App() {
       setFirstVisitNotice(true);
     }
   }, [bootData?.onboarding?.enabled, bootData?.onboarding?.version]);
+
+  /**
+   * 首次部署自动开始聚光灯导览（独立的 seen 键，版本自增后所有人重看一次）。
+   * 公开站开了登录墙时不自动开始：访客只看得到登录页，频道/筛选这些目标根本不存在。
+   */
+  useEffect(() => {
+    const ob = bootData?.onboarding;
+    if (!bootData || !ob) return;
+    let seen = false;
+    try {
+      // 老数据里没有 tourVersion：按 1 处理，与后端默认值一致
+      seen = Boolean(localStorage.getItem(tourSeenKey(ob.tourVersion ?? 1)));
+    } catch {
+      // 隐私模式读不到 localStorage：当作已看过，别每次刷新都弹
+      seen = true;
+    }
+    const shouldStart = shouldAutoStartTour({
+      // 老数据没有这个字段 = 默认开启（与后端默认值一致）
+      tourEnabled: ob.tourEnabled !== false,
+      siteMode: bootData.siteMode,
+      // loginRequired 由登录墙那支改动引入（SITE_MODE=public + LOGIN_REQUIRED）。这里按可选字段读，
+      // 没合入时等于「没有登录墙」，行为就是现在的公开站；合并后可以直接换成 bootData.loginRequired。
+      loginRequired: Boolean((bootData as { loginRequired?: boolean }).loginRequired),
+      seen,
+    });
+    if (!shouldStart) return;
+    // 等首屏（频道条、筛选条、搜索框）都渲染出来再量位置
+    const timer = window.setTimeout(() => setTourOpen(true), 900);
+    return () => window.clearTimeout(timer);
+  }, [bootData]);
+
+  // 后台「查看导览」按钮触发：同一次会话里手动重放，不写 seen
+  useEffect(() => {
+    const start = () => setTourOpen(true);
+    window.addEventListener("radar-start-tour", start);
+    return () => window.removeEventListener("radar-start-tour", start);
+  }, []);
 
   // OAuth 回跳带 #invite-required / #login-* 时自动开登录弹窗并显示对应错误
   useEffect(() => {
@@ -470,6 +511,19 @@ export function App() {
       }
     }
   }, [bootData?.onboarding]);
+
+  const closeTour = useCallback(() => {
+    setTourOpen(false);
+    const ob = bootData?.onboarding;
+    if (!ob) return;
+    try {
+      localStorage.setItem(tourSeenKey(ob.tourVersion ?? 1), "1");
+    } catch {
+      /* 隐私模式下写不进去，本次会话内不再自动重开即可 */
+    }
+  }, [bootData?.onboarding]);
+
+  const tourStepList = useMemo(() => tourSteps({ loggedIn: Boolean(me) }), [me]);
 
   const logout = useCallback(async () => {
     try {
@@ -1030,6 +1084,7 @@ export function App() {
       <button
         type="button"
         onClick={() => setRssOpen(true)}
+        data-tour="rss"
         className={ICON_BTN}
         title={t("RSS 订阅地址")}
       >
@@ -1154,7 +1209,7 @@ export function App() {
           {githubNode}
           {themeNode}
           {langNode}
-          <div className="ml-auto min-w-0">{accountNode}</div>
+          <div className="ml-auto min-w-0" data-tour="account">{accountNode}</div>
         </div>
 
         {isPublicSite && (guest.hidden.length > 0 || guest.starred.length > 0 || guest.read.length > 0 || guest.blocked.length > 0) && (
@@ -1184,7 +1239,7 @@ export function App() {
           </div>
         )}
         {/* 搜索框（/ 快捷键聚焦） */}
-        <div className="mt-2.5 flex items-center gap-1.5 lg:mt-0">
+        <div className="mt-2.5 flex items-center gap-1.5 lg:mt-0" data-tour="search">
           <div className="relative min-w-0 flex-1">
           <Search size={14} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-ink-400" />
           <input
@@ -1317,7 +1372,7 @@ export function App() {
           })}
           </nav>
           {/* 移动端账号入口：贴着导航右侧，不单独占一行 */}
-          <div className="shrink-0 lg:hidden">{accountNode}</div>
+          <div className="shrink-0 lg:hidden" data-tour="account">{accountNode}</div>
         </div>
         {tab !== "feed" && <nav className="mt-3 hidden border-t border-ink-200 pt-3 lg:block" aria-label={t("个人快捷入口")}>
           <div className="rail-section-label px-2.5 pb-1">{t("我的")}</div>
@@ -1419,7 +1474,7 @@ export function App() {
               </section>}
               {/* 移动端：频道胶囊 + 筛选/视图压成一行，省掉两条整行按钮 */}
               <div className="flex items-stretch border-b border-ink-100 bg-surface">
-                <div ref={channelRef} onScroll={syncChannelScroll} className="channel-nav no-scrollbar min-w-0 flex-1" role="group" aria-label={t("内容频道")}>
+                <div ref={channelRef} onScroll={syncChannelScroll} className="channel-nav no-scrollbar min-w-0 flex-1" role="group" aria-label={t("内容频道")} data-tour="channels">
                   {channelTabs.map((p) => (
                     <button
                       key={p.key}
@@ -1463,7 +1518,7 @@ export function App() {
                 </div>
               </div>
 
-              <FeedToolbar
+              <div data-tour="toolbar"><FeedToolbar
                 policyLabels={policyLabels}
                 loading={!feedReady || items.loading}
                 total={items.data?.total ?? 0}
@@ -1478,13 +1533,14 @@ export function App() {
                 personalAvailable={sort === "score"}
                 personal={personalSort}
                 onTogglePersonal={togglePersonalSort}
-              />
+              /></div>
               {/* 40px 细线筛选条（根据当前频道自适应隐藏无关的价格/方式筛选） */}
               <div
                 className={
                   "feed-controls border-b border-ink-200 bg-surface px-3.5 py-2.5 sm:px-6 sm:py-2 " +
                   (mobileFilterBar ? "block" : "hidden sm:block")
                 }
+                data-tour="filters"
               >
                 <div className="flex flex-wrap items-center gap-1">
                   {/* 分类多选浮层（展开查看全部分类） */}
@@ -2248,6 +2304,9 @@ export function App() {
       )}
 
       {rssOpen && bootData && <RssModal boot={bootData} currentQuery={query} channels={channels} onClose={() => setRssOpen(false)} />}
+
+      {/* 聚光灯导览：目标位置靠 data-tour 属性找，不侵入业务组件 */}
+      {bootData && <TourOverlay open={tourOpen} steps={tourStepList} onClose={closeTour} />}
 
       
     </div>

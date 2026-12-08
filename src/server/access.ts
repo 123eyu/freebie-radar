@@ -33,6 +33,10 @@ export type Onboarding = {
   showGuideCards: boolean;
   /** 版本号：站长点「重新弹出」时自增，前端据此决定弹不弹 */
   version: number;
+  /** 首次部署的聚光灯导览总开关 */
+  tourEnabled: boolean;
+  /** 导览版本号：独立于公告版本，站长点「重置导览」时自增 */
+  tourVersion: number;
 };
 
 const DEFAULT_ONBOARDING_CONTENT = [
@@ -127,6 +131,8 @@ export function getOnboarding(): Onboarding {
     content: DEFAULT_ONBOARDING_CONTENT,
     showGuideCards: true,
     version: 1,
+    tourEnabled: true,
+    tourVersion: 1,
   };
   if (!row) return base;
   try {
@@ -137,6 +143,8 @@ export function getOnboarding(): Onboarding {
       content: typeof raw.content === "string" ? raw.content.slice(0, 4000) : base.content,
       showGuideCards: typeof raw.showGuideCards === "boolean" ? raw.showGuideCards : base.showGuideCards,
       version: numOr(raw.version, base.version, 1, Number.MAX_SAFE_INTEGER),
+      tourEnabled: typeof raw.tourEnabled === "boolean" ? raw.tourEnabled : base.tourEnabled,
+      tourVersion: numOr(raw.tourVersion, base.tourVersion, 1, Number.MAX_SAFE_INTEGER),
     };
   } catch {
     return base;
@@ -144,7 +152,7 @@ export function getOnboarding(): Onboarding {
 }
 
 /** bumpVersion=true 时版本号自增，让所有访客下次进站重新看到弹窗 */
-export function saveOnboarding(patch: Partial<Onboarding> & { bumpVersion?: boolean }): Onboarding {
+export function saveOnboarding(patch: Partial<Onboarding> & { bumpVersion?: boolean; bumpTourVersion?: boolean }): Onboarding {
   const cur = getOnboarding();
   const next: Onboarding = {
     enabled: typeof patch.enabled === "boolean" ? patch.enabled : cur.enabled,
@@ -152,6 +160,9 @@ export function saveOnboarding(patch: Partial<Onboarding> & { bumpVersion?: bool
     content: typeof patch.content === "string" ? patch.content.slice(0, 4000) : cur.content,
     showGuideCards: typeof patch.showGuideCards === "boolean" ? patch.showGuideCards : cur.showGuideCards,
     version: patch.bumpVersion ? cur.version + 1 : cur.version,
+    tourEnabled: typeof patch.tourEnabled === "boolean" ? patch.tourEnabled : cur.tourEnabled,
+    // 公告「重新提示」时导览也一起递增：两个引导是同一段入站体验，不能只重弹公告
+    tourVersion: patch.bumpVersion || patch.bumpTourVersion ? cur.tourVersion + 1 : cur.tourVersion,
   };
   run(
     "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",

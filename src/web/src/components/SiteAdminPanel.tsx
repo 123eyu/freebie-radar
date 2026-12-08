@@ -23,7 +23,7 @@ type Access = {
   maxUsers: number;
 };
 
-type Onboarding = { enabled: boolean; title: string; content: string; showGuideCards: boolean; version: number };
+type Onboarding = { enabled: boolean; title: string; content: string; showGuideCards: boolean; version: number; tourEnabled?: boolean; tourVersion?: number };
 
 type Invite = {
   id: number;
@@ -517,7 +517,7 @@ export function SiteAdminPanel({ onPublicConfigChange }: { onPublicConfigChange?
         </div>
       </Section>
 
-      <Section icon={Megaphone} title={t("入站公告")} desc={t("公告按版本提示一次，不阻断浏览；更新版本后，访客下次进入资源流会看到新公告。")}>
+      <Section icon={Megaphone} title={t("入站公告与新手引导")} desc={t("公告按版本提示一次，不阻断浏览；聚光灯导览会带新访客走一遍主要入口。两者各自有版本号，改版本号后所有人下次进站重看一次。")}>
         {!onboarding ? (
           <div className="text-[12px] text-ink-500">{t("加载中…")}</div>
         ) : (
@@ -565,6 +565,34 @@ export function SiteAdminPanel({ onPublicConfigChange }: { onPublicConfigChange?
                 className="rounded-lg border border-ink-200 bg-surface px-2.5 py-1 text-[12px] font-medium text-ink-700 hover:bg-ink-100"
               >
                 {t("更新版本并重新提示")}
+              </button>
+            </div>
+
+            {/* 聚光灯导览：与公告共用 Onboarding 配置，但版本号独立 */}
+            <div className="flex flex-wrap items-center gap-3 border-t border-ink-100 pt-2.5 text-[12px] text-ink-700">
+              <label className="inline-flex items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={onboarding.tourEnabled !== false}
+                  onChange={(e) => void saveOnboarding({ tourEnabled: e.target.checked })}
+                  className="h-3.5 w-3.5 accent-[var(--color-accent)]"
+                />
+                {t("启用新手导览")}
+              </label>
+              <span className="text-ink-400">{t("当前导览 v{n}", { n: onboarding.tourVersion ?? 1 })}</span>
+              <button
+                type="button"
+                onClick={() => window.dispatchEvent(new Event("radar-start-tour"))}
+                className="rounded-lg border border-ink-200 bg-surface px-2.5 py-1 text-[12px] font-medium text-ink-700 hover:bg-ink-100"
+              >
+                {t("查看导览")}
+              </button>
+              <button
+                type="button"
+                onClick={() => void saveOnboarding({ bumpTourVersion: true })}
+                className="rounded-lg border border-ink-200 bg-surface px-2.5 py-1 text-[12px] font-medium text-ink-700 hover:bg-ink-100"
+              >
+                {t("重置导览（所有人重看）")}
               </button>
             </div>
           </div>

@@ -198,7 +198,13 @@ export const EN_ADMIN: Record<string, string> = {
   "已解封": "Unbanned",
   "解封": "Unban",
   "封禁": "Ban",
-  "入站公告": "Inbound announcement",
+  "入站公告与新手引导": "Inbound announcement & first-run tour",
+  "公告按版本提示一次，不阻断浏览；聚光灯导览会带新访客走一遍主要入口。两者各自有版本号，改版本号后所有人下次进站重看一次。":
+    "The announcement shows once per version and never blocks browsing; the spotlight tour walks new visitors through the main entry points. Each has its own version — bumping it makes everyone see it once again.",
+  "启用新手导览": "Enable the first-run tour",
+  "当前导览 v{n}": "Tour v{n}",
+  "查看导览": "Preview the tour",
+  "重置导览（所有人重看）": "Reset the tour (everyone sees it again)",
   "按版本号只弹一次；点「保存并重新弹出」会让所有访客下次进站重新看到。":
     "Shown once per version; “save and show again” makes every visitor see it again on their next visit.",
   "标题": "Title",
