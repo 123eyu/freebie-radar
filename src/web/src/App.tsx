@@ -578,7 +578,7 @@ export function App() {
     }
   }, [bootData?.onboarding]);
 
-  const tourStepList = useMemo(() => tourSteps({ loggedIn: Boolean(me) }), [me]);
+  const tourStepList = useMemo(() => tourSteps({ loggedIn: Boolean(me), admin: adminReady }), [adminReady, me]);
 
   const logout = useCallback(async () => {
     try {
@@ -1272,10 +1272,12 @@ export function App() {
             <button type="button" onClick={() => setWelcomeOpen(true)} className={ICON_BTN} title={t("站点说明与使用提示")}>
               <BookOpen size={14} />
             </button>
-            {themeNode}
-            {langNode}
+            <span className="flex items-center gap-1" data-tour="appearance">
+              {themeNode}
+              {langNode}
+            </span>
             <details className="feed-more">
-              <summary aria-label={t("更多工具")} title={t("更多工具")}><MoreHorizontal size={16} aria-hidden="true" /></summary>
+              <summary aria-label={t("更多工具")} title={t("更多工具")} data-tour="rss"><MoreHorizontal size={16} aria-hidden="true" /></summary>
               <div className="feed-more-menu">
                 <button type="button" onClick={() => setRssOpen(true)}><Globe2 size={14} /> {t("RSS 订阅")}</button>
                 <a href={REPO_URL} target="_blank" rel="noreferrer"><Github size={14} /> GitHub</a>
@@ -1292,8 +1294,10 @@ export function App() {
         <div className="mt-2 hidden items-center gap-1 px-1 lg:mt-0 lg:flex">
           {helpRssNode}
           {githubNode}
-          {themeNode}
-          {langNode}
+          <span className="flex items-center gap-1" data-tour="appearance">
+            {themeNode}
+            {langNode}
+          </span>
           <div className="ml-auto min-w-0" data-tour="account">{accountNode}</div>
         </div>
 
@@ -1426,6 +1430,7 @@ export function App() {
               key={t.key}
               type="button"
               data-tab={t.key}
+              data-tour={t.key === (adminReady ? "site" : "admin") ? "settings" : undefined}
               aria-label={t.label}
               aria-current={tab === t.key ? "page" : undefined}
               onClick={() => handleTab(t.key)}
@@ -1582,6 +1587,7 @@ export function App() {
                   <span className="pointer-events-none absolute inset-y-0 -left-4 w-4 bg-gradient-to-l from-surface to-transparent" aria-hidden="true" />
                   <button
                     type="button"
+                    data-tour="filters"
                     onClick={() => setMobileFilterBar((v) => !v)}
                     className={
                       "relative inline-flex h-7 w-7 items-center justify-center rounded-md border transition-colors " +
