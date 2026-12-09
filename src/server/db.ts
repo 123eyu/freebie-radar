@@ -2,6 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { config } from "./config.ts";
+import { noteQuery, slowQueryEnabled } from "./slowlog.ts";
 
 let db: DatabaseSync | null = null;
 let dbGeneration = 0;
@@ -754,8 +755,94 @@ const MIGRATIONS: MigrationEntry[] = [
      起不来。v47 就是那个前向出口：迁移体与 v43 共用 repairItemsBehaviorColumns（幂等，已存在则只删旧索引）。
      对 v42~v45 及更老的库没有影响：它们本来就会在 v43/v44/v45 里补到这一列，v47 再跑一次是空操作。 */
   guarded((conn) => repairItemsBehaviorColumns(conn)),
+  /**
+   * v48：列表读路径的部分索引（`deleted_at IS NULL` 的组合）。
+   *
+   * 为什么需要（v1.7.0 上线事故）：v46 给 items 加了 deleted_at，v46/v47 只建了
+   * `idx_items_deleted ON items(deleted_at) WHERE deleted_at IS NOT NULL` —— 那是给「回收站」
+   * 和 retention 用的，对**列表**毫无帮助：列表中每一条查询都带 `deleted_at IS NULL`，
+   * 而现有索引里没有 deleted_at 这一列，于是
+   *
+   *   SELECT COUNT(*) FROM items WHERE status='active' AND deleted_at IS NULL
+   *
+   * 从「扫一遍索引就数完」（COVERING，实测 0.3ms）退化成「逐行回表取 deleted_at」
+   * （实测 27.8ms，2 万行；20 万行时是同比例放大，因为回表次数随行数线性增长）。
+   * 排序查询 `ORDER BY COALESCE(published_at, first_seen_at) DESC` 也失去了「顺着索引读、
+   * 拿到 LIMIT 就停」的能力。
+   *
+   * 为什么用**部分索引**（`WHERE deleted_at IS NULL`）而不是在普通索引末尾加一列：
+   *   1. 软删的行永远是少数（本次故障库里 0 条），它们根本不需要出现在列表索引里；
+   *      部分索引把「不可见的行」整体排除在索引之外，索引体积只随可见条目增长，
+   *      所以 2 万行与 20 万行两种规模下，「列表要扫的索引条目数」都等于可见条目数。
+   *   2. 查询条件与索引的 WHERE 逐字相同，SQLite 一定会把它当作可用索引（不需要统计信息
+   *      也能用：谓词蕴含关系是语法层面的，不依赖 sqlite_stat1）。
+   *   3. 写入成本可控：`deleted_at IS NULL` 的行本来就在普通索引里；部分索引少维护了软删行。
+   *      代价是「软删/恢复」时会同时在两个部分索引里插入/删除条目 —— 那是一次性的管理动作。
+   *
+   * 索引清单与它覆盖的查询：
+   *   idx_items_active_time        (status, COALESCE(published_at, first_seen_at) DESC)
+   *        → sort=newest / oldest、集群池、日报选条：WHERE status=? AND deleted_at IS NULL ORDER BY …
+   *   idx_items_active_score       (status, score DESC)
+   *        → sort=score：每条都要按分数取前 N
+   *   idx_items_active_category    (status, category)
+   *        → /api/stats 的 GROUP BY category（索引内完成分组与计数，不回表）
+   *   idx_items_active_group_time  (status, kind, category, COALESCE(published_at, first_seen_at) DESC)
+   *        → 跨源聚类的候选池：WHERE status=? AND kind=? AND category=? ORDER BY 时间 DESC LIMIT 150
+   *   idx_items_live_id            (id) WHERE deleted_at IS NULL
+   *        → 「活着的行按 id 倒序取前 N」：production 给的 EXPLAIN 就是它
+   *          （SELECT * FROM items WHERE deleted_at IS NULL ORDER BY id DESC LIMIT 1 → SCAN items）。
+   *          这条形态出现在管理端的分批重整（ai-admin 的 ORDER BY id DESC LIMIT ?）里；
+   *          只建 id 一列的部分索引就能让 SQLite 顺着索引取活行，软删行完全不进扫描。
+   *
+   * 迁移体是独立的索引函数（幂等，`CREATE INDEX IF NOT EXISTS`），不 ALTER 表：
+   * 测试会把 PRAGMA user_version 回拨后重放整条迁移链，重放时只会空转。
+   */
+  guarded(repairItemsReadPathIndexes),
+  /**
+   * v49：聚类时间桶物化成一列（虚拟生成列）+ 索引。
+   *
+   * 列表的「代表条目」窗口是
+   *   ROW_NUMBER() OVER (PARTITION BY title_key, CASE WHEN category='game' THEN 'game'
+   *     ELSE CAST(julianday(COALESCE(published_at, first_seen_at)) / 2 AS INTEGER) END
+   *     ORDER BY score DESC, id ASC)
+   * PARTITION BY 里带表达式 → 索引完全用不上，只能全表扫 + 全量排序。生产实测这一条
+   * 1604ms（计数）与 1354ms（取数），占一次裸请求的 79%。
+   *
+   * 用**虚拟生成列**而不是普通列：写路径不用维护（任何 INSERT/UPDATE 自动算），
+   * 老库也不需要回填；索引里存的是算好的值，所以 PARTITION BY / GROUP BY 都能吃索引。
+   * `game` 类不分时间桶（喜加一寿命长），映射成 -1 与日期桶（恒为正）区分开。
+   */
+  guarded(repairItemsDedupBucket),
+  /**
+   * v50：全局关键词屏蔽规则的命中结果持久化（表 `blocked_keyword_items`）。
+   *
+   * 为什么：关键词规则以前下推成 SQL `LOWER(title || ' ' || summary) NOT LIKE ?`，看着便宜，
+   * 实际是 **每条规则 × 每一行** 一次字面扫描。生产 20555 行 + 30 条全局规则时，
+   * 光是这一组谓词就要 1.5 秒，而且是**每个带屏蔽规则的读接口**（列表、归档、统计、RSS、日报、热点）
+   * 各付一遍。
+   *
+   * 正则规则早就走了这条路（`blocked_items`，v34）：命中在写入时算好，读路径退化成一次
+   * `id NOT IN (…)`。关键词照做，语义不变（仍然是「标题 + 摘要」匹配），只是把求值从读时搬到写时。
+   *
+   * **只收 `scope='all'` 的全局规则**：
+   *  - `scope=<source_id>` 的规则只屏蔽特定来源，而这张表没有来源维度，进去就会变成全站屏蔽；
+   *  - `user_block_rules` 是每个用户自己的规则，进共享表等于把个人偏好广播给所有访客。
+   * 这两类继续留在 SQL 里，通常只有几条，不构成瓶颈。
+   *
+   * 新表而不是给 `blocked_items` 加列：两张表各自整表替换（正则一套、关键词一套），
+   * 重建时互不影响；`CREATE TABLE IF NOT EXISTS` 天然幂等，回拨 user_version 重放只会空转。
+   */
+  guarded((conn) => {
+    conn.exec(`
+      CREATE TABLE IF NOT EXISTS blocked_keyword_items (
+        item_id    INTEGER PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+        rule_id    TEXT NOT NULL,
+        matched_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_blocked_keyword_items_rule ON blocked_keyword_items(rule_id);
+    `);
+  }),
 ];
-
 /**
  * 迁移链的段数 = 最新 user_version。
  *
@@ -780,19 +867,51 @@ export function getDb(): DatabaseSync {
   // 抛出栈指向本函数而不是迁移循环）——超时设晚了等于没设。
   // 调度器与手动 CLI 是两个进程共用一个 SQLite 文件，写锁竞争时多等一会儿，
   // 避免出现 "database is locked"（跑一次全量采集要几秒）。
-  db.exec("PRAGMA busy_timeout = 20000;");
-  // WAL 是**持久属性**：第一个进程切过去之后其他进程读到的就是 wal，这里失败（并发切库、
-  // 文件系统不支持 WAL）不影响正确性，降级继续跑比启动失败好。所以不吞其它错误但要容错。
+  // 迁移期用长超时：双进程同时首启时，后到者要么在切 WAL 上、要么在迁移事务上撞锁，
+  // 短超时会留下「迁移只跑了一半」的库。**但这个值不能一路带到常态**：
+  // node:sqlite 是同步 API，busy 等待期间整个事件循环停摆（实测 3 秒等待里 50ms 定时器 0 次 tick、
+  // CPU 0ms）—— 常态下一个 20 秒的等待就是「全网卡死 20 秒，/health 也不响应」。
+  // 所以 migrate() 跑完会切到 DB_BUSY_TIMEOUT_MS（默认 2 秒），见 applySteadyBusyTimeout()。
+  db.exec(`PRAGMA busy_timeout = ${BOOT_BUSY_TIMEOUT_MS};`);
+  // WAL 是**持久属性**：第一个进程切过去之后其他进程读到的就是 WAL。
+  // ⚠️ 切换失败时**不能**静默降级：回滚日志（delete）模式下，读事务会被写事务的 EXCLUSIVE 阶段挡住
+  // （实测：持锁 4 秒 → 读请求等 4 秒、CPU 近 0），而 WAL 下同样的读请求 4ms 就返回。
+  // 线上「随机卡几十秒」正是这个形态。所以这里失败要报 error 级别并带上后果，运维一眼能看到。
   try {
-    db.exec("PRAGMA journal_mode = WAL;");
+    const mode = db.exec("PRAGMA journal_mode = WAL;");
+    void mode;
   } catch (err) {
-    console.warn(`[db] journal_mode 切换到 WAL 失败，本次以默认日志模式运行：${err instanceof Error ? err.message : String(err)}`);
+    console.error(
+      `[db] 无法切换到 WAL，将以回滚日志模式运行：${err instanceof Error ? err.message : String(err)}\n` +
+        "[db] 后果：读请求会被写事务阻塞，而且 node:sqlite 是同步的，等待期间整个进程不响应任何请求。\n" +
+        "[db] 排查：数据库文件所在目录是否可写、是否在网络/共享文件系统上（WAL 需要 -wal/-shm 与共享内存）。",
+    );
   }
   db.exec("PRAGMA foreign_keys = ON;");
-  // 限制 SQLite 内存占用，适配 ≤512MB 低配 VPS
-  db.exec("PRAGMA cache_size = -8000;");
-  db.exec("PRAGMA mmap_size = 0;");
-  db.exec("PRAGMA temp_store = FILE;");
+  reportStorageMode(db);
+  /*
+   * 限制 SQLite 内存占用，适配 ≤512MB 低配 VPS。
+   *
+   * 三个值都可以用环境变量覆盖（容器 512MB / NODE_OPTIONS=--max-old-space-size=192 的机器上
+   * 如果发现 RSS 顶到上限，不用改代码就能退半步）：
+   *
+   *   cache_size = -65536  → 64MB 页缓存（负数 = KB）。原来 8MB 对 91MB 库 + 23 个索引明显偏小，
+   *                          每个冷请求都要把同一批页重新读一遍。
+   *   mmap_size  = 256MB   → 内存映射读，省一次内核态拷贝。不是常驻占用：算在进程 RSS 里但可回收，
+   *                          文件大小远小于这个值时只映射实际大小。
+   *   temp_store = MEMORY  → 临时表/排序放内存。列表请求会把 1.7 万行代表集写进 TEMP 表，
+   *                          FILE 模式下这是实打实的磁盘写（page cache 冷时实测 2781ms vs 232ms）。
+   *                          1.7 万行 × 8 字节 ≈ 137KB，放内存没有任何压力。
+   *
+   * 之所以留 env：temp_store=MEMORY 之后大的 GROUP BY / ORDER BY 也会走内存，
+   * 512MB 容器上如果出现 RSS 尖峰，把 DB_TEMP_STORE 设回 FILE 即可，不必等新版本。
+   */
+  const cacheKb = Number(process.env.DB_CACHE_SIZE_KB ?? 65_536);
+  const mmapBytes = Number(process.env.DB_MMAP_BYTES ?? 268_435_456);
+  const tempStore = (process.env.DB_TEMP_STORE ?? "MEMORY").toUpperCase() === "FILE" ? "FILE" : "MEMORY";
+  db.exec(`PRAGMA cache_size = -${Math.max(1, Math.floor(cacheKb))};`);
+  db.exec(`PRAGMA mmap_size = ${Math.max(0, Math.floor(mmapBytes))};`);
+  db.exec(`PRAGMA temp_store = ${tempStore};`);
   db.function("is_zh", { deterministic: true }, (v) => {
     const t = typeof v === "string" ? v : "";
     let zh = 0;
@@ -804,6 +923,102 @@ export function getDb(): DatabaseSync {
   });
   return db;
 }
+
+/**
+ * 启动/迁移期的 busy_timeout（毫秒）。
+ *
+ * 只覆盖「进程刚起来、可能两个进程同时在迁移」的那一小段：后到者要么在
+ * `PRAGMA journal_mode = WAL` 上、要么在迁移事务上撞锁，短超时会留下「迁移只跑了一半」的库
+ * （历史审查实测 17 组 stagger 里 4 次失败）。
+ */
+export const BOOT_BUSY_TIMEOUT_MS = 20_000;
+
+/**
+ * 常态 busy_timeout（毫秒），环境变量 `DB_BUSY_TIMEOUT_MS` 可覆盖。
+ *
+ * 为什么不能把 20 秒带到常态：node:sqlite 是**同步** API，busy 等待是进程内的 usleep——
+ * 等待期间整个事件循环停摆，`/health` 也拿不到 CPU（实测：另起进程持写锁 3 秒/6 秒，
+ * 本进程 50ms 的 setInterval 在等待期间 tick 数分别是 0/61 与 0/122，CPU 0ms）。
+ * 也就是说「一次锁等待」= 「整个站停摆这么久」。
+ * 把常态压到 2 秒，是让冲突以 `database is locked` **快速失败**（调用方可以重试），
+ * 而不是把整台机器的所有请求一起挂住。
+ *
+ * 2 秒的依据：写事务本身是毫秒级的（单源采集一批、一次分类批 500 行）；
+ * 需要等 2 秒以上说明确实撞上了别的进程的长事务，此时「失败并重试」比「卡住所有人」正确。
+ * 采集 / CLI 这类批处理进程如果确实需要更长的等待，把 DB_BUSY_TIMEOUT_MS 调大即可。
+ */
+function steadyBusyTimeoutMs(): number {
+  const env = (process.env.DB_BUSY_TIMEOUT_MS ?? "").trim();
+  const raw = env === "" ? 2000 : Number(env);
+  return Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : 2000;
+}
+
+/**
+ * 迁移跑完后刷新一次查询规划器的统计信息。
+ *
+ * 为什么需要：真实库上 `EXPLAIN QUERY PLAN` 对本该走 `idx_items_active_group_time` 的候选池查询
+ * 给出的是 `idx_items_kind`（单列索引，`kind='deal'` 有 3284 行 → 单池 30ms 量级）。`sqlite_stat1`
+ * 缺失或陈旧时，规划器只能按索引声明猜成本，新加的复合索引很容易输给老的单列索引。
+ *
+ * 只在**版本号真的前进了**（升级那一次）跑：19.5k 行实测 `ANALYZE` 30ms 左右，
+ * 每次启动都跑是浪费，而升级的那一刻正好覆盖「刚加完索引」这个时点。
+ *
+ * 空库跳过：对空表 `ANALYZE` 会写下 `stat = '0 0'`，之后表里灌进数据、统计却还写着 0 行，
+ * 规划器会以为表是空的，反而更爱走全表扫（`tests/index-readpath.test.ts` 的一条计划断言
+ * 就是被这个坑打红的）。升级一个空库本来也没什么可统计的。
+ *
+ * 统计出错不该拦住启动（只读库、权限异常等），所以吞掉异常留一条 warn。
+ */
+function refreshPlannerStats(conn: DatabaseSync, versionBefore: number): void {
+  if (versionBefore >= MIGRATIONS.length) return;
+  try {
+    const rows = (conn.prepare("SELECT COUNT(*) AS n FROM items").get() as { n: number } | undefined)?.n ?? 0;
+    if (rows === 0) return;
+    conn.exec("ANALYZE");
+  } catch (err) {
+    console.warn(`[db] 刷新查询规划器统计失败（不影响正确性）：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/**
+ * 把连接切到常态 busy_timeout（migrate() 结尾调用一次）。
+ *
+ * 单独导出是给测试用的：它要能被直接调用并断言 `PRAGMA busy_timeout` 真的变了。
+ */
+export function applySteadyBusyTimeout(conn: DatabaseSync = getDb()): number {
+  const value = steadyBusyTimeoutMs();
+  conn.exec(`PRAGMA busy_timeout = ${value};`);
+  return value;
+}
+
+/** 排障用：当前连接的 journal_mode / busy_timeout（测试与启动日志共用）。 */
+export function storageMode(conn: DatabaseSync = getDb()): { journalMode: string; busyTimeoutMs: number } {
+  const mode = conn.prepare("PRAGMA journal_mode").get() as { journal_mode?: string } | undefined;
+  const timeout = conn.prepare("PRAGMA busy_timeout").get() as { timeout?: number } | undefined;
+  return { journalMode: String(mode?.journal_mode ?? "?").toLowerCase(), busyTimeoutMs: Number(timeout?.timeout ?? 0) };
+}
+
+/**
+ * 启动时打一行存储模式，并在**非 WAL** 时报 error。
+ *
+ * 为什么值得一直打：线上「随机卡几十秒、CPU 0、/health 不响应」的所有已知解释里，
+ * 只有「回滚日志模式下读写互相阻塞 + 同步绑定把等待变成整进程停摆」能同时对上，
+ * 而这一行是判断它在不在那个模式里的唯一证据（`journal_mode` 是持久属性，看一次就够）。
+ */
+function reportStorageMode(conn: DatabaseSync): void {
+  const { journalMode, busyTimeoutMs } = storageMode(conn);
+  if (journalMode === "wal") {
+    console.log(`[db] journal_mode=wal busy_timeout=${busyTimeoutMs}ms（迁移期；跑完迁移会切到 ${steadyBusyTimeoutMs()}ms）`);
+    return;
+  }
+  console.error(
+    `[db] journal_mode=${journalMode}（不是 wal！）busy_timeout=${busyTimeoutMs}ms\n` +
+      "[db] 在这个模式下，读事务会被写事务的 EXCLUSIVE 阶段挡住；node:sqlite 又是同步的，" +
+      "所以一次写锁等待会把**整个进程**挂住，/health 也不响应。\n" +
+      "[db] 请检查数据库目录是否支持 WAL（需要可写的 -wal/-shm 与共享内存；NFS/CIFS 上通常不行）。",
+  );
+}
+
 
 /**
  * 关键列的结构自检清单：migrate() 结束时逐项断言，缺任何一列都说明有迁移没真正跑完。
@@ -954,12 +1169,66 @@ function repairItemsSoftDeleteColumn(conn: DatabaseSync): void {
   conn.exec("CREATE INDEX IF NOT EXISTS idx_items_deleted ON items(deleted_at) WHERE deleted_at IS NOT NULL");
 }
 
+/**
+ * items 的列表读路径索引（v48）。
+ *
+ * 全部是**部分索引**（`WHERE deleted_at IS NULL`）：软删行不进列表索引，
+ * 索引条目数 = 可见条目数，所以在 2 万行与 20 万行两种规模下，读到的东西同样多。
+ * 列顺序都按「等值列在前、排序列在后」，这样同一条语句既能走索引定位也能顺着索引排序，
+ * 不需要 `USE TEMP B-TREE FOR ORDER BY`。
+ *
+ * 幂等：只做 `CREATE INDEX IF NOT EXISTS`，重放（测试会回拨 user_version）只会空转。
+ * 单独建函数而不是写进迁移字符串，是为了让 v48 的迁移体和「结构自检」共用同一份 DDL。
+ */
+export function repairItemsReadPathIndexes(conn: DatabaseSync): void {
+  // 列表主路径：sort=newest / oldest、集群候选池、日报选条
+  conn.exec(
+    "CREATE INDEX IF NOT EXISTS idx_items_active_time ON items(status, COALESCE(published_at, first_seen_at) DESC) WHERE deleted_at IS NULL",
+  );
+  // sort=score：所有频道默认都按分数取前 N
+  conn.exec("CREATE INDEX IF NOT EXISTS idx_items_active_score ON items(status, score DESC) WHERE deleted_at IS NULL");
+  // /api/stats 的 GROUP BY category：索引内分组 + 计数，不回表
+  conn.exec("CREATE INDEX IF NOT EXISTS idx_items_active_category ON items(status, category) WHERE deleted_at IS NULL");
+  // 跨源聚类候选池：WHERE kind=? AND category=? ORDER BY 时间 DESC LIMIT 150
+  conn.exec(
+    "CREATE INDEX IF NOT EXISTS idx_items_active_group_time ON items(status, kind, category, COALESCE(published_at, first_seen_at) DESC) WHERE deleted_at IS NULL",
+  );
+  // 「活着的行按 id 倒序取前 N」：管理端分批重整 / retention 预览，也是生产给的 EXPLAIN 那条形态
+  conn.exec("CREATE INDEX IF NOT EXISTS idx_items_live_id ON items(id) WHERE deleted_at IS NULL");
+}
+
 /** items.liked —— 自建站点赞信号（v42；v44 补列时也走这里）。 */
 function repairItemsLikedColumn(conn: DatabaseSync): void {
   if (!tableColumns(conn, "items").includes("liked")) {
     conn.exec("ALTER TABLE items ADD COLUMN liked INTEGER NOT NULL DEFAULT 0");
   }
 }
+
+/** items.dedup_bucket 的表达式（虚拟生成列的定义；SQL 里能直接引用的地方就用这一列）。 */
+export const DEDUP_BUCKET_EXPR =
+  "CASE WHEN category = 'game' THEN -1 ELSE CAST(julianday(COALESCE(published_at, first_seen_at)) / 2 AS INTEGER) END";
+
+/**
+ * v49：把聚类时间桶物化成一列，并给「(status, title_key, 桶, 分数, id)」建索引。
+ *
+ * 幂等：生成列**不会**出现在 `PRAGMA table_info` 里（它是 hidden 列），所以用 `table_xinfo` 判断；
+ * 索引照旧 `CREATE INDEX IF NOT EXISTS`。重放（测试回拨 user_version）只会空转。
+ */
+function repairItemsDedupBucket(conn: DatabaseSync): void {
+  const exists = (conn.prepare("PRAGMA table_xinfo(items)").all() as { name: string }[]).some(
+    (r) => r.name === "dedup_bucket",
+  );
+  if (!exists) {
+    conn.exec(
+      `ALTER TABLE items ADD COLUMN dedup_bucket INTEGER GENERATED ALWAYS AS (${DEDUP_BUCKET_EXPR}) VIRTUAL`,
+    );
+  }
+  // 分区列 + 组内排序都在索引里：窗口可以顺着索引流式跑完，不需要 USE TEMP B-TREE FOR ORDER BY
+  conn.exec(
+    "CREATE INDEX IF NOT EXISTS idx_items_title_bucket ON items(status, title_key, dedup_bucket, score DESC, id) WHERE deleted_at IS NULL",
+  );
+}
+
 
 /**
  * user_item_states.liked —— 公开站点赞信号（v40；v44 补列时也走这里）。
@@ -1040,6 +1309,9 @@ function structureRepairMigration(conn: DatabaseSync): void {
   repairItemsLikedColumn(conn);
   repairItemsBehaviorColumns(conn);
   repairItemsSoftDeleteColumn(conn);
+  // v48 的读路径索引也在这里补一次：索引缺失不会让查询报错，只会悄悄退化成全表扫，
+  // 「版本号到了、索引没到」这种半成品必须能自愈，否则用户只会觉得「升级后一直很慢」。
+  repairItemsReadPathIndexes(conn);
 }
 
 /**
@@ -1301,6 +1573,8 @@ export function migrate(): number {
         "④ 仍失败请提 issue，附上 PRAGMA user_version 与 users/items 的 PRAGMA table_info 输出。",
     );
   }
+  refreshPlannerStats(conn, current);
+  applySteadyBusyTimeout(conn);
   return Math.max(current, MIGRATIONS.length);
 }
 
@@ -1309,26 +1583,96 @@ export function closeDb(): void {
   db = null;
 }
 
-/** O(1) 版本号：覆盖本连接写入、外部 CLI 写入及数据库重新打开。 */
+/**
+ * O(1) 版本号：覆盖本连接写入、外部 CLI 写入及数据库重新打开。
+ *
+ * `total_changes()` 是**连接级**计数，连临时表（TEMP）的写入也算进去。列表请求会把「代表条目」
+ * 物化进一张临时表（一次请求只开一次窗），那会让 revision 每个请求都变一次，10 秒的响应缓存
+ * 就被永久打穿。所以写临时表的前后各取一次 `totalChanges()`，只把**这段差值**从 revision 里扣掉。
+ * 主库的真实写入依旧会抬高这个差值 —— 缓存失效的判断不受影响。
+ */
 export function dbRevision(): string {
   const conn = getDb();
   const local = conn.prepare("SELECT total_changes() AS n").get() as { n: number };
   const external = conn.prepare("PRAGMA data_version").get() as { data_version: number };
-  return `${dbGeneration}:${local.n}:${external.data_version}`;
+  return `${dbGeneration}:${Math.max(0, local.n - excludedWriteCount)}:${external.data_version}`;
+}
+
+/** 临时表写入的累计条数：让 `total_changes` 里的这部分不计入 `dbRevision()`。 */
+let excludedWriteCount = 0;
+
+/** 当前连接写过的行数（调用点：临时表写入前后各取一次，差值交给 excludeWritesFromRevision）。 */
+export function totalChanges(): number {
+  return (getDb().prepare("SELECT total_changes() AS n").get() as { n: number }).n;
+}
+
+/**
+ * 把 `delta` 条写入从 `dbRevision()` 里排除掉。
+ *
+ * **只能传差值**（写完临时表前后 `totalChanges()` 的差），不能传绝对基线：
+ * 传绝对值会把「之前所有主库写入」一起抹掉，revision 从此冻在 0，10 秒响应缓存再也不失效。
+ */
+export function excludeWritesFromRevision(delta: number): void {
+  if (delta > 0) excludedWriteCount += delta;
 }
 
 export type SqlValue = string | number | bigint | null | Uint8Array;
 
+/**
+ * 三个查询入口都走 `prepareAndRun`：只有配了 `SLOW_QUERY_MS` 才计时，
+ * 关着的时候就是 `getDb().prepare(sql).xxx(...params)` 本身，没有额外分支开销（见 slowlog.ts）。
+ * 计时分开记 prepare / exec —— node:sqlite 没有语句缓存，`/api/items` 那条拼出来的 SQL 有 9KB，
+ * 如果慢在 prepare，「加索引」就是错的解法。
+ */
+function prepareAndRun<T>(op: "all" | "get" | "run", sql: string, params: SqlValue[], exec: (stmt: ReturnType<DatabaseSync["prepare"]>) => T): T {
+  if (!slowQueryEnabled) return exec(getDb().prepare(sql));
+  const t0 = performance.now();
+  const stmt = getDb().prepare(sql);
+  const t1 = performance.now();
+  try {
+    return exec(stmt);
+  } finally {
+    noteQuery(op, sql, params.length, t1 - t0, performance.now() - t1);
+  }
+}
+
 export function all<T>(sql: string, ...params: SqlValue[]): T[] {
-  return getDb().prepare(sql).all(...params) as T[];
+  return prepareAndRun("all", sql, params, (stmt) => stmt.all(...params) as T[]);
 }
 
 export function get<T>(sql: string, ...params: SqlValue[]): T | undefined {
-  return getDb().prepare(sql).get(...params) as T | undefined;
+  return prepareAndRun("get", sql, params, (stmt) => stmt.get(...params) as T | undefined);
 }
+/**
+ * 写语句的「疑似等锁」告警阈值：一条写要么毫秒级完成，要么就是在 busy handler 里睡着。
+ * 50 行以内的 INSERT/UPDATE 不可能真的要 500ms，所以超过它就是撞锁了。
+ */
+const SLOW_WRITE_WARN_MS = 500;
+let wroteSlowWriteWarn = false;
 
 export function run(sql: string, ...params: SqlValue[]) {
-  return getDb().prepare(sql).run(...params);
+  if (!slowQueryEnabled) {
+    // 常态路径：只多两次取时钟。写语句远少于读，这个成本可以忽略，
+    // 而它换来的是「锁等待留下的唯一直接证据」——等 20 秒锁的那一次，日志里一定有这一行。
+    const t0 = performance.now();
+    try {
+      return getDb().prepare(sql).run(...params);
+    } finally {
+      const ms = performance.now() - t0;
+      if (ms >= SLOW_WRITE_WARN_MS) {
+        console.warn(
+          `[db] 写语句耗时 ${ms.toFixed(0)}ms（>${SLOW_WRITE_WARN_MS}ms，几乎肯定是 busy handler 在等锁）:: ${sql.replace(/\s+/g, " ").slice(0, 160)}`,
+        );
+        wroteSlowWriteWarn = true;
+      }
+    }
+  }
+  return prepareAndRun("run", sql, params, (stmt) => stmt.run(...params));
+}
+
+/** 测试：本轮进程里有没有出现过「写语句疑似等锁」。 */
+export function slowWriteWarned(): boolean {
+  return wroteSlowWriteWarn;
 }
 
 /**

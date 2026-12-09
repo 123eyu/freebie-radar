@@ -1,7 +1,17 @@
 import type { Context, Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import { catalogWithStatus, deleteProvider, exportAllProviders, exportProvider, importProviders, installCatalogEntry, listProviderRows, saveProvider, searchExternal, testProvider } from "./external/index.ts";
-import { all, get, run, tx, dbRevision, type SqlValue } from "./db.ts";
+import {
+  all,
+  get,
+  run,
+  tx,
+  dbRevision,
+  totalChanges,
+  excludeWritesFromRevision,
+  DEDUP_BUCKET_EXPR,
+  type SqlValue,
+} from "./db.ts";
 import { randomToken } from "./crypto.ts";
 import { registerSecurity, registerPublicCache, limitUserAction, adminHostAllowed } from "./security.ts";
 import { hashPassword, validateLocalUsername, validatePassword } from "./password.ts";
@@ -218,6 +228,68 @@ export type ItemRow = {
 // liked 也必须在列表里：自建模式的点赞状态就存在 items 上，没有 applyUserStates 覆盖层，
 // 少了这一列前端永远显示「未赞」，从列表点一次也取消不掉。
 const LIST_COLUMNS = "id, source_id, external_id, url, url_key, title_key, title, SUBSTR(summary, 1, 1200) AS summary, author, category, image_url, kind, ai_quality, tags, codes, price, is_free, obtain, score, expires_at, published_at, status, starred, liked, ai, read_at, pushed_at, first_seen_at, last_seen_at, canonical_id";
+/**
+ * `/api/items` 的**列表投影**：和 LIST_COLUMNS 逐列相同，只有摘要截 200 而不是 1200。
+ *
+ * 生产实测主列表 SELECT 271ms（240 行 × 30 列 × 1200 字符摘要 ≈ 288KB），且摘要只是卡片上
+ * 两行预览。导出/日报正文那条路仍用 LIST_COLUMNS —— 它们真的会用到更长的摘要。
+ */
+const FEED_COLUMNS = LIST_COLUMNS.replace("SUBSTR(summary, 1, 1200)", "SUBSTR(summary, 1, 200)");
+
+/**
+ * `/api/items` 的分段计时（`FEED_TIMING=1` 打开，默认关）。
+ *
+ * 生产现场有两段说不清的开销：「第一击 294ms 通过，常态 #1 346ms、#2 298ms、#3 起 3.7ms」。
+ * 光看总耗时只能猜，所以把一次请求切成四段，加起来的差值是「其它」，不硬凑：
+ *
+ *   sql    取数（reps 物化 / 计数 / 候选 SELECT）
+ *   dedupe 聚类折叠（createClusterScope + 代表条目挑选）
+ *   map    shape() + matchKeywords + applyUserStates
+ *   json   JSON.stringify 本身（240 行 × 30 列，摘要缩到 200 字也未必便宜）
+ */
+const FEED_TIMING_ENABLED = Number(process.env.FEED_TIMING ?? 0) > 0;
+
+type FeedTiming = {
+  start: number;
+  sqlMs: number;
+  dedupeMs: number;
+  mapMs: number;
+  revBefore: string;
+  changesBefore: number;
+  rows: number;
+};
+
+function feedTimingStart(): FeedTiming | null {
+  if (!FEED_TIMING_ENABLED) return null;
+  return {
+    start: performance.now(),
+    sqlMs: 0,
+    dedupeMs: 0,
+    mapMs: 0,
+    revBefore: dbRevision(),
+    changesBefore: totalChanges(),
+    rows: 0,
+  };
+}
+
+/** 序列化 + 打日志。关闭时走原来的 `c.json`，逐字节一致。 */
+function feedJson(c: Context, timing: FeedTiming | null, payload: unknown) {
+  if (!timing) return c.json(payload as Record<string, unknown>);
+  const t0 = performance.now();
+  const body = JSON.stringify(payload);
+  const t1 = performance.now();
+  const total = t1 - timing.start;
+  const jsonMs = t1 - t0;
+  const other = total - timing.sqlMs - timing.dedupeMs - timing.mapMs - jsonMs;
+  // rev_* 用来判断「这次请求自己有没有写库」：写了 → 响应缓存的 revision 变了 → 下一次请求必然不命中
+  console.log(
+    `[feed] sql_ms=${timing.sqlMs.toFixed(0)} map_ms=${timing.mapMs.toFixed(0)} ` +
+      `dedupe_ms=${timing.dedupeMs.toFixed(0)} json_ms=${jsonMs.toFixed(0)} ` +
+      `other_ms=${other.toFixed(0)} total_ms=${total.toFixed(0)} rows=${timing.rows} bytes=${Buffer.byteLength(body)} ` +
+      `rev_changed=${dbRevision() !== timing.revBefore ? 1 : 0} changes=${totalChanges() - timing.changesBefore}`,
+  );
+  return c.body(body, 200, { "Content-Type": "application/json; charset=utf-8" });
+}
 
 /** 订阅命中的关键词（都转小写比较），用于前端高亮与筛选。 */
 function matchKeywords(row: ItemRow, keywords: string[]): string[] {
@@ -225,6 +297,37 @@ function matchKeywords(row: ItemRow, keywords: string[]): string[] {
   const text = (row.title + " " + (row.summary ?? "")).toLowerCase();
   return keywords.filter((k) => text.includes(k.toLowerCase()));
 }
+
+/**
+ * 当前临时表 `radar_list_reps` 里装的是哪一组代表（`dbRevision|分组表达式|过滤条件|参数`）。
+ * 同一 revision 内的重复请求直接复用，不必每次重建 1.4-1.7 万行。
+ * `dbRevision()` 里带连接代数，所以重开库（临时表随之消失）时签名必然变化。
+ */
+let repsSignature: string | null = null;
+/**
+ * 列表外查询的 WHERE。合并视图只写 `id IN (…)` 时最左前缀 `status` 没有等值条件，
+ * 部分索引 `idx_items_active_time(status, COALESCE(published_at, first_seen_at) DESC) WHERE deleted_at IS NULL`
+ * 就用不上，规划器只能取全表、算表达式、全排序（实测 47ms，计划里带 `USE TEMP B-TREE FOR ORDER BY`）。
+ *
+ * 代表集本来就是「active + 未软删」的子集，所以补上同样的两个谓词**语义完全等价**，
+ * 规划器改成顺着索引扫到 `LIMIT` 就停（实测 0.8ms，无临时 B 树）。
+ *
+ * 只在「内层确实只装 active + 未软删」时补：`status=all` 与管理员的待复核/已关闭视图里
+ * 代表集含非 active 行，那时补上会把它们错杀。
+ */
+export function feedOuterWhere(where: string[], merge: boolean): string {
+  if (!merge) return where.length ? `WHERE ${where.join(" AND ")}` : "";
+  const innerIsActiveOnly = where.includes("status = 'active'") && where.includes("items.deleted_at IS NULL");
+  return innerIsActiveOnly
+    ? "WHERE status = 'active' AND deleted_at IS NULL AND id IN (SELECT id FROM radar_list_reps)"
+    : "WHERE id IN (SELECT id FROM radar_list_reps)";
+}
+
+/** 测试用：清掉「临时表里装的是哪一组代表」的签名（换库或手工动过 items 之后）。 */
+export function resetFeedRepsCacheForTests(): void {
+  repsSignature = null;
+}
+
 
 const likePattern = (text: string) => `%${text.replace(/[\\%_]/g, "\\$&")}%`;
 
@@ -614,25 +717,133 @@ type ClusterPoolRow = {
   first_seen_at: string;
 };
 
+/**
+ * 聚类候选池的 WHERE 片段（唯一入口，测试直接钉它）。
+ *
+ * 为什么不是 `kind IS ?` / `category IS ?`：
+ * SQLite **无法**用索引处理「`列 IS 绑定参数`」这种形态（参数可能为 NULL，规划期定不下来），
+ * 于是每次取一组候选池都要从 `idx_items_status_time` 顺着时间轴把**全部** active 条目扫一遍、
+ * 逐行判 kind/category —— 单组实测 63ms（本机 2 万行）。一次列表请求要取几十组，
+ * 130 组全量冷建实测 514ms；而 200k 行时它只会更长。
+ *
+ * 拆成「值是 NULL 就用 `IS NULL`，否则用 `=`」之后，规划器能吃到
+ * `idx_items_active_group_time(status, kind, category, 时间)`，130 组全量冷建 8ms（64x）。
+ * 语义完全等价：`x IS ?` 在 ? 为 NULL 时等于 `x IS NULL`，非 NULL 时等于 `x = ?`。
+ */
+/**
+ * 聚类的分组列：v49 起是物化列 `dedup_bucket`（虚拟生成列 + 索引），老库退回原表达式。
+ *
+ * 为什么要物化：`PARTITION BY title_key, <CASE WHEN … julianday(…) …> END>` 里带表达式，
+ * 索引完全用不上，规划器只能全表扫 + 全量排序。生产实测那条窗口 1604ms / 1354ms。
+ * 物化之后 `(status, title_key, dedup_bucket, score DESC, id)` 这个索引能同时喂饱
+ * 「分区」和「组内排序」，窗口顺着索引流式跑完，不需要临时 B-Tree。
+ */
+let dedupBucketReady: boolean | null = null;
+function dedupBucketSql(): string {
+  if (dedupBucketReady === null) {
+    dedupBucketReady = Boolean(
+      get<{ one: number }>("SELECT 1 AS one FROM pragma_table_xinfo('items') WHERE name = 'dedup_bucket'"),
+    );
+  }
+  return dedupBucketReady ? "dedup_bucket" : DEDUP_BUCKET_EXPR;
+}
+export function clusterPoolPredicate(
+  kind: string | null | undefined,
+  category: string | null | undefined,
+): { where: string; params: string[] } {
+  const kindNull = kind === null || kind === undefined;
+  const categoryNull = category === null || category === undefined;
+  return {
+    where: `status = 'active' AND deleted_at IS NULL AND ${kindNull ? "kind IS NULL" : "kind = ?"} AND ${categoryNull ? "category IS NULL" : "category = ?"}`,
+    params: [...(kindNull ? [] : [kind as string]), ...(categoryNull ? [] : [category as string])],
+  };
+}
+
+/** 候选池专用索引（v48 建的）：`(status, kind, category, COALESCE(时间) DESC) WHERE deleted_at IS NULL`。 */
+export const CLUSTER_POOL_INDEX = "idx_items_active_group_time";
+
+/**
+ * 候选池查询的索引提示。
+ *
+ * 为什么不靠规划器自己选：谓词改对之后，本地（没有任何 `sqlite_stat1`）规划器确实会选
+ * `idx_items_active_group_time`，但**真实库上不会** —— 线上实测 `EXPLAIN QUERY PLAN` 对
+ * `kind = ?` 与 `kind IS ?` 都给出 `SEARCH TABLE items USING INDEX idx_items_kind (kind=?)`。
+ * `idx_items_kind` 只有一列，`kind='deal'` 有 3284 行：等于每组池子都要回表把这 3284 行
+ * 按 category / status / 时间逐行过滤再排序，单池 30ms 量级、108 池 3.6 秒 —— 和改之前一个量级。
+ *
+ * 规划器选哪个索引取决于它对「顺着时间轴扫多久能凑够 150 条」的估计，而那个估计随分布漂移；
+ * 这条查询的形状（四个前缀等值 + 表达式排序 + LIMIT）和这个索引是严丝合缝的，没有别的合理解。
+ * 所以这里用 `INDEXED BY` 钉死，让修复不依赖统计信息碰运气。`ANALYZE` 仍然在迁移收尾跑一次
+ * （见 db.ts 的 refreshPlannerStats），只是别让正确性压在它身上。
+ *
+ * 索引不存在时（老库还没跑到 v48、或测试里只建了表）退回不带提示的 SQL：
+ * `INDEXED BY` 在索引缺失时是**硬报错**，不能无条件加。
+ */
+let poolIndexPresent: boolean | null = null;
+function poolIndexHint(): string {
+  if (poolIndexPresent === null) {
+    poolIndexPresent = Boolean(
+      get<{ one: number }>("SELECT 1 AS one FROM sqlite_master WHERE type = 'index' AND name = ?", CLUSTER_POOL_INDEX),
+    );
+  }
+  return poolIndexPresent ? `INDEXED BY ${CLUSTER_POOL_INDEX}` : "";
+}
+
+/** 测试用：清掉索引存在性缓存（重建库之后重新探测）。 */
+/** 测试用：清空聚类索引缓存（warmClusterCache 的「已建过就不建」需要）。 */
+export function resetClusterIndexCacheForTests(): void {
+  clusterIndexCache.clear();
+}
+
+export function resetClusterPoolIndexCache(): void {
+  poolIndexPresent = null;
+}
+
+/**
+ * 候选池的 SQL 与参数：`loadClusterPool` 与测试共用同一份，避免测试钉的 SQL 和生产跑的不是一条。
+ * `hint` 传 `INDEXED BY …` 或空串（空串 = 让规划器自己选）。
+ */
+export function clusterPoolQuery(
+  kind: string | null | undefined,
+  category: string | null | undefined,
+  since: string,
+  hint: string,
+): { sql: string; params: SqlValue[] } {
+  // game 类不设时间下限：喜加一活动寿命长，旧帖仍是同一福利。
+  const bounded = category !== "game";
+  const pred = clusterPoolPredicate(kind, category);
+  return {
+    sql: `SELECT id, title, title_key, url_key, canonical_id, category, kind, published_at, first_seen_at
+       FROM items ${hint}
+      WHERE ${pred.where}
+        ${bounded ? "AND COALESCE(published_at, first_seen_at) >= ?" : ""}
+      ORDER BY COALESCE(published_at, first_seen_at) DESC LIMIT ?`,
+    params: [...pred.params, ...(bounded ? [since] : []), CLUSTER_POOL_LIMIT],
+  };
+}
+
 function loadClusterPool(
   kind: string | null | undefined,
   category: string | null | undefined,
   since: string,
 ): ClusterPoolRow[] {
-  const bounded = category !== "game";
-  return all<ClusterPoolRow>(
-    `SELECT id, title, title_key, url_key, canonical_id, category, kind, published_at, first_seen_at
-       FROM items
-      WHERE status = 'active' AND kind IS ? AND category IS ?
-        ${bounded ? "AND COALESCE(published_at, first_seen_at) >= ?" : ""}
-      ORDER BY COALESCE(published_at, first_seen_at) DESC LIMIT ?`,
-    kind ?? null,
-    category ?? null,
-    ...(bounded ? [since] : []),
-    CLUSTER_POOL_LIMIT,
-  );
+  const hint = poolIndexHint();
+  const query = clusterPoolQuery(kind, category, since, hint);
+  try {
+    return all<ClusterPoolRow>(query.sql, ...query.params);
+  } catch (err) {
+    // 钉死索引是「性能偏好」，不能变成「单点故障」：这条 SQLite 用不了这个索引（老版本、
+    // 索引被手工删掉、或者部分索引 + 表达式组合不被支持）时，退回让规划器自己选，并留一条 error。
+    if (!hint) throw err;
+    console.error(
+      `[cluster] 候选池索引提示 ${CLUSTER_POOL_INDEX} 无法使用，已退回默认计划（会变慢，但不影响正确性）：` +
+        `${err instanceof Error ? err.message : String(err)}`,
+    );
+    poolIndexPresent = false;
+    const fallback = clusterPoolQuery(kind, category, since, "");
+    return all<ClusterPoolRow>(fallback.sql, ...fallback.params);
+  }
 }
-
 type ClusterIndex = { rootOf: (id: number) => number; sizeOf: (root: number) => number };
 
 function buildClusterIndex(rows: readonly ClusterPoolRow[]): ClusterIndex {
@@ -708,39 +919,123 @@ function clusterSince(): string {
  * 而全部频道一次要重建几十个分组的索引（每个 300 条跑 TitleDeduper），冷启动单次 5-6 秒。
  * 现在改成 TTL：一次重建后 5 分钟内都命中，实测同一请求从 5.5s 降到 4ms。
  * 「N 个来源」徽标最多延迟 5 分钟，对展示无影响。
+ *
+ * 2026-12 起 TTL 到期不再全量重建：见下面的 clusterFingerprints —— 只重算指纹变了的组合。
  */
-const CLUSTER_CACHE_TTL_MS = 5 * 60_000;
-const clusterIndexCache = new Map<string, { index: ClusterIndex; builtAt: number }>();
+const CLUSTER_CACHE_TTL_MS = Number(process.env.CLUSTER_CACHE_TTL_MS ?? 5 * 60_000);
+type ClusterCacheEntry = { index: ClusterIndex; builtAt: number; fingerprint: string };
+const clusterIndexCache = new Map<string, ClusterCacheEntry>();
+
+/** 重建次数与「这一轮重建了哪些组合」：给测试断言「只有变化的那个组合失效」用。 */
+let clusterBuildCount = 0;
+let lastScopeRebuilt: string[] = [];
+export function clusterBuildStats(): { builds: number; lastRebuilt: string[] } {
+  return { builds: clusterBuildCount, lastRebuilt: [...lastScopeRebuilt] };
+}
 
 /**
- * 后台预热聚类缓存：启动后把库里所有 (kind, category) 组合的索引先建好。
- * 全部频道单次请求要命中 40+ 个组合，每个组合建索引约 100ms，冷启动就是 4-5 秒。
- * 预热放在后台分批跑，用户第一个请求就能命中缓存。
+ * 全部 `(kind, category)` 组合的指纹：一条 `GROUP BY` 拿完，用来判断「这个池子要不要重算」。
+ *
+ * 为什么需要：TTL 到期时原来把 107 个组合**全部**重算一遍（本机 350ms、2 核 VPS 约 600ms），
+ * 但两次重建之间通常只有一两个组合真的变了（采集 3 小时一轮、AI 审核分批）。
+ *
+ * 指纹要能捕捉到「新增 / 删除 / 改分数 / 改标题 / 重新分配到别的聚类」：
+ *   n        条目数        → 新增、关闭、软删
+ *   maxId    最大 id        → 新增（n 相同也可能换了一批）
+ *   maxSeen  最近一次见到   → 重采/改标题（采集会推进 last_seen_at）
+ *   scoreSum 分数总和       → 改分数（只改分数不动其它列）
+ *   canonSum 聚类归属总和   → AI 审核写入 canonical_id
+ * 任一列变了就重算这个组合 —— 方向是「宁可多算一个组合，也不能返回旧结果」。
  */
-export async function warmClusterCache(log: (msg: string) => void = console.log): Promise<void> {
+export function clusterFingerprints(): Map<string, string> {
+  const rows = all<{
+    k: string | null;
+    c: string | null;
+    n: number;
+    maxId: number | null;
+    maxSeen: string | null;
+    scoreSum: number | null;
+    canonSum: number | null;
+  }>(
+    `SELECT kind AS k, category AS c, COUNT(*) AS n, MAX(id) AS maxId, MAX(last_seen_at) AS maxSeen,
+            COALESCE(SUM(score), 0) AS scoreSum, COALESCE(SUM(COALESCE(canonical_id, 0)), 0) AS canonSum
+       FROM items WHERE status = 'active' AND deleted_at IS NULL
+      GROUP BY kind, category`,
+  );
+  const map = new Map<string, string>();
+  for (const r of rows) {
+    map.set(
+      `${r.k ?? ""}::${r.c ?? ""}`,
+      `${r.n}:${r.maxId ?? 0}:${r.maxSeen ?? ""}:${r.scoreSum ?? 0}:${r.canonSum ?? 0}`,
+    );
+  }
+  return map;
+}
+/**
+ * 预热聚类缓存：把库里所有 (kind, category) 组合的索引先建好，**在 listen 之前跑完**（见 index.ts）。
+ *
+ * 以前是 `setTimeout(..., 2000)` 的纯后台任务，结果是容器起来后的第一个请求自己触发全量构建
+ * （生产实测 1.13s），日志里也看不出预热到底跑没跑。现在改成阻塞式 + 明确日志：
+ * 「启动慢 300ms」远好过「第一击慢 1.1s」，容器 healthcheck 有宽限期，等得起。
+ *
+ * 返回这次真正建了几个组合、用了多久，给启动日志用。
+ */
+export async function warmClusterCache(
+  log: (msg: string) => void = console.log,
+): Promise<{ combos: number; built: number; reused: number; ms: number }> {
+  const started = Date.now();
   const combos = all<{ kind: string | null; category: string | null }>(
-    "SELECT DISTINCT kind, category FROM items WHERE status = 'active'",
+    "SELECT DISTINCT kind, category FROM items WHERE status = 'active' AND deleted_at IS NULL",
   );
   const now = Date.now();
+  const fingerprints = clusterFingerprints();
   let built = 0;
+  let reused = 0;
   for (const { kind, category } of combos) {
     const key = `${kind ?? ""}::${category ?? ""}`;
     const entry = clusterIndexCache.get(key);
-    if (entry && now - entry.builtAt < CLUSTER_CACHE_TTL_MS) continue;
+    if (entry && now - entry.builtAt < CLUSTER_CACHE_TTL_MS) {
+      reused += 1;
+      continue;
+    }
+    const fingerprint = fingerprints.get(key) ?? "0:0::0:0";
+    // 和请求路径同一套规则：指纹没变就只续期，不重算
+    if (entry && entry.fingerprint === fingerprint) {
+      entry.builtAt = Date.now();
+      reused += 1;
+      continue;
+    }
     try {
-      clusterIndexCache.set(key, { index: buildClusterIndex(loadClusterPool(kind, category, clusterSince())), builtAt: Date.now() });
+      clusterIndexCache.set(key, {
+        index: buildClusterIndex(loadClusterPool(kind, category, clusterSince())),
+        builtAt: Date.now(),
+        fingerprint,
+      });
       built += 1;
     } catch { /* 单个分组失败不影响其它 */ }
-    // 让出事件循环，别把 API 请求饿死
-    await new Promise((r) => setTimeout(r, 20));
+    // 启动期这里不 sleep：现在是在 listen 之前同步跑完，没有「饿死用户请求」的问题
   }
-  log(`[cluster] 预热完成，建了 ${built}/${combos.length} 个分组索引`);
+  const ms = Date.now() - started;
+  log(`[warm] cluster cache ${combos.length} combos, built ${built}, reused ${reused}, ${ms}ms`);
+  return { combos: combos.length, built, reused, ms };
 }
 
-/** 一次请求内复用的分组聚类入口：同一请求里同一个分组只算一次。 */
+/**
+ * 一次请求内复用的分组聚类入口：同一请求里同一个分组只算一次。
+ *
+ * TTL 到期不再「全量重建」：先用一条 `GROUP BY` 拿到全部组合的指纹，**只有指纹变了的组合才重算**，
+ * 没变就直接续期复用。采集是 3 小时一轮、AI 审核分批，两次 TTL 之间通常只有一两个组合真的变了。
+ */
 function createClusterScope(): (kind: string | null | undefined, category: string | null | undefined) => ClusterIndex {
   const now = Date.now();
   const local = new Map<string, ClusterIndex>();
+  // 指纹查询本身要扫一遍 items：只有真的遇到过期条目时才去取，全命中的请求是零成本
+  let fingerprints: Map<string, string> | null = null;
+  const fingerprintOf = (key: string): string => {
+    if (!fingerprints) fingerprints = clusterFingerprints();
+    return fingerprints.get(key) ?? "0:0::0:0";
+  };
+  lastScopeRebuilt = [];
   return (kind, category) => {
     const key = `${kind ?? ""}::${category ?? ""}`;
     const cached = local.get(key);
@@ -750,8 +1045,17 @@ function createClusterScope(): (kind: string | null | undefined, category: strin
     if (entry && now - entry.builtAt < CLUSTER_CACHE_TTL_MS) {
       index = entry.index;
     } else {
-      index = buildClusterIndex(loadClusterPool(kind, category, clusterSince()));
-      clusterIndexCache.set(key, { index, builtAt: now });
+      const fingerprint = fingerprintOf(key);
+      if (entry && entry.fingerprint === fingerprint) {
+        // 内容没变：只续期，不重算（这就是「TTL 到期 = 检查指纹」）
+        entry.builtAt = now;
+        index = entry.index;
+      } else {
+        index = buildClusterIndex(loadClusterPool(kind, category, clusterSince()));
+        clusterIndexCache.set(key, { index, builtAt: now, fingerprint });
+        clusterBuildCount += 1;
+        lastScopeRebuilt.push(key);
+      }
     }
     local.set(key, index);
     return index;
@@ -930,23 +1234,39 @@ function scopeHideGlobalState(scope: QueryScope): boolean {
  *
  * `prefix` 只在查询里用了别名/需要消歧时传（列表不用，保持 14 条出厂频道的 SQL 逐字节不变）。
  */
-function blockRuleWhere(rules: BlockRule[], prefix = ""): { where: string[]; params: SqlValue[] } {
+export function blockRuleWhere(rules: BlockRule[], prefix = ""): { where: string[]; params: SqlValue[] } {
   const where: string[] = [];
   const params: SqlValue[] = [];
+  let globalKeywords = 0;
   const regexRules: BlockRule[] = [];
   for (const r of rules) {
     if (r.mode === "regex") {
       regexRules.push(r);
       continue;
     }
+    // 全局关键词规则的命中已经在写入时算好并落库（blocked_keyword_items，v50），
+    // 这里不再下推 NOT LIKE —— 那才是「每条规则 × 每一行」的那 1.5 秒。
+    // 个人规则（origin='user'）永远走下面那条 NOT LIKE：进共享表等于广播个人偏好。
+    const scopeAll = (r.scope || "all") === "all";
+    if (scopeAll && (r.origin ?? "site") === "site") {
+      globalKeywords += 1;
+      continue;
+    }
+    // 走到这里的：scope=<source_id> 的站点规则，以及全部个人规则（origin='user'）。
+    // 个人规则即使 scope='all' 也留在这里逐条判 —— 它只对当前用户生效，进共享表就是广播。
     const pat = likePattern(r.pattern.toLowerCase());
-    if (r.scope === "all") {
+    if (scopeAll) {
       where.push(`LOWER(${prefix}title || ' ' || COALESCE(${prefix}summary,'')) NOT LIKE ? ESCAPE '\\'`);
       params.push(pat);
     } else {
       where.push(`(${prefix}source_id != ? OR LOWER(${prefix}title || ' ' || COALESCE(${prefix}summary,'')) NOT LIKE ? ESCAPE '\\')`);
       params.push(r.scope, pat);
     }
+  }
+  if (globalKeywords) {
+    // 一次 NOT IN 取代 N 条 NOT LIKE。per-source 与 user_block_rules 不进这张表：前者会把
+    // 「只屏蔽某来源」变成全站屏蔽，后者等于把个人偏好广播给所有访客。
+    where.push(`${prefix}id NOT IN (SELECT item_id FROM blocked_keyword_items)`);
   }
   if (regexRules.length) {
     // 正则没法下推成 SQL，但命中结果已经持久化在 blocked_items（见 enrich/blocked-store.ts）：
@@ -1310,6 +1630,8 @@ export function registerApi(app: Hono) {
   });
 
   app.get("/api/items", (c) => {
+    // FEED_TIMING=1 时给这一条请求打分段计时（默认关，零开销）
+    const timing = feedTimingStart();
     const q = c.req.query();
     const limit = Math.min(Math.max(Math.floor(Number(q.limit ?? 40)), 1), 200);
     const offset = Math.max(Math.floor(Number(q.offset ?? 0)), 0);
@@ -1349,7 +1671,7 @@ export function registerApi(app: Hono) {
       // 这条也是「公开可取」的通道，guestHiddenClause 的既定不变量同样适用。
       const guestHidden = guestHiddenClause(scope);
       const rows = all<ItemRow>(
-        `SELECT ${LIST_COLUMNS} FROM items WHERE status = 'active' AND deleted_at IS NULL` +
+        `SELECT ${FEED_COLUMNS} FROM items WHERE status = 'active' AND deleted_at IS NULL` +
           (guestHidden ? ` AND ${guestHidden.clause}` : "") +
           ` AND id IN (${ids.map(() => "?").join(",")})`,
         ...(guestHidden?.params ?? []),
@@ -1370,38 +1692,89 @@ export function registerApi(app: Hono) {
     // 每组只保留最早入库的那条，前端按 dup_count 显示「N 个来源」并可展开。
     // 指定了单源或「我的收藏」时不做跨源合并，避免主记录落在别处导致本源条目被隐藏。
     const merge = q.merge === "1" || (q.merge !== "0" && !q.source && q.starred !== "1");
+    /**
+     * 计数单独一条 SQL（而不是把 merge 子句塞进外层 WHERE 再 COUNT）：
+     *
+     * 旧写法 `COUNT(*) FROM items WHERE <全部过滤> AND (title_key 太短 OR id IN (窗口函数))`
+     * 会让 SQLite **扫两遍**：外层扫一遍（把标题太短的行挑出来、其余行再去 IN 里比对），
+     * 内层窗口函数再扫一遍并全表排序。而同一条请求里的列表查询又会把这两遍各跑一次 ——
+     * 也就是「一次列表请求 = 4 次全表过滤」。摘要长度 × 屏蔽词条数一乘，2 万行就是秒级。
+     *
+     * 现在把「代表条目有多少条」直接数出来，只扫一遍：
+     *   - `keyed = 0`：标题太短/为空的行走不进合并，每条都算一条（与旧写法的 OR 分支等价）；
+     *   - `rn = 1`：可合并的行按 (title_key, 时间桶) 分组后的第一条。
+     * 可合并的行 title_key 长度都 ≥ 6，长度相同才有相同 title_key，所以「只对 keyOk 行分组」
+     * 与「对全部行分组」得到的分组完全一致 —— 这是等价改写，不是近似。
+     * 实测 19522 行：107.6ms → 44.8ms，且结果逐条相同（都是 14531）。
+     */
+    /**
+     * 一次请求只开一次窗：把「代表条目」物化进临时表，计数与取数共用同一份。
+     *
+     * 以前是两条语句各自开一遍窗 —— 计数里一遍，列表的 `id IN (子查询)` 里再一遍。
+     * 开窗本身不贵，贵的是它**迫使 SQLite 把带屏蔽词的整个过滤集扫一遍**：列表本来可以顺着
+     * `idx_items_active_time` 拿到 LIMIT 就停（实测 26ms），一旦套上 `id IN (窗口)` 就必须
+     * 全量扫完再排序（实测 2828ms，30 条屏蔽词、2 万行）。
+     *
+     * 现在：
+     *   1. 一条 INSERT…SELECT 做规则过滤 + 开窗，把「算得上一条」的 id（`rn=1` 的代表，
+     *      以及标题太短不参与合并的行）落进 temp 表；
+     *   2. 计数直接数 temp 表（O(1) 级别）；
+     *   3. 列表按 id 取数，重新拿到「顺着时间索引、够 240 条就停」的能力。
+     *
+     * temp 表写在连接上但**不影响 `dbRevision()`**：前后各取一次 `totalChanges()`，
+     * 只把这段差值交出去，否则 10 秒响应缓存会被每个请求打穿。
+     */
     if (merge) {
-      // 代表条目只算一次：旧写法是逐行相关子查询（每行都要重跑一遍全表过滤 + 排序），5000 行时单次请求要 2-13 秒。
-      // 现在改成一次窗口函数：按 title_key + 48 小时时间桶分组，每组取 score 最高的一条当代表。
-      const groupKey = "CASE WHEN category = 'game' THEN 'game' ELSE CAST(julianday(COALESCE(published_at, first_seen_at)) / 2 AS INTEGER) END";
-const keyOk = "LENGTH(CAST(title_key AS BLOB)) >= 6";
+      const keyOk = "LENGTH(CAST(title_key AS BLOB)) >= 6";
+      // v49 起时间桶是物化列（虚拟生成列 + 索引），PARTITION BY 能顺着索引流式跑，不再全量排序
+      const groupKey = dedupBucketSql();
       const innerClause = where.length ? `${where.join(" AND ")} AND ` : "";
-      // 注意：SQL 层只按 title_key 收敛（可走 idx_items_title_key 索引）。
-      // canonical_id 的跨措辞聚类交给下面的 JS TitleDeduper（它已接收 canonicalId），
-      // 不要放进 PARTITION BY —— 表达式分组会让索引失效，全表排序会阻塞事件循环。
-      where.push(
-        `(title_key IS NULL OR title_key = '' OR LENGTH(CAST(title_key AS BLOB)) < 6 OR id IN (
-           SELECT rid FROM (
-             SELECT id AS rid, ROW_NUMBER() OVER (PARTITION BY title_key, ${groupKey} ORDER BY score DESC, id ASC) AS rn
-               FROM items WHERE ${innerClause}${keyOk}
-           ) WHERE rn = 1))`,
-      );
-      // 子查询复用上面同一批过滤条件，参数按 SQL 文本顺序再排一遍
-      params.push(...params.slice());
+      // 代表集只依赖「过滤条件 + 数据版本」，与 limit/offset/sort 无关。
+      // 同一 revision 内重复请求直接复用临时表：省掉每次重建 1.4-1.7 万行的那 90-120ms。
+      // 用 dbRevision 当失效依据（任何主库写入都会让它变），外加连接代数（重开连接时临时表已经没了）。
+      const signature = `${dbRevision()}|${groupKey}|${innerClause}|${params.join("\u0001")}`;
+      if (repsSignature !== signature) {
+        const writesBefore = totalChanges();
+        run("DROP TABLE IF EXISTS temp.radar_list_reps");
+        run("CREATE TEMP TABLE radar_list_reps(id INTEGER PRIMARY KEY)");
+        run(
+          `INSERT INTO radar_list_reps(id)
+             SELECT id FROM (
+               SELECT id, CASE WHEN ${keyOk} THEN 1 ELSE 0 END AS keyed,
+                      ROW_NUMBER() OVER (PARTITION BY title_key, ${groupKey} ORDER BY score DESC, id ASC) AS rn
+                 FROM items WHERE ${innerClause}1 = 1
+             ) WHERE keyed = 0 OR rn = 1`,
+          ...params,
+        );
+        excludeWritesFromRevision(totalChanges() - writesBefore);
+        repsSignature = signature;
+      }
     }
-    const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
+    // 外查询只写 `id IN (...)` 时，最左前缀 `status` 没有等值条件 —— 部分索引
+    // `idx_items_active_time(status, COALESCE(published_at, first_seen_at) DESC) WHERE deleted_at IS NULL`
+    // 用不上，规划器只能把 1.4 万行全取出来算表达式再全排序（实测 47ms，带 `USE TEMP B-TREE FOR ORDER BY`）。
+    // 代表集本来就是这个子集，所以补上同样的两个谓词**语义完全等价**，规划器改成顺着索引扫到 LIMIT 就停
+    // （实测 0.8ms，无临时 B 树）。
+    // 只在「内层确实是 active + 未软删」时补：status=all / 管理员的待复核视图里代表集含非 active 行，
+    // 那时补上会把它们错杀。
+    const clause = feedOuterWhere(where, merge);
+    const listParams: SqlValue[] = merge ? [] : params;
     const order = SORTS[effectiveSort] ?? SORTS.newest;
-    const rawTotal = get<{ n: number }>(`SELECT COUNT(*) AS n FROM items ${clause}`, ...params)?.n ?? 0;
+    const rawTotal = merge
+      ? get<{ n: number }>("SELECT COUNT(*) AS n FROM radar_list_reps")?.n ?? 0
+      : get<{ n: number }>(`SELECT COUNT(*) AS n FROM items ${clause}`, ...listParams)?.n ?? 0;
 
     if (!merge) {
       const rows = all<ItemRow>(
-        `SELECT ${LIST_COLUMNS} FROM items ${clause} ORDER BY ${order} LIMIT ? OFFSET ?`,
+        `SELECT ${FEED_COLUMNS} FROM items ${clause} ORDER BY ${order} LIMIT ? OFFSET ?`,
         ...params,
         limit,
         offset,
       );
+      if (timing) timing.sqlMs = performance.now() - timing.start;
       const ordered = personal ? reorderByPreference(rows, personal, (row) => row) : rows;
-      return c.json({
+      if (timing) timing.dedupeMs = performance.now() - timing.start - timing.sqlMs;
+      const payload = {
         total: rawTotal,
         limit,
         offset,
@@ -1412,15 +1785,21 @@ const keyOk = "LENGTH(CAST(title_key AS BLOB)) >= 6";
           }),
           scope.userId,
         ),
-      });
+      };
+      if (timing) {
+        timing.mapMs = performance.now() - timing.start - timing.sqlMs - timing.dedupeMs;
+        timing.rows = payload.items.length;
+      }
+      return feedJson(c, timing, payload);
     }
 
 const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     const candidates = all<ItemRow>(
-      `SELECT ${LIST_COLUMNS} FROM items ${clause} ORDER BY ${order} LIMIT ?`,
-      ...params,
+      `SELECT ${FEED_COLUMNS} FROM items ${clause} ORDER BY ${order} LIMIT ?`,
+      ...listParams,
       fetchLimit,
     );
+    if (timing) timing.sqlMs = performance.now() - timing.start;
 
     // 折叠列表与计算「N 个来源」共用同一个分组聚类：徽标数字一定等于展开条数 + 1
     const clusterOf = createClusterScope();
@@ -1435,6 +1814,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
       seenClusters.add(key);
       representatives.push({ row: r, dupCount: idx.sizeOf(root) });
     }
+    if (timing) timing.dedupeMs = performance.now() - timing.start - timing.sqlMs;
 
     const extraMerged = candidates.length - representatives.length;
     const total = Math.max(representatives.length, rawTotal - extraMerged);
@@ -1442,7 +1822,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     // 重排只作用于这一页最终结果（≤ limit），不参与 SQL 召回，也不改 total 与分页语义
     const orderedPage = personal ? reorderByPreference(page, personal, (entry) => entry.row) : page;
 
-    return c.json({
+    const payload = {
       total,
       limit,
       offset,
@@ -1456,7 +1836,12 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
         }),
         scope.userId,
       ),
-    });
+    };
+    if (timing) {
+      timing.mapMs = performance.now() - timing.start - timing.sqlMs - timing.dedupeMs;
+      timing.rows = payload.items.length;
+    }
+    return feedJson(c, timing, payload);
   });
 
   /** 展开「同一福利/事件的其它来源报道」（精确 title_key + 同事件实体聚类双路召回） */

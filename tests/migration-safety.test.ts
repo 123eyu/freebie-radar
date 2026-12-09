@@ -475,7 +475,16 @@ test("R3-P1-1：uv=45 且 items 缺 deleted_at 的库，启动两次都能自愈
   const scratch = useFileDb("r3-p1-1-deleted-at");
   try {
     db.migrate();
+    // 把一个「已经是 v47+」的库降级成 uv=45 且缺 deleted_at 的形态。
+    // v48 的部分索引全部建立在 deleted_at 上，列被 DROP 时 SQLite 会连带报错
+    // （error in index … after drop column），所以要先拆索引 —— 真正的 uv=45 库本来就没有这些索引。
     db.run("DROP INDEX IF EXISTS idx_items_deleted");
+    db.run("DROP INDEX IF EXISTS idx_items_active_time");
+    db.run("DROP INDEX IF EXISTS idx_items_active_score");
+    db.run("DROP INDEX IF EXISTS idx_items_active_category");
+    db.run("DROP INDEX IF EXISTS idx_items_active_group_time");
+    db.run("DROP INDEX IF EXISTS idx_items_live_id");
+    db.run("DROP INDEX IF EXISTS idx_items_title_bucket");
     db.run("ALTER TABLE items DROP COLUMN deleted_at");
     db.run("PRAGMA user_version = 45");
     assert.ok(!columnsOf("items").includes("deleted_at"), "前置条件：items.deleted_at 缺失");
@@ -802,10 +811,12 @@ test("P1-新-3：双进程首启不再撞 database is locked（busy_timeout 先�
   // 单连接用例测不出来（单进程顺序执行本来就不冲突）。用源码顺序钉住它。
   const { readFileSync } = await import("node:fs");
   const source = readFileSync(new URL("../src/server/db.ts", import.meta.url), "utf8");
-  const busyAt = source.indexOf('PRAGMA busy_timeout = 20000');
+  // 迁移期的长超时必须还在（值本身由 db.BOOT_BUSY_TIMEOUT_MS 定义，见下面的断言）
+  const busyAt = source.indexOf("PRAGMA busy_timeout = ${BOOT_BUSY_TIMEOUT_MS}");
   const walAt = source.indexOf('PRAGMA journal_mode = WAL');
   assert.ok(busyAt > 0 && walAt > 0, "getDb() 必须同时设置 busy_timeout 与 journal_mode");
   assert.ok(busyAt < walAt, "PRAGMA busy_timeout 必须先于 PRAGMA journal_mode = WAL（审查 P1-新-3）");
+  assert.equal(db.BOOT_BUSY_TIMEOUT_MS, 20_000, "迁移期超时保持 20 秒（双进程首启要能等）");
 });
 
 /* ================================================================== *

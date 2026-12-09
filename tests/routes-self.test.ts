@@ -32,6 +32,7 @@ async function runScenario(scenario: string): Promise<number> {
   const db = await import("../src/server/db.ts");
   const { registerApi } = await import("../src/server/routes.ts");
   const { ensureSources } = await import("../src/server/collectors/index.ts");
+  const { rebuildRegexBlocked } = await import("../src/server/enrich/blocked-store.ts");
   const { runCleanup, getRetention } = await import("../src/server/retention.ts");
   const { config, adminLocked } = await import("../src/server/config.ts");
   const { getAccessControl } = await import("../src/server/access.ts");
@@ -541,6 +542,9 @@ async function runScenario(scenario: string): Promise<number> {
     );
     seed(410, "software", "active", { publishedAt: stamp });
     db.run("UPDATE items SET title = ? WHERE id = 410", "屏蔽词样本 免费授权");
+    // v50 起关键词命中和正则一样是**写入时落库**的：直接用 SQL 塞规则/条目绕过了写入路径，
+    // 等价于管理端「保存规则」后触发的那次重建。真实流程里这一步由接口自己做。
+    await rebuildRegexBlocked();
     seed(411, "software", "active", { publishedAt: stamp });
     db.run(
       "INSERT INTO digests(date, item_ids, payload, created_at) VALUES(?,?,?,?)",
@@ -561,6 +565,8 @@ async function runScenario(scenario: string): Promise<number> {
     const beforeBlocked = (await (await app.request("/api/stats")).json()) as { totals: { last24h: number } };
     seed(412, "software", "active", { publishedAt: stamp });
     db.run("UPDATE items SET title = ? WHERE id = 412", "屏蔽词样本 又一条");
+    // 同上：真实流程里新条目由采集写入路径判定，这里直接用 SQL 塞，得手动补一次重建
+    await rebuildRegexBlocked();
     const afterBlocked = (await (await app.request("/api/stats")).json()) as { totals: { last24h: number } };
     check(
       "复验5c 仅被屏蔽的当日条目不得抬高游客 last24h",
