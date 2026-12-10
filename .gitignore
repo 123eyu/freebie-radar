@@ -36,3 +36,6 @@ app/.idea/
 app/android/.gradle/
 app/android/local.properties
 app/android/key.properties
+
+# release 签名材料放在仓库根下的 .app-keys/（radar-release.jks + credentials.txt），绝不入库
+/.app-keys/
