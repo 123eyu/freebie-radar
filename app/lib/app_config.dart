@@ -2,12 +2,11 @@
 class AppConfig {
   /// 接口地址的编译期默认值。
   ///
-  /// 10.0.2.2 是 Android 模拟器访问宿主机 127.0.0.1 的固定别名，
-  /// 真机调试时用 `--dart-define=RADAR_BASE_URL=http://<内网IP>:8788` 覆盖，
-  /// 也可以在 App 内右上角随时改。
+  /// 默认指向线上站点；本地调试用 `--dart-define=RADAR_BASE_URL=http://10.0.2.2:8788`（模拟器）
+  /// 或 http://<内网IP>:8788（真机）覆盖，也可在 App 内右上角改。
   static const String defaultBaseUrl = String.fromEnvironment(
     'RADAR_BASE_URL',
-    defaultValue: 'http://10.0.2.2:8788',
+    defaultValue: 'https://radar.zichuanlan.top',
   );
 
   /// 去掉首尾空白与尾部斜杠，避免拼出 `http://host//api/items`。
