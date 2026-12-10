@@ -46,3 +46,6 @@ app.*.map.json
 
 # Widget Preview related
 .widget_preview/
+
+# Gradle 的 android 根工程构建输出（子工程输出已统一指到 app/build）
+/android/build/
