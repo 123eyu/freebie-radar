@@ -67,7 +67,7 @@ void main() {
     final api = FakeRadarApi(items: [fakeItem()]);
     await pumpApp(tester, api);
 
-    await tester.tap(find.widgetWithText(ChoiceChip, '重要新闻'));
+    await tester.tap(find.text('重要新闻'));
     await tester.pumpAndSettle();
 
     expect(api.itemQueries.last.preset, 'news');

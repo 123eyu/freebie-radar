@@ -238,7 +238,7 @@ class LoginGate extends StatelessWidget {
               const SizedBox(height: 12),
               Text(
                 state.baseUrl,
-                style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+                style: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.onSurfaceVariant),
               ),
             ],
           ),

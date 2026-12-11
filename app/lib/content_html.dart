@@ -529,7 +529,7 @@ class _RichContentViewState extends State<RichContentView> {
         final url = block.imageUrl;
         if (url == null) return null;
         return ClipRRect(
-          borderRadius: BorderRadius.circular(10),
+          borderRadius: BorderRadius.circular(8),
           child: Image.network(
             url,
             fit: BoxFit.cover,

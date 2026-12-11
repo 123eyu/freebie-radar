@@ -4,16 +4,18 @@ import 'package:material_ui/material_ui.dart';
 import '../api.dart';
 import '../app_state.dart';
 import '../content_html.dart';
+import '../design/tokens.dart';
 import '../feedback.dart';
 import '../format.dart';
 import '../models.dart';
 import '../widgets/item_tile.dart';
 import 'login_page.dart';
+
 /// 详情页对列表的回写：状态变了就立刻同步回列表，不靠返回时传值
 /// （返回键是系统行为，拿不到结果就容易丢）。
 typedef ItemChanged = void Function(RadarItem item, {bool removed});
 
-/// 条目详情：标题、来源、时间、分类、标签、封面、正文、原文链接，
+/// 条目详情：标题、事实卡、正文、兑换码、AI 判定理由，
 /// 以及收藏 / 已读 / 关闭三个个人状态动作。
 ///
 /// 正文用 [RichContentView] 渲染：不塞 WebView，外来 HTML 只按白名单取样式。
@@ -41,6 +43,7 @@ class _ItemDetailPageState extends State<ItemDetailPage> {
   bool _loading = true;
   String? _detailError;
   bool _busy = false;
+  bool _aiExpanded = false;
 
   @override
   void initState() {
@@ -168,17 +171,24 @@ class _ItemDetailPageState extends State<ItemDetailPage> {
     }
   }
 
+  Future<void> _openLinkFromBody(String url) async {
+    final ok = await (widget.onOpenUrl ?? openExternalUrl)(url);
+    if (!ok && mounted) showMessage(context, '没有应用能打开这个链接：\n$url');
+  }
+
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
+    final colors = AppColors.of(context);
     final state = AppScope.of(context);
     final taxonomy = state.taxonomy;
     final read = state.isRead(_item);
     final categoryLabel = taxonomy?.labelOfCategory(_item.category) ?? (_item.category ?? '');
+    final facts = _factCells(taxonomy);
 
     return Scaffold(
+      backgroundColor: colors.surface,
       appBar: AppBar(
-        title: Text(_item.sourceId, style: theme.textTheme.titleSmall),
+        title: Text(_item.sourceId),
         actions: [
           IconButton(
             tooltip: '重新载入详情',
@@ -188,182 +198,305 @@ class _ItemDetailPageState extends State<ItemDetailPage> {
         ],
       ),
       body: ListView(
-        padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
+        padding: const EdgeInsets.fromLTRB(AppSpace.lg, 0, AppSpace.lg, AppSpace.xl),
         children: [
-          if (_loading) const LinearProgressIndicator(minHeight: 2),
-          if (_detailError != null) _errorCard(theme, _detailError!),
+          if (_loading) Padding(
+            padding: const EdgeInsets.only(bottom: AppSpace.md),
+            child: LinearProgressIndicator(minHeight: 2, color: colors.accent),
+          ),
+          if (_detailError != null) _errorCard(colors, _detailError!),
+          Text(_item.title, maxLines: 4, overflow: TextOverflow.ellipsis, style: AppType.itemTitle.copyWith(color: colors.ink950)),
+          const SizedBox(height: AppSpace.sm),
+          _metaLine(colors, categoryLabel, read),
+          if (facts.isNotEmpty) ...[
+            const SizedBox(height: AppSpace.md),
+            _factsCard(colors, facts),
+          ],
           if (_item.imageUrl != null) ...[
+            const SizedBox(height: AppSpace.lg),
             ClipRRect(
-              borderRadius: BorderRadius.circular(12),
+              borderRadius: AppRadius.mdAll,
               child: Image.network(
                 _item.imageUrl!,
-                height: 180,
                 width: double.infinity,
+                height: 200,
+                // 竖版活动图用 topCenter 裁：从顶部开始才看得到标题，不是中间那块。
+                alignment: Alignment.topCenter,
                 fit: BoxFit.cover,
                 errorBuilder: (_, _, _) => const SizedBox.shrink(),
               ),
             ),
-            const SizedBox(height: 16),
           ],
-          Text(
-            _item.title,
-            style: theme.textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w600, height: 1.3),
-          ),
-          const SizedBox(height: 12),
-          _meta(theme, categoryLabel, read, taxonomy),
           if (_item.tags.isNotEmpty) ...[
-            const SizedBox(height: 12),
-            Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              children: [
-                for (final tag in _item.tags)
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                    decoration: BoxDecoration(
-                      color: theme.colorScheme.surfaceContainerHighest,
-                      borderRadius: BorderRadius.circular(6),
-                    ),
-                    child: Text('#$tag', style: theme.textTheme.labelSmall),
-                  ),
-              ],
-            ),
+            const SizedBox(height: AppSpace.lg),
+            _tags(colors),
           ],
           if (_item.codes.isNotEmpty) ...[
-            const SizedBox(height: 16),
-            _sectionTitle(theme, '兑换码（点击复制）'),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                for (final code in _item.codes)
-                  InkWell(
-                    borderRadius: BorderRadius.circular(8),
-                    onTap: () async {
-                      await Clipboard.setData(ClipboardData(text: code));
-                      if (context.mounted) showMessage(context, '已复制：$code');
-                    },
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                      decoration: BoxDecoration(
-                        color: theme.colorScheme.primaryContainer,
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: SelectableText(
-                        code,
-                        style: theme.textTheme.bodyMedium?.copyWith(
-                          fontFamily: 'monospace',
-                          color: theme.colorScheme.onPrimaryContainer,
-                        ),
-                      ),
-                    ),
-                  ),
-              ],
-            ),
+            const SizedBox(height: AppSpace.lg),
+            _codes(colors),
           ],
-          const SizedBox(height: 20),
-          _sectionTitle(theme, '摘要'),
+          const SizedBox(height: AppSpace.xl),
           RichContentView(
             _item.summary,
-            baseStyle: theme.textTheme.bodyMedium?.copyWith(height: 1.6, color: theme.colorScheme.onSurface),
+            baseStyle: AppType.readBody.copyWith(color: colors.ink600),
             onLinkTap: _openLinkFromBody,
           ),
           if (_item.content != null && _item.content != _item.summary) ...[
-            const SizedBox(height: 20),
-            _sectionTitle(theme, '正文快照'),
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: theme.colorScheme.surfaceContainerHighest,
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: RichContentView(
-                _item.content,
-                baseStyle: theme.textTheme.bodyMedium?.copyWith(height: 1.6),
-                onLinkTap: _openLinkFromBody,
-              ),
+            const SizedBox(height: AppSpace.xl),
+            _sectionLabel(colors, '正文快照'),
+            RichContentView(
+              _item.content,
+              baseStyle: AppType.readBody.copyWith(color: colors.ink600),
+              onLinkTap: _openLinkFromBody,
             ),
           ],
           if (_item.aiReason != null) ...[
-            const SizedBox(height: 20),
-            _sectionTitle(theme, 'AI 判定理由'),
-            Text(
-              _item.aiReason!,
-              style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
-            ),
+            const SizedBox(height: AppSpace.lg),
+            _aiPanel(colors, _item.aiReason!),
           ],
           if (_item.url != null) ...[
-            const SizedBox(height: 20),
-            _sectionTitle(theme, '原文链接'),
+            const SizedBox(height: AppSpace.xl),
+            _sectionLabel(colors, '原文链接'),
             InkWell(
               onTap: _openOriginal,
-              child: Text(
-                _item.url!,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.primary,
-                  decoration: TextDecoration.underline,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: AppSpace.xs),
+                child: Text(
+                  _item.url!,
+                  style: AppType.body.copyWith(color: colors.accent),
                 ),
               ),
             ),
           ],
         ],
       ),
-      bottomNavigationBar: _actionBar(theme, read),
+      bottomNavigationBar: _actionBar(colors, read),
     );
   }
 
-  Widget _meta(ThemeData theme, String categoryLabel, bool read, Taxonomy? taxonomy) {
+  /// 分类 / 形态 / 时间 + 个人状态，一行元信息（时间不再占事实卡的位置）。
+  Widget _metaLine(AppColors colors, String categoryLabel, bool read) {
     final parts = <String>[
       if (categoryLabel.isNotEmpty) categoryLabel,
       if (_item.kind != null) kindLabel(_item.kind!),
-      // 获取方式也用 taxonomy 的中文名：直接显示 `free` 这种 key 用户看不懂。
-      if (_item.obtain != null)
-        '获取：${taxonomy?.labelOfObtain(_item.obtain) ?? _item.obtain}',
       formatDateTime(_item.displayTime ?? DateTime.now()),
-      if (_item.expiresAt != null) '截止 ${formatDate(_item.expiresAt!)}',
-      if (_item.score != null) '评分 ${_item.score}',
       if (read) '已读',
       if (_item.isHidden) '已关闭',
     ];
+    // 每段都是独立 Text：状态词（已读 / 已关闭）要能被单独读到，
+    // 拼成一整串之后「已读」就只剩语义、没有独立的文字节点了。
     return Wrap(
-      spacing: 12,
-      runSpacing: 6,
+      spacing: AppSpace.sm,
+      runSpacing: AppSpace.xs,
+      crossAxisAlignment: WrapCrossAlignment.center,
       children: [
-        for (final part in parts)
-          Text(part, style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
+        for (var index = 0; index < parts.length; index += 1) ...[
+          if (index > 0) Text('·', style: AppType.meta.copyWith(color: colors.ink300)),
+          Text(parts[index], style: AppType.meta.copyWith(color: colors.ink400, fontFeatures: AppType.tabular)),
+        ],
       ],
     );
   }
 
-  Widget _sectionTitle(ThemeData theme, String text) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: Text(text, style: theme.textTheme.labelLarge?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
+  /// 事实卡：获取方式 / 价值 / 评分 / 截止时间，有哪个显示哪个。
+  List<(String, String)> _factCells(Taxonomy? taxonomy) {
+    final price = _item.price;
+    return [
+      if (_item.obtain != null) ('获取方式', taxonomy?.labelOfObtain(_item.obtain) ?? _item.obtain!),
+      if (_item.isFree)
+        ('价值', '免费')
+      else if (price != null && price > 0)
+        ('价格', formatPrice(price)),
+      if (_item.score != null) ('评分', '${_item.score}'),
+      if (_item.expiresAt != null) ('截止时间', formatDate(_item.expiresAt!)),
+    ];
+  }
+
+  Widget _factsCard(AppColors colors, List<(String, String)> cells) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(AppSpace.lg),
+      decoration: BoxDecoration(color: colors.canvas, borderRadius: AppRadius.lgAll),
+      // 3 格以上等分（横平竖直好扫），只剩 2 格时按内容宽度排：
+      // 两格各占半屏会在中间留一大块空洞，看着像没加载完。
+      child: cells.length >= 3 ? _factGrid(colors, cells) : _factFlow(colors, cells),
     );
   }
 
-  Widget _errorCard(ThemeData theme, String message) {
+  /// 等分三列，超过 3 格换行。
+  Widget _factGrid(AppColors colors, List<(String, String)> cells) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final gap = AppSpace.xl.toDouble();
+        final cellWidth = (constraints.maxWidth - gap * 2) / 3;
+        return Wrap(
+          spacing: gap,
+          runSpacing: AppSpace.lg,
+          children: [
+            for (final cell in cells) SizedBox(width: cellWidth, child: _factCell(colors, cell)),
+          ],
+        );
+      },
+    );
+  }
+
+  /// 少于 3 格：每格按内容宽度排，最小 96 宽，列间距 24。
+  Widget _factFlow(AppColors colors, List<(String, String)> cells) {
+    return Wrap(
+      spacing: AppSpace.xl,
+      runSpacing: AppSpace.md,
+      children: [
+        for (final cell in cells)
+          ConstrainedBox(
+            constraints: const BoxConstraints(minWidth: 96),
+            child: _factCell(colors, cell),
+          ),
+      ],
+    );
+  }
+
+  Widget _factCell(AppColors colors, (String, String) cell) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(cell.$1, style: AppType.micro.copyWith(color: colors.ink400)),
+        const SizedBox(height: 2),
+        Text(
+          cell.$2,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: AppType.rowLabel.copyWith(
+            fontWeight: FontWeight.w600,
+            color: colors.ink950,
+            fontFeatures: AppType.tabular,
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 标签不再套灰药丸，一行靛蓝文字；超过 6 个只显示前 6 个 + 余量。
+  Widget _tags(AppColors colors) {
+    const maxShown = 6;
+    final shown = _item.tags.take(maxShown).toList(growable: false);
+    final rest = _item.tags.length - shown.length;
+    return Wrap(
+      spacing: AppSpace.md,
+      runSpacing: AppSpace.xs,
+      children: [
+        for (final tag in shown)
+          Text('#$tag', style: AppType.meta.copyWith(color: colors.accent, fontWeight: FontWeight.w500)),
+        if (rest > 0) Text('+$rest', style: AppType.meta.copyWith(color: colors.ink400)),
+      ],
+    );
+  }
+
+  Widget _codes(AppColors colors) {
     return Container(
-      margin: const EdgeInsets.only(bottom: 16),
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: theme.colorScheme.errorContainer,
-        borderRadius: BorderRadius.circular(10),
-      ),
+      width: double.infinity,
+      padding: const EdgeInsets.all(AppSpace.lg),
+      decoration: BoxDecoration(color: colors.codeSoft, borderRadius: AppRadius.lgAll),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text('详情没取到，下面是原文：', style: theme.textTheme.bodySmall),
-          const SizedBox(height: 6),
-          SelectableText(
-            message,
-            style: theme.textTheme.bodySmall?.copyWith(
-              fontFamily: 'monospace',
-              color: theme.colorScheme.onErrorContainer,
+          for (var index = 0; index < _item.codes.length; index += 1) ...[
+            if (index > 0) const SizedBox(height: AppSpace.sm),
+            Row(
+              children: [
+                Expanded(
+                  child: SelectableText(
+                    _item.codes[index],
+                    style: AppType.rowLabel.copyWith(
+                      fontFamily: 'monospace',
+                      color: colors.code,
+                      fontFeatures: AppType.tabular,
+                    ),
+                  ),
+                ),
+                TextButton(
+                  onPressed: () async {
+                    await Clipboard.setData(ClipboardData(text: _item.codes[index]));
+                    if (mounted) showMessage(context, '已复制：${_item.codes[index]}');
+                  },
+                  child: const Text('复制'),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  /// AI 判定：默认收起，展开才显示理由（本地状态，不写回 AppState）。
+  ///
+  /// 判定的结论（保留 / 剔除）在 App 侧没有字段可读——`RadarItem` 只解析了
+  /// `ai.reason`。要显示结论得改 `models.dart`，属于业务数据边界，本次不动。
+  Widget _aiPanel(AppColors colors, String reason) {
+    return Container(
+      decoration: BoxDecoration(
+        color: colors.canvas,
+        borderRadius: AppRadius.lgAll,
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          InkWell(
+            onTap: () => setState(() => _aiExpanded = !_aiExpanded),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: AppSpace.lg, vertical: AppSpace.md),
+              child: Row(
+                children: [
+                  Text('AI 判定', style: AppType.bodyStrong.copyWith(color: colors.ink950)),
+                  const Spacer(),
+                  Text(
+                    _aiExpanded ? '收起' : '判定理由',
+                    style: AppType.meta.copyWith(color: colors.ink500),
+                  ),
+                  const SizedBox(width: AppSpace.xs),
+                  Icon(
+                    _aiExpanded ? Icons.expand_less : Icons.expand_more,
+                    size: 18,
+                    color: colors.ink400,
+                  ),
+                ],
+              ),
             ),
           ),
-          const SizedBox(height: 8),
+          if (_aiExpanded)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(AppSpace.lg, 0, AppSpace.lg, AppSpace.lg),
+              child: Text(reason, style: AppType.meta.copyWith(color: colors.ink500)),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _sectionLabel(AppColors colors, String text) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: AppSpace.sm),
+      child: Text(text, style: AppType.micro.copyWith(color: colors.ink400, letterSpacing: 0.4)),
+    );
+  }
+
+  Widget _errorCard(AppColors colors, String message) {
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(top: AppSpace.md, bottom: AppSpace.md),
+      padding: const EdgeInsets.all(AppSpace.md),
+      decoration: BoxDecoration(color: colors.canvas, borderRadius: AppRadius.lgAll),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('详情没取到，下面是原文：', style: AppType.body.copyWith(color: colors.ink950)),
+          const SizedBox(height: AppSpace.xs),
+          SelectableText(
+            message,
+            style: AppType.meta.copyWith(fontFamily: 'monospace', color: colors.alert),
+          ),
           Align(
             alignment: Alignment.centerRight,
             child: TextButton(onPressed: _loadDetail, child: const Text('重试')),
@@ -373,74 +506,81 @@ class _ItemDetailPageState extends State<ItemDetailPage> {
     );
   }
 
-  Future<void> _openLinkFromBody(String url) async {
-    final ok = await (widget.onOpenUrl ?? openExternalUrl)(url);
-    if (!ok && mounted) showMessage(context, '没有应用能打开这个链接：\n$url');
-  }
-
-  Widget _actionBar(ThemeData theme, bool read) {
-    return SafeArea(
-      top: false,
-      child: Container(
-        padding: const EdgeInsets.fromLTRB(8, 6, 12, 6),
-        decoration: BoxDecoration(
-          border: Border(top: BorderSide(color: theme.colorScheme.outlineVariant, width: 0.6)),
-        ),
-        child: Row(
-          children: [
-            _actionButton(
-              theme,
-              icon: _item.starred ? Icons.star : Icons.star_border,
-              label: _item.starred ? '取消收藏' : '收藏',
-              highlighted: _item.starred,
-              onTap: _busy ? null : _toggleStar,
-            ),
-            _actionButton(
-              theme,
-              icon: read ? Icons.mark_email_read : Icons.mark_email_unread_outlined,
-              label: read ? '标记未读' : '标记已读',
-              highlighted: read,
-              onTap: _busy ? null : _toggleRead,
-            ),
-            _actionButton(
-              theme,
-              icon: Icons.visibility_off_outlined,
-              label: '关闭',
-              onTap: _busy ? null : _close,
-            ),
-            const SizedBox(width: 4),
-            Expanded(
-              child: FilledButton.icon(
-                onPressed: _busy ? null : _openOriginal,
-                icon: const Icon(Icons.open_in_new, size: 18),
-                label: const Text('打开原文'),
+  Widget _actionBar(AppColors colors, bool read) {
+    return Container(
+      decoration: BoxDecoration(
+        color: colors.surface,
+        border: Border(top: BorderSide(color: colors.line)),
+      ),
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(AppSpace.sm, AppSpace.sm, AppSpace.lg, AppSpace.sm),
+          child: Row(
+            children: [
+              _actionButton(
+                colors,
+                icon: _item.starred ? Icons.star : Icons.star_border,
+                label: _item.starred ? '取消收藏' : '收藏',
+                highlighted: _item.starred,
+                onTap: _busy ? null : _toggleStar,
               ),
-            ),
-          ],
+              _actionButton(
+                colors,
+                icon: read ? Icons.mark_email_read : Icons.mark_email_unread_outlined,
+                label: read ? '标记未读' : '标记已读',
+                highlighted: read,
+                onTap: _busy ? null : _toggleRead,
+              ),
+              _actionButton(
+                colors,
+                icon: Icons.visibility_off_outlined,
+                label: '关闭',
+                onTap: _busy ? null : _close,
+              ),
+              const SizedBox(width: AppSpace.sm),
+              Expanded(
+                child: SizedBox(
+                  height: 48,
+                  child: FilledButton.icon(
+                    onPressed: _busy ? null : _openOriginal,
+                    icon: const Icon(Icons.open_in_new, size: 18),
+                    label: const Text('打开原文'),
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
   }
 
+  /// 竖排小动作：宽 56、热区 48 高，图标 22 + 11 号标签。
   Widget _actionButton(
-    ThemeData theme, {
+    AppColors colors, {
     required IconData icon,
     required String label,
     required VoidCallback? onTap,
     bool highlighted = false,
   }) {
-    final color = highlighted ? theme.colorScheme.primary : theme.colorScheme.onSurfaceVariant;
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(10),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+    final color = onTap == null
+        ? colors.ink300
+        : highlighted
+            ? colors.accent
+            : colors.ink500;
+    return SizedBox(
+      width: 56,
+      height: 48,
+      child: InkResponse(
+        onTap: onTap,
+        radius: 24,
         child: Column(
-          mainAxisSize: MainAxisSize.min,
+          mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Icon(icon, size: 20, color: color),
+            Icon(icon, size: 22, color: color),
             const SizedBox(height: 2),
-            Text(label, style: theme.textTheme.labelSmall?.copyWith(color: color)),
+            Text(label, style: AppType.micro.copyWith(color: color)),
           ],
         ),
       ),

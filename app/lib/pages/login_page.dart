@@ -6,6 +6,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../api.dart';
 import '../app_state.dart';
 import '../auth_links.dart';
+import '../design/tokens.dart';
 
 /// 登录页：LINUX DO / GitHub 两个第三方入口 + 本站账号密码。
 ///
@@ -236,7 +237,7 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
           const SizedBox(height: 6),
           Text(
             '收藏、已读、关闭都会记在账号上；不登录也能浏览，已读只存在这台设备里。',
-            style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+            style: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.onSurfaceVariant),
           ),
           const SizedBox(height: 22),
           if (!enabled)
@@ -285,7 +286,7 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
                 padding: const EdgeInsets.only(bottom: 16),
                 child: Text(
                   '这个站点没有开启第三方登录，请用账号密码登录。',
-                  style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+                  style: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.onSurfaceVariant),
                 ),
               ),
             TextField(
@@ -326,7 +327,7 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
                     Expanded(
                       child: Text(
                         '正在等浏览器里完成 ${_providers[_awaiting]} 授权…\n授权完会自动回到 App。',
-                        style: theme.textTheme.bodySmall,
+                        style: theme.textTheme.bodyMedium,
                       ),
                     ),
                     TextButton(onPressed: _cancelPending, child: const Text('取消')),
@@ -344,11 +345,11 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
               padding: const EdgeInsets.all(12),
               decoration: BoxDecoration(
                 color: theme.colorScheme.surfaceContainerHighest,
-                borderRadius: BorderRadius.circular(10),
+                borderRadius: AppRadius.lgAll,
               ),
               child: SelectableText(
                 _error!,
-                style: theme.textTheme.bodySmall,
+                style: theme.textTheme.bodyMedium,
               ),
             ),
           ],
