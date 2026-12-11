@@ -40,6 +40,9 @@ dependencies:
   url_launcher: ^6.3.3
   shared_preferences_android: 2.4.28
   path_provider_android: 2.2.23
+  # PKCE：第三方登录要用 sha256 算 challenge。纯 Dart 实现，没有原生构建，
+  # 本来就是 flutter_secure_storage 的传递依赖（锁文件里 3.0.8），这里升级成直接依赖。
+  crypto: ^3.0.8
 
 dev_dependencies:
   flutter_test:

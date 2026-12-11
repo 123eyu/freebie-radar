@@ -7,6 +7,7 @@ import 'package:radar/feed_query.dart';
 import 'package:radar/models.dart';
 import 'support/fake_api.dart';
 
+import 'package:radar/auth_links.dart';
 void main() {
   test('换接口地址：换一套 API 与会话，旧站点的会话/游客已读不跟过去', () async {
     final store = MemoryKeyValueStore();
@@ -77,6 +78,37 @@ void main() {
     await state.login('lan', 'secret');
     expect(state.loginRequired, isFalse);
   });
+
+  test('第三方登录：verifier 落盘并随兑换发出去；用过一次就报凭据丢失（PKCE 防重放）', () async {
+    final api = FakeRadarApi();
+    final verifiers = MemoryPkceVerifierStore();
+    final state = AppState(
+      prefs: LocalPrefs(MemoryKeyValueStore()),
+      baseUrl: 'http://radar.test',
+      apiFactory: (_, _) => api,
+      sessionFactory: (_) => MemorySessionCookieStore(),
+      verifierFactory: (_) => verifiers,
+    );
+    await state.start();
+
+    final url = Uri.parse(await state.beginThirdPartyLogin('linuxdo'));
+    expect(url.path, '/api/auth/linuxdo/login');
+    expect(url.queryParameters['app'], '1');
+    expect(url.queryParameters['challenge'], hasLength(43));
+
+    final user = await state.completeThirdPartyLogin('one-time');
+    expect(user.username, 'oauth-user');
+    expect(state.isLoggedIn, isTrue);
+    expect(api.exchangedCodes, ['one-time']);
+    expect(api.exchangedVerifiers.single, hasLength(43));
+
+    // 同一条 deep link 再来一次：本地 verifier 已经用掉，兑换请求根本不该发出去
+    await expectLater(
+      state.completeThirdPartyLogin('one-time'),
+      throwsA(isA<ApiFailure>().having((error) => error.message, 'message', contains('PKCE'))),
+    );
+    expect(api.exchangedCodes, ['one-time'], reason: '没有 verifier 就不该打兑换接口');
+  });
 }
 
 /// 让 bootstrap 报「需要登录」的包装：其余接口照旧走 [FakeRadarApi]。
@@ -115,6 +147,10 @@ class _LoginRequiredApi implements RadarApi {
 
   @override
   Future<AppUser> login(String username, String password) => inner.login(username, password);
+
+  @override
+  Future<AppUser> completeThirdPartyLogin(String code, String verifier) =>
+      inner.completeThirdPartyLogin(code, verifier);
 
   @override
   Future<void> logout() => inner.logout();

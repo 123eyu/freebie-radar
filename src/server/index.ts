@@ -19,7 +19,7 @@ import { ensureSources } from "./collectors/index.ts";
 import { releaseFlareSession } from "./flaresolverr.ts";
 import { pushUserDaily, startUserPushScheduler } from "./user-push.ts";
 import { blocklistBackfillNeedsAwait, ensureBlockedItemsBackfill } from "./enrich/blocked-store.ts";
-import { purgeExpiredSessions } from "./auth.ts";
+import { purgeExpiredAppCodes, purgeExpiredSessions } from "./auth.ts";
 import { getBuildInfo } from "./updater.ts";
 import { registerSecurity } from "./security.ts";
 import { reconcileFixedSourceCategories } from "./source-settings.ts";
@@ -179,6 +179,12 @@ if (config.enableScheduler) {
   try {
     const n = purgeExpiredSessions();
     if (n > 0) console.log("[auth] 清理过期会话", n, "条");
+  } catch {
+    /* ignore */
+  }
+  // App 的交接码同样是有寿命的：过期与已核销的一起清掉
+  try {
+    purgeExpiredAppCodes();
   } catch {
     /* ignore */
   }

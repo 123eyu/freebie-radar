@@ -842,6 +842,45 @@ const MIGRATIONS: MigrationEntry[] = [
       CREATE INDEX IF NOT EXISTS idx_blocked_keyword_items_rule ON blocked_keyword_items(rule_id);
     `);
   }),
+  /**
+   * v51：App 端第三方登录的一次性交接码（表 `app_auth_codes`）。
+   *
+   * 为什么需要这张表：App 用系统浏览器做完 OAuth 之后，会话 Cookie 留在浏览器的 Cookie 罐里，
+   * App 自己拿不到；而把**会话 ID** 直接塞进 deep link 又等于「截获一次链接 = 永久登录」。
+   * 折中做法是发一个 2 分钟、只能用一次的 code，App 用它 POST /api/auth/app/exchange 换会话。
+   *
+   * 只存 `code_hash`（sha256）：库被读走也换不出会话；`used_at` 是单次使用的判据，
+   * 核销走一条带 `used_at IS NULL` 条件的 UPDATE，并发重放只有一个能成功。
+   * 新表用 `CREATE TABLE IF NOT EXISTS`，回拨 user_version 重放只会空转。
+   */
+  guarded((conn) => {
+    conn.exec(`
+      CREATE TABLE IF NOT EXISTS app_auth_codes (
+        code_hash  TEXT PRIMARY KEY,
+        user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        used_at    TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_app_auth_codes_expiry ON app_auth_codes(expires_at);
+    `);
+  }),
+  /**
+   * v52：给交接码补 PKCE 绑定（`app_auth_codes.code_challenge`）。
+   *
+   * v51 的交接码只能证明「有人完成了 OAuth」，证明不了「兑换它的就是发起授权的那台 App」：
+   * `radar://` 这个 scheme 谁都能在 Android 上声明，码被别的 App 抢走就能换到 30 天会话。
+   * 所以发起登录时 App 用 `code_verifier` 算出 S256 challenge 塞进 start 请求，
+   * 服务端把 challenge 与码一起存，兑换时必须交回 verifier 且 hash 对得上才核销。
+   *
+   * v51 已经推到 PR head 上（可能有人跑过），按「已发布迁移只追加」的规矩：不改 v51，
+   * 这里补列。没有 challenge 的旧码一律拒绝（它们 2 分钟就过期，不影响任何人）。
+   * `ALTER TABLE ADD COLUMN` 没有 IF NOT EXISTS，所以走列存在性检查，回拨重放也安全。
+   */
+  guarded((conn) => {
+    if (tableColumns(conn, "app_auth_codes").includes("code_challenge")) return;
+    conn.exec("ALTER TABLE app_auth_codes ADD COLUMN code_challenge TEXT");
+  }),
 ];
 /**
  * 迁移链的段数 = 最新 user_version。

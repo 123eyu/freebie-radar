@@ -68,6 +68,19 @@ export function randomToken(bytes = 24): string {
   return randomBytes(bytes).toString("base64url");
 }
 
+/**
+ * 摘要（十六进制）。用于「只存凭据摘要、不存明文」的地方，
+ * 比如 App 的 OAuth 交接码：库被读走也换不出会话。
+ */
+export function sha256Hex(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+/** PKCE 的 S256：`base64url(sha256(verifier))`，与 App 侧算出来的 challenge 逐字节比对 */
+export function sha256Base64Url(value: string): string {
+  return createHash("sha256").update(value).digest("base64url");
+}
+
 const INVITE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 
 /** 邀请码：去掉了 0/O/1/I 这类易混字符，形如 `FR-7K9M-2P4X` */

@@ -67,6 +67,12 @@ abstract class RadarApi {
   /// 账号密码登录。[password] 只在这一次请求里出现，不落盘。
   Future<AppUser> login(String username, String password);
 
+  /// 第三方登录（LINUX DO / GitHub）的最后一步：拿 deep link 里的一次性交接码换会话。
+  ///
+  /// [verifier] 是发起登录时生成的 PKCE verifier：服务端只认「交得出 verifier 且 hash
+  /// 与 challenge 对得上」的调用方，这样 `radar://` 链接被别的 App 抢走也换不出会话。
+  Future<AppUser> completeThirdPartyLogin(String code, String verifier);
+
   Future<void> logout();
 
   /// 写个人状态：收藏 / 已读 / 关闭（hidden）。
@@ -139,6 +145,20 @@ class HttpRadarApi implements RadarApi {
       'POST',
       '/api/auth/password/login',
       body: {'username': username, 'password': password},
+    );
+    final user = decoded['user'];
+    if (user is! Map<String, dynamic>) {
+      throw ApiFailure('登录回包里没有 user\n$_lastUri');
+    }
+    return AppUser.fromJson(user);
+  }
+
+  @override
+  Future<AppUser> completeThirdPartyLogin(String code, String verifier) async {
+    final decoded = await _json(
+      'POST',
+      '/api/auth/app/exchange',
+      body: {'code': code, 'verifier': verifier},
     );
     final user = decoded['user'];
     if (user is! Map<String, dynamic>) {

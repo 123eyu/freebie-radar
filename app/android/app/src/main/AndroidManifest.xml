@@ -27,6 +27,18 @@
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
+            <!-- 第三方登录的回调：系统浏览器里 OAuth 完成后，服务端 302 到这里回 App。
+                 scheme/host/path 必须与 src/server/auth.ts 的 APP_AUTH_REDIRECT
+                 和 lib/auth_links.dart 的三个常量一致。 -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data
+                    android:scheme="radar"
+                    android:host="auth"
+                    android:pathPrefix="/callback"/>
+            </intent-filter>
         </activity>
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->

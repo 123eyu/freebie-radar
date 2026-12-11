@@ -360,6 +360,9 @@ class SiteBootstrap {
     required this.isAdmin,
     required this.user,
     required this.guestHiddenCategories,
+    this.oauthConfigured = false,
+    this.githubConfigured = false,
+    this.minTrustLevel = 0,
   });
 
   final String siteMode;
@@ -370,6 +373,14 @@ class SiteBootstrap {
 
   /// 公开站对未登录访客隐藏的分类（默认 pan/course）。App 不自己猜这个词表。
   final List<String> guestHiddenCategories;
+
+  /// 站点是否配了 LINUX DO / GitHub 的 OAuth 凭证：没配就不显示对应的登录入口，
+  /// 免得用户点进去被重定向到一个只有一行错误提示的网页。
+  final bool oauthConfigured;
+  final bool githubConfigured;
+
+  /// LINUX DO 最低信任等级：只用来把服务端的拒绝翻译成具体文案。
+  final int minTrustLevel;
 
   bool get isPublicSite => siteMode == 'public';
 
@@ -384,6 +395,10 @@ class SiteBootstrap {
       isAdmin: json['isAdmin'] == true,
       user: user is Map<String, dynamic> ? AppUser.fromJson(user) : null,
       guestHiddenCategories: _stringList(json['guestHiddenCategories']),
+      // 老服务端不发这两个字段：缺省不显示第三方入口（宁可不显示，也别给一个走不通的按钮）
+      oauthConfigured: json['oauthConfigured'] == true,
+      githubConfigured: json['githubConfigured'] == true,
+      minTrustLevel: (json['minTrustLevel'] as num?)?.toInt() ?? 0,
     );
   }
 }

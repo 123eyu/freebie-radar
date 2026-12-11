@@ -29,6 +29,10 @@ export class WindowLimiter {
     entry.count += 1;
     return 0;
   }
+  /** 测试用：清零所有计数桶，避免用例之间互相触发限流 */
+  resetForTests(): void {
+    this.entries.clear();
+  }
 }
 
 const limiter = new WindowLimiter();
@@ -45,6 +49,19 @@ export function limitUserAction(c: Context, userId: number, action: string, limi
   if (!wait) return null;
   c.header("Retry-After", String(wait));
   return c.json({ error: `操作过于频繁，请 ${wait} 秒后重试`, retryAfter: wait }, 429);
+}
+
+/** 按来源 IP 限流：给还没有登录身份的前置接口用（App 交接码换会话） */
+export function limitClientAction(c: Context, action: string, limit = 5, windowMs = 60_000): Response | null {
+  const wait = limiter.take(`ip:${clientAddress(c)}:${action}`, limit, windowMs);
+  if (!wait) return null;
+  c.header("Retry-After", String(wait));
+  return c.json({ error: `操作过于频繁，请 ${wait} 秒后重试`, retryAfter: wait }, 429);
+}
+
+/** 测试用：限流是进程内内存状态，用例之间必须能清零 */
+export function resetSecurityLimiterForTests(): void {
+  limiter.resetForTests();
 }
 
 const installed = new WeakSet<Hono>();

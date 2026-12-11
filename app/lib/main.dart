@@ -1,6 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 
+import 'api.dart';
 import 'app_state.dart';
+import 'auth_links.dart';
 import 'pages/feed_page.dart';
 import 'pages/login_page.dart';
 import 'widgets/error_view.dart';
@@ -17,11 +19,13 @@ void main() {
 /// → 首屏。没拿到站点信息或频道配置时不进列表：拿出厂频道硬猜会让「切了频道但列表不对」
 /// 这种问题变得很难查。
 class RadarApp extends StatefulWidget {
-  const RadarApp({super.key, this.state});
+  const RadarApp({super.key, this.state, this.links});
 
   /// 测试注入用；为空时按本地偏好现场创建。
   final AppState? state;
 
+  /// 冷启动时接手登录回调的来源（测试注入用）；为空时走平台通道。
+  final AuthLinkSource? links;
   @override
   State<RadarApp> createState() => _RadarAppState();
 }
@@ -40,6 +44,7 @@ class _RadarAppState extends State<RadarApp> {
     if (injected != null) {
       setState(() => _state = injected);
       await injected.start();
+      await _consumeAuthLink(injected);
       return;
     }
     final state = await AppState.create();
@@ -49,6 +54,22 @@ class _RadarAppState extends State<RadarApp> {
     }
     setState(() => _state = state);
     await state.start();
+    await _consumeAuthLink(state);
+  }
+
+  /// 冷启动也可能由登录回调的 deep link 触发：浏览器里授权完，系统可能已经把 App 杀了。
+  /// App 还活着时由登录页自己轮询（见 LoginPage 的 _pollPendingLink），这里只补冷启动这一条。
+  /// 换失败就静默：用户重新点一次登录即可，没必要在首屏弹一个他没法处理的错误。
+  Future<void> _consumeAuthLink(AppState state) async {
+    try {
+      final link = await (widget.links ?? const PlatformAuthLinkSource()).takePending();
+      if (link == null) return;
+      final callback = parseAuthCallback(link);
+      if (callback == null || !callback.hasCode) return;
+      await state.completeThirdPartyLogin(callback.code!);
+    } on ApiFailure catch (error) {
+      debugPrint('登录回调没接上：${error.message}');
+    }
   }
 
   @override
@@ -89,19 +110,33 @@ class RootScreen extends StatelessWidget {
     if (state.loading) {
       return _Splash(message: '正在连接 ${state.baseUrl}');
     }
-    final error = state.bootstrapError ?? state.taxonomyError;
-    if (state.bootstrap == null || state.taxonomy == null) {
+    // 顺序有讲究：登录墙下的游客本来就不该有词表（`/api/taxonomy` 会 401），
+    // 所以先按 bootstrap 判「要不要登录」，再要求词表。反过来的话首屏会先落到「初始化失败」。
+    if (state.bootstrap == null) {
+      final error = state.bootstrapError;
       return Scaffold(
         appBar: AppBar(title: const Text('资源雷达')),
         body: ErrorView(
           title: '初始化失败',
-          message: error ?? '站点信息或频道配置没有取到，也没有错误原文（不应该发生）',
+          message: error ?? '站点信息没有取到，也没有错误原文（不应该发生）',
           onRetry: state.reload,
           onEditBaseUrl: () => _editBaseUrl(context, state),
         ),
       );
     }
     if (state.loginRequired) return const LoginGate();
+    if (state.taxonomy == null) {
+      final error = state.taxonomyError;
+      return Scaffold(
+        appBar: AppBar(title: const Text('资源雷达')),
+        body: ErrorView(
+          title: '初始化失败',
+          message: error ?? '频道配置没有取到，也没有错误原文（不应该发生）',
+          onRetry: state.reload,
+          onEditBaseUrl: () => _editBaseUrl(context, state),
+        ),
+      );
+    }
     // baseUrl 变了就换一个 FeedController：旧站点的频道与条目一概不留。
     return FeedPage(key: ValueKey(state.baseUrl));
   }

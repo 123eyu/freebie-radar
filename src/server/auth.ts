@@ -11,8 +11,8 @@ import {
   siteMode,
 } from "./config.ts";
 import { createHttp } from "./http.ts";
-import { randomToken, signToken, timingSafeEqualStr, verifySignedToken } from "./crypto.ts";
-import { adminHostAllowed, clientAddress, limitUserAction } from "./security.ts";
+import { randomToken, sha256Base64Url, sha256Hex, signToken, timingSafeEqualStr, verifySignedToken } from "./crypto.ts";
+import { adminHostAllowed, clientAddress, limitClientAction, limitUserAction } from "./security.ts";
 import { burnPasswordCheck, clearPasswordFailures, hashPassword, passwordLockRemaining, registerPasswordFailure, validatePassword, verifyPassword } from "./password.ts";
 import { loginMethodsConfigured, loginWallActive } from "./login-wall.ts";
 import {
@@ -32,6 +32,10 @@ export const SESSION_COOKIE = "radar_session";
 const STATE_COOKIE = "radar_oauth_state";
 const PENDING_COOKIE = "radar_pending_reg";
 const SESSION_TTL_MS = 30 * 86_400_000;
+/** App 交接码有效期：够浏览器跳回 App，又短到截获也基本没用 */
+const APP_CODE_TTL_MS = 2 * 60_000;
+/** App 的 deep link 出口：与 AndroidManifest 的 intent-filter、app/lib/auth_links.dart 三处必须一致 */
+const APP_AUTH_REDIRECT = "radar://auth/callback";
 
 export type AuthUser = {
   id: number;
@@ -335,6 +339,134 @@ function frontendRedirect(c: Context, hash: string) {
   return c.redirect("/#" + hash.replace(/^#/, ""));
 }
 
+/* ------------------------------------------------------------------ *
+ * App 端第三方登录：deep link + 一次性交接码
+ * ------------------------------------------------------------------ */
+
+/** 回调页里能读到的 state（签名 Cookie）：`app` 标记 App 发起，`challenge` 是 PKCE 的 S256 */
+type OauthState = { state: string; invite: string; app?: boolean; challenge?: string };
+
+/**
+ * PKCE 的 challenge 形状：`base64url(sha256(verifier))` 定长 43 字符。
+ * App 侧 verifier 是 32 字节随机（同样 base64url），这里只收它算出来的 challenge。
+ */
+const APP_CODE_CHALLENGE_RE = /^[A-Za-z0-9_-]{43}$/;
+/** verifier 按 RFC 7636：43~128 个 `[A-Za-z0-9-._~]` */
+const APP_CODE_VERIFIER_RE = /^[A-Za-z0-9\-._~]{43,128}$/;
+
+/** 从 start 请求里取合法 challenge；`?app=1` 却给不出 challenge 时不发码（见 loginSuccess） */
+function appCodeChallenge(c: Context): string | null {
+  const raw = (c.req.query("challenge") ?? "").trim();
+  return APP_CODE_CHALLENGE_RE.test(raw) ? raw : null;
+}
+
+/**
+ * 拼 deep link：
+ *   成功 `radar://auth/callback?code=<交接码>&provider=linuxdo|github`
+ *   失败 `radar://auth/callback?error=<login-failed|login-trust|...>`
+ */
+export function appAuthDeepLink(params: Record<string, string>): string {
+  const url = new URL(APP_AUTH_REDIRECT);
+  for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
+  return url.toString();
+}
+
+/**
+ * 生成一次性交接码。明文只出现一次（302 的 Location 里），库里只放 sha256：
+ * 数据库被读走也换不出会话；2 分钟过期，用完即废。
+ *
+ * `codeChallenge` 是发起登录那台 App 的 PKCE challenge：码只对「持有对应 verifier 的调用方」
+ * 有意义。`radar://` 这个 scheme 谁都能声明，没有这一层的话，抢到 deep link 就能换到 30 天会话。
+ */
+export function createAppAuthCode(userId: number, codeChallenge: string): string {
+  if (!APP_CODE_CHALLENGE_RE.test(codeChallenge)) throw new Error("PKCE challenge 形状不对");
+  const code = randomToken(32);
+  const now = Date.now();
+  run(
+    "INSERT INTO app_auth_codes (code_hash, user_id, created_at, expires_at, code_challenge) VALUES (?, ?, ?, ?, ?)",
+    sha256Hex(code),
+    userId,
+    new Date(now).toISOString(),
+    new Date(now + APP_CODE_TTL_MS).toISOString(),
+    codeChallenge,
+  );
+  return code;
+}
+
+export type AppAuthCodeResult = { ok: true; userId: number } | { ok: false; reason: "invalid" | "expired" };
+
+/**
+ * 核销交接码：必须同时交回 PKCE verifier。
+ *
+ * 单次使用与「未过期」写在**同一条领取语句**里（`used_at IS NULL AND expires_at > ?`），
+ * 两个请求同时拿同一个 code，只有一个能把 used_at 从 NULL 改掉（changes === 1）。
+ * 过期不再单独前置判断：那种「先查再改」的写法中间留了一个可重放的窗口。
+ * challenge 比对用定长摘要比较，避免把「猜中前缀」变成可测的时序差异。
+ */
+export function consumeAppAuthCode(rawCode: string, rawVerifier: string): AppAuthCodeResult {
+  const code = rawCode.trim();
+  const verifier = rawVerifier.trim();
+  if (!code || !APP_CODE_VERIFIER_RE.test(verifier)) return { ok: false, reason: "invalid" };
+  const hash = sha256Hex(code);
+  const row = get<{ user_id: number; expires_at: string; used_at: string | null; code_challenge: string | null }>(
+    "SELECT user_id, expires_at, used_at, code_challenge FROM app_auth_codes WHERE code_hash = ?",
+    hash,
+  );
+  // 没有 challenge 的是 v51 时期签发的码：无法证明兑换方，一律不认（2 分钟后自然过期）
+  if (!row || row.used_at || !row.code_challenge) return { ok: false, reason: "invalid" };
+  if (!timingSafeEqualStr(row.code_challenge, sha256Base64Url(verifier))) return { ok: false, reason: "invalid" };
+
+  const now = new Date().toISOString();
+  const claimed = run(
+    `UPDATE app_auth_codes SET used_at = ?
+      WHERE code_hash = ? AND code_challenge = ? AND used_at IS NULL AND expires_at > ?`,
+    now,
+    hash,
+    row.code_challenge,
+    now,
+  );
+  if (Number(claimed.changes) === 1) return { ok: true, userId: row.user_id };
+  // 领不到：过期了要给「已过期」的提示，其余（并发被抢、verifier 不对）一律按无效处理
+  return row.expires_at <= now ? { ok: false, reason: "expired" } : { ok: false, reason: "invalid" };
+}
+
+/** 过期与已用掉的交接码没有保留价值，跟过期会话一起清 */
+export function purgeExpiredAppCodes(): number {
+  const res = run(
+    "DELETE FROM app_auth_codes WHERE expires_at <= ? OR used_at IS NOT NULL",
+    new Date().toISOString(),
+  );
+  return Number(res.changes);
+}
+
+/** 登录收尾要带的上下文：邀请码、是不是 App 发起、哪个渠道 */
+type LoginFinishOptions = {
+  invite: string;
+  /** App 发起的登录：成功与失败都走 deep link，而不是网页锚点 */
+  app: boolean;
+  /** App 流程的 PKCE challenge；网页流程为空 */
+  challenge: string;
+  provider: "linuxdo" | "github";
+};
+
+/** 网页回 `/#<hash>`；App 回 `radar://auth/callback?error=<hash>` */
+function loginFailure(c: Context, app: boolean, hash: string) {
+  return app ? c.redirect(appAuthDeepLink({ error: hash })) : frontendRedirect(c, hash);
+}
+
+/** 登录成功：网页回首页；App 拿一次性交接码回 App 换会话 */
+function loginSuccess(c: Context, options: LoginFinishOptions, userId: number) {
+  if (!options.app) return frontendRedirect(c, "home");
+  // App 流程必须带 challenge：没带就说明这个码任何人都能兑换，宁可不发
+  if (!APP_CODE_CHALLENGE_RE.test(options.challenge)) return loginFailure(c, true, "login-app-challenge");
+  return c.redirect(
+    appAuthDeepLink({
+      code: createAppAuthCode(userId, options.challenge),
+      provider: options.provider,
+    }),
+  );
+}
+
 export function registerAuthRoutes(app: Hono): void {
   /** 前端启动时拉一次：站点形态、登录开关、公告、当前身份 */
   app.get("/api/site/bootstrap", (c) => {
@@ -374,37 +506,41 @@ export function registerAuthRoutes(app: Hono): void {
  * 登录准入的统一收尾：两个 OAuth 渠道（LINUX DO / GitHub）建号、邀请码、名额、封禁都在这里，
  * 差别只在「怎么拿到 profile」，避免两套逻辑各写一遍然后慢慢跑偏。
  */
-function finishLogin(c: Context, profile: LinuxdoProfile, invite: string): Response {
+
+function finishLogin(c: Context, profile: LinuxdoProfile, options: LoginFinishOptions): Response {
   const access = getAccessControl();
   const existing = findUserByLinuxdoId(profile.id);
   if (existing) {
-    if (existing.disabled === 1) return frontendRedirect(c, "login-banned");
+    if (existing.disabled === 1) return loginFailure(c, options.app, "login-banned");
     upsertUser(profile, existing.invited_by_id ?? null);
     createSession(c, existing.id);
-    return frontendRedirect(c, "home");
+    return loginSuccess(c, options, existing.id);
   }
 
-  if (access.registrationMode === "closed") return frontendRedirect(c, "register-closed");
+  if (access.registrationMode === "closed") return loginFailure(c, options.app, "register-closed");
   // 名额上限：满了只挡新注册，老用户在上面已经放行
-  if (admissionBlocked()) return frontendRedirect(c, "quota-full");
+  if (admissionBlocked()) return loginFailure(c, options.app, "quota-full");
 
   if (access.registrationMode === "open") {
     const row = upsertUser(profile, null);
     createSession(c, row.id);
-    return frontendRedirect(c, "home");
+    return loginSuccess(c, options, row.id);
   }
 
   // invite 模式：带码就直接建号核销，没带码先签一张 10 分钟的「待补码」凭证
-  if (invite) {
+  if (options.invite) {
     const row = upsertUser(profile, null);
-    const redeemed = redeemInviteCode(invite, row.id);
+    const redeemed = redeemInviteCode(options.invite, row.id);
     if (!redeemed.ok) {
       run("DELETE FROM users WHERE id = ?", row.id);
-      return frontendRedirect(c, "invite-invalid");
+      return loginFailure(c, options.app, "invite-invalid");
     }
     createSession(c, row.id);
-    return frontendRedirect(c, "home");
+    return loginSuccess(c, options, row.id);
   }
+
+  // App 里补不了邀请码：把「要邀请码」这个结论直接带回 App，网页流程照旧发待补码凭证
+  if (options.app) return loginFailure(c, true, "invite-required");
 
   setCookie(c, PENDING_COOKIE, signToken({ profile }, 600), {
     httpOnly: true,
@@ -421,8 +557,15 @@ function finishLogin(c: Context, profile: LinuxdoProfile, invite: string): Respo
     if (!linuxdoConfigured) return frontendRedirect(c, "login-unconfigured");
     const invite = (c.req.query("invite") ?? "").trim().toUpperCase().slice(0, 32);
     const state = randomToken(16);
-    // state 与预填邀请码一起签名塞进短期 Cookie，回调时校验，避免 CSRF 与邀请码被中间人替换
-    setCookie(c, STATE_COOKIE, signToken({ state, invite }, 300), {
+    // App（`?app=1`）发起的登录也要记进这张签名 Cookie：回调页据此决定回网页还是回 deep link
+    const app = c.req.query("app") === "1";
+    // PKCE：App 带着挑战来，回调时随码一起落库，兑换时必须交回 verifier
+    const challenge = app ? appCodeChallenge(c) : null;
+    if (app && !challenge) return c.redirect(appAuthDeepLink({ error: "login-app-challenge" }));
+    // state 与预填邀请码一起签名塞进短期 Cookie，回调时校验，避免 CSRF 与邀请码被中间人替换。
+    // 网页流程不写 app/challenge 这两个键：Cookie 内容与改动前逐字节一致。
+    const stateBody = app ? { state, invite, app: true, challenge } : { state, invite };
+    setCookie(c, STATE_COOKIE, signToken(stateBody, 300), {
       httpOnly: true,
       sameSite: "Lax",
       path: "/",
@@ -445,21 +588,27 @@ function finishLogin(c: Context, profile: LinuxdoProfile, invite: string): Respo
     const state = c.req.query("state") ?? "";
     const rawState = getCookie(c, STATE_COOKIE) ?? "";
     deleteCookie(c, STATE_COOKIE, { path: "/" });
-    const statePayload = rawState ? verifySignedToken<{ state: string; invite: string }>(rawState) : null;
-    if (!code) return frontendRedirect(c, "login-failed");
+    const statePayload = rawState ? verifySignedToken<OauthState>(rawState) : null;
+    // app 标记只认签名 Cookie：第三方只把 state 原样带回，查询串谁都能拼
+    const app = statePayload?.app === true;
+    if (!code) return loginFailure(c, app, "login-failed");
     if (!statePayload || statePayload.state !== state) return frontendRedirect(c, "login-state-mismatch");
 
     try {
       const accessToken = await exchangeCode(code, redirectUri(c));
       const profile = await fetchProfile(accessToken);
       const blocked = rejectReason(profile, access);
-      if (blocked) return frontendRedirect(c, "login-" + blocked);
+      if (blocked) return loginFailure(c, app, "login-" + blocked);
 
-      const existing = findUserByLinuxdoId(profile.id);
-      return finishLogin(c, profile, statePayload.invite);
+      return finishLogin(c, profile, {
+        invite: statePayload.invite,
+        app,
+        challenge: statePayload.challenge ?? "",
+        provider: "linuxdo",
+      });
     } catch (err) {
       console.error("[auth] OAuth 回调失败:", err instanceof Error ? err.message : err);
-      return frontendRedirect(c, "login-failed");
+      return loginFailure(c, app, "login-failed");
     }
   });
 
@@ -471,7 +620,11 @@ function finishLogin(c: Context, profile: LinuxdoProfile, invite: string): Respo
     if (!githubConfigured) return frontendRedirect(c, "login-unconfigured");
     const invite = (c.req.query("invite") ?? "").trim().toUpperCase().slice(0, 32);
     const state = randomToken(16);
-    setCookie(c, STATE_COOKIE, signToken({ state, invite }, 300), {
+    const app = c.req.query("app") === "1";
+    const challenge = app ? appCodeChallenge(c) : null;
+    if (app && !challenge) return c.redirect(appAuthDeepLink({ error: "login-app-challenge" }));
+    const stateBody = app ? { state, invite, app: true, challenge } : { state, invite };
+    setCookie(c, STATE_COOKIE, signToken(stateBody, 300), {
       httpOnly: true,
       sameSite: "Lax",
       path: "/",
@@ -493,8 +646,9 @@ function finishLogin(c: Context, profile: LinuxdoProfile, invite: string): Respo
     const state = c.req.query("state") ?? "";
     const rawState = getCookie(c, STATE_COOKIE) ?? "";
     deleteCookie(c, STATE_COOKIE, { path: "/" });
-    const statePayload = rawState ? verifySignedToken<{ state: string; invite: string }>(rawState) : null;
-    if (!code) return frontendRedirect(c, "login-failed");
+    const statePayload = rawState ? verifySignedToken<OauthState>(rawState) : null;
+    const app = statePayload?.app === true;
+    if (!code) return loginFailure(c, app, "login-failed");
     if (!statePayload || statePayload.state !== state) return frontendRedirect(c, "login-state-mismatch");
 
     try {
@@ -529,12 +683,52 @@ function finishLogin(c: Context, profile: LinuxdoProfile, invite: string): Respo
         active: true,
         silenced: false,
       };
-      return finishLogin(c, profile, statePayload.invite);
+      return finishLogin(c, profile, {
+        invite: statePayload.invite,
+        app,
+        challenge: statePayload.challenge ?? "",
+        provider: "github",
+      });
     } catch (err) {
       console.error("[auth] GitHub 回调失败:", err instanceof Error ? err.message : err);
-      return frontendRedirect(c, "login-failed");
+      return loginFailure(c, app, "login-failed");
     }
   });
+  /**
+   * App 用一次性交接码换会话。
+   *
+   * 为什么需要它：会话在 httpOnly Cookie 里，App 打开的系统浏览器拿得到、App 自己拿不到；
+   * 而把会话 ID 直接塞进 deep link 又等于「截获一次链接就永久登录」。
+   * 这里发的 code 一次性、2 分钟过期、库里只存摘要，换完才是真会话。
+   * 与网页完全同权（同一张 sessions 表），但**不构成任何管理权限**：管理员仍然只认 ADMIN_TOKEN。
+   */
+  app.post("/api/auth/app/exchange", async (c) => {
+    const access = getAccessControl();
+    if (!access.loginEnabled) return c.json({ error: "站点当前已关闭登录" }, 403);
+    const cooled = limitClientAction(c, "app-exchange", 20, 60_000);
+    if (cooled) return cooled;
+
+    const body = (await c.req.json().catch(() => null)) as { code?: string; verifier?: string } | null;
+    const code = (body?.code ?? "").trim();
+    const verifier = (body?.verifier ?? "").trim();
+    if (!code) return c.json({ error: "缺少登录凭证" }, 400);
+    // PKCE：没有 verifier 就证明不了「兑换方就是发起授权的那台 App」，直接拒，别走到核销
+    if (!verifier) return c.json({ error: "缺少 PKCE verifier，请重新登录" }, 400);
+
+    const consumed = consumeAppAuthCode(code, verifier);
+    if (!consumed.ok) {
+      return consumed.reason === "expired"
+        ? c.json({ error: "登录凭证已过期，请重新登录", expired: true }, 401)
+        : c.json({ error: "登录凭证无效或已被使用，请重新登录" }, 401);
+    }
+    const row = get<UserRow>("SELECT * FROM users WHERE id = ?", consumed.userId);
+    if (!row) return c.json({ error: "登录凭证无效或已被使用，请重新登录" }, 401);
+    if (row.disabled === 1) return c.json({ error: "该账号已被站点停用" }, 403);
+    run("UPDATE users SET last_login_at = ? WHERE id = ?", new Date().toISOString(), row.id);
+    createSession(c, row.id);
+    return c.json({ ok: true, user: toAuthUser(row) });
+  });
+
   /** 待补码用户提交邀请码：核销成功才真正建号，避免「先建号再失败」留下空用户 */
   app.post("/api/auth/redeem-invite", async (c) => {
     const raw = getCookie(c, PENDING_COOKIE) ?? "";

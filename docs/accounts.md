@@ -232,6 +232,37 @@ GitHub OAuth App 里的 Redirect URI 必须与上面**逐字符一致**（末尾
 - 内部用负数 id 做命名空间，两个渠道的用户 id 不会撞车
 - 邀请码、名额上限、登录开关、封禁对两个渠道一视同仁
 
+
+### App 端第三方登录（deep link 交接）
+
+Android 客户端（`app/`）也能用这两个渠道登录，复用的就是上面这两个 OAuth 应用 ——
+**不需要新建 OAuth App，也不用给第三方再注册回调**。
+
+流程：App 用系统浏览器打开 `/api/auth/linuxdo/login?app=1`（或 `.../github/login?app=1`），
+服务端把「这次是 App 发起的」写进签名的 `radar_oauth_state` Cookie；回调成功后 302 到
+
+```
+radar://auth/callback?code=<一次性交接码>&provider=linuxdo|github
+```
+
+App 拿 `code` 调 `POST /api/auth/app/exchange` 换回同一个 `radar_session` Cookie。
+失败则 302 到 `radar://auth/callback?error=<锚点>`（`login-trust` / `login-banned` / `invite-required` …）。
+
+| 项 | 做法 |
+| --- | --- |
+| 交接码 | 32 字节随机，库里只存 `sha256`；**2 分钟**过期 |
+| PKCE 绑定 | App 生成 `verifier`（落 secure storage），把 `challenge = base64url(sha256(verifier))` 放进 `/api/auth/*/login?app=1&challenge=…`；服务端把 challenge 与码一起存，`POST /api/auth/app/exchange` 必须同时交 `verifier`，hash 对不上就 401（`radar://` 谁都能声明，没有这一层抢到链接就能换会话） |
+| 一次性 | 核销/过期/verifier 都在同一条语句里：`UPDATE app_auth_codes SET used_at = ? WHERE code_hash = ? AND code_challenge = ? AND used_at IS NULL AND expires_at > ?`，`changes === 1` 才算成功 |
+| 失败不消耗 | verifier 不对只能得到 401，码本身不会被用掉（真正的 App 还能兑） |
+| 缺 challenge | `?app=1` 没带 challenge 由 start 路由直接回 `radar://auth/callback?error=login-app-challenge`，不签发无绑定的码 |
+| 会话不进链接 | deep link 里只有交接码，链接被别的 App 截获也只能拿到一个绑定别人的 code |
+| 管理权限 | 与 OAuth 一致：**不构成管理员**，管理区仍然只认 `ADMIN_TOKEN` |
+| 登录关闭 | `/api/auth/app/exchange` 先看 `loginEnabled`，维护模式下 403 |
+| 限流 | 按来源 IP 20 次/分钟（`limitClientAction`） |
+| 清理 | 过期与已核销的行跟过期会话一起清（`purgeExpiredAppCodes`，12 小时一轮） |
+| 迁移 | v51 新建 `app_auth_codes`；v52 追加 `code_challenge` 列（带列存在性检查，停在 v51 的库也能升级，回拨 `user_version` 重放安全） |
+
+`?app=1` / `challenge` 只写进签名 state Cookie；网页那边不加这些参数时行为与改动前逐字一致。
 ### 注册名额上限
 
 后台「访问控制 → 注册名额上限」，`0` 表示不限。满了之后：

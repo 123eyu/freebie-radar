@@ -22,6 +22,22 @@ class FakeRadarApi implements RadarApi {
   bool loggedIn = false;
   AppUser? user;
 
+  /// 站点配了哪些第三方登录方式（登录页据此决定显示几个入口）。
+  bool oauthConfigured = false;
+  bool githubConfigured = false;
+  int minTrustLevel = 0;
+
+  /// 站点开了登录墙（LOGIN_REQUIRED=1）：游客拿 bootstrap 能成，但 taxonomy 是 401。
+  bool loginWall = false;
+  bool loginEnabled = true;
+
+  /// `taxonomy()` 被调了几次：用来断言「登录墙下的游客不该去拉词表」。
+  int taxonomyCalls = 0;
+
+  /// 第三方登录换会话时收到的交接码与 PKCE verifier，按顺序记录。
+  final List<String> exchangedCodes = [];
+  final List<String> exchangedVerifiers = [];
+
   /// 抛错开关：设置后对应接口直接抛 [ApiFailure]。
   String? bootstrapError;
   String? taxonomyError;
@@ -43,16 +59,26 @@ class FakeRadarApi implements RadarApi {
     if (bootstrapError != null) throw ApiFailure(bootstrapError!);
     return SiteBootstrap(
       siteMode: siteMode,
-      loginEnabled: true,
-      loginRequired: false,
+      loginEnabled: loginEnabled,
+      // 登录墙只对「没登录的访客」生效，和真服务端一致
+      loginRequired: loginWall && !loggedIn,
       isAdmin: false,
       user: loggedIn ? (user ?? const AppUser(id: 1, username: 'tester', name: '测试账号')) : null,
       guestHiddenCategories: siteMode == 'public' ? const ['pan', 'course'] : const [],
+      oauthConfigured: oauthConfigured,
+      githubConfigured: githubConfigured,
+      minTrustLevel: minTrustLevel,
     );
   }
 
   @override
   Future<Taxonomy> taxonomy() async {
+    taxonomyCalls += 1;
+    // 登录墙生效时，真服务端对游客的 /api/taxonomy 是 401；这里照实模拟，
+    // 好让「首屏顺序」这类问题在测试里就能暴露，而不是只在真机上
+    if (loginWall && !loggedIn) {
+      throw const ApiFailure('HTTP 401 Unauthorized\nhttp://radar.test/api/taxonomy\n\n登录后才能访问', status: 401);
+    }
     if (taxonomyError != null) throw ApiFailure(taxonomyError!);
     return taxonomyData;
   }
@@ -96,6 +122,19 @@ class FakeRadarApi implements RadarApi {
     if (password == 'wrong') throw const ApiFailure('HTTP 401 Unauthorized\n/api/auth/password/login\n\n用户名或密码错误');
     loggedIn = true;
     final logged = AppUser(id: 1, username: username);
+    user = logged;
+    return logged;
+  }
+
+  @override
+  Future<AppUser> completeThirdPartyLogin(String code, String verifier) async {
+    exchangedCodes.add(code);
+    exchangedVerifiers.add(verifier);
+    if (code == 'expired') {
+      throw const ApiFailure('HTTP 401 Unauthorized\nhttp://radar.test/api/auth/app/exchange\n\n登录凭证已过期，请重新登录');
+    }
+    loggedIn = true;
+    final logged = AppUser(id: 9, username: 'oauth-user');
     user = logged;
     return logged;
   }

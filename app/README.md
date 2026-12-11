@@ -7,8 +7,90 @@ P0 骨架只拉一次 `GET /api/items?limit=20`；P1 换成真实口径：
 - **列表**：`GET /api/items`（`preset` / `q` / 时间窗 / `category` / `kind` / `obtain` / `minScore` / `source` / `onlyFree` 等），下拉刷新、触底分页（`offset` 递增）、下拉到底显示「已经到底了 · 共 N 条」
 - **频道 tab**：运行时来自 `GET /api/taxonomy` 的 `channels`（可配置），外加「我的收藏 / 已关闭」两个登录后才出现的固定视图；未登录点固定视图会引导登录，不做假数据
 - **详情**：`GET /api/items/:id`，正文用自己写的白名单 HTML→富文本解析器渲染（`lib/content_html.dart`），保留 `<p>/<h*>/<ul>/<li>/<strong>/<code>/<a>` 的层级与样式，丢弃脚本、`on*` 事件属性、`javascript:` 链接，不嵌 WebView
-- **登录**：`POST /api/auth/password/login`，会话 cookie 放 `flutter_secure_storage`（不存明文密码）；登录后收藏 / 已读 / 关闭走 `PATCH /api/me/items/:id`，列表与详情共享同一份状态
+- **登录**：三个入口 —— LINUX DO、GitHub（第三方 OAuth，见下节）与 `POST /api/auth/password/login`（本站账号密码）；会话 cookie 放 `flutter_secure_storage`（不存明文密码）；登录后收藏 / 已读 / 关闭走 `PATCH /api/me/items/:id`，列表与详情共享同一份状态
 - **未登录**：已读状态只落本地（`shared_preferences`），收藏与关闭弹登录引导，不静默失败
+
+
+## 第三方登录（LINUX DO / GitHub）
+
+App 不存任何 OAuth client secret，用的就是网站那一套（服务端 `src/server/auth.ts`）。
+第三方授权页必须由第三方域名承载，所以走「系统浏览器 + deep link 回 App」：
+
+```
+点「用 LINUX DO 登录」
+  → App 生成 PKCE：verifier 存 flutter_secure_storage，challenge = base64url(sha256(verifier))
+  → 系统浏览器打开 https://<站点>/api/auth/linuxdo/login?app=1&challenge=<S256>
+  → 第三方授权（linux.do / github.com）
+  → 服务端 /api/auth/linuxdo/callback：校验 state → 换 token → 建号/登录
+  → 302 radar://auth/callback?code=<一次性交接码>&provider=linuxdo
+  → App（MainActivity 收 Intent → MethodChannel → lib/auth_links.dart）
+  → POST /api/auth/app/exchange {code, verifier} 换回 radar_session Cookie（存 flutter_secure_storage）
+
+几条约束：
+
+- **交接码与发起登录的 App 绑定（PKCE S256）**：`radar://` 这个 scheme 在 Android 上谁都能声明，
+  抢到 deep link 就能拿到 code。所以 code 只在「交得出 verifier、且 hash 与 challenge 对得上」
+  时才能核销成会话；缺 verifier / verifier 不对一律 401，且失败的尝试不会把 code 消耗掉。
+- **交接码一次性**：服务端只存 sha256，2 分钟内有效，核销用一条
+  `UPDATE … WHERE used_at IS NULL AND expires_at > ?` 领取（过期判断也在同一条语句里），
+  重放与并发只有一个能成功。会话本身**不进** deep link。
+- **`app=1` / `challenge` 只写进签名 Cookie**：回调页从 `radar_oauth_state` 里读「这次是 App 发起的」，
+  不读查询串（第三方只把 `state` 原样带回，查询串谁都能拼）。`?app=1` 没带 challenge 时服务端
+  直接回 `error=login-app-challenge`，不会签发一个谁都能兑的码。
+- **verifier 落盘**：浏览器授权期间系统可能把 App 杀掉，冷启动由 deep link 拉起时还要用它兑换；
+  兑换一次就删，同一条回调不会用两次。
+- **登录墙与首屏顺序**：`LOGIN_REQUIRED=1` 时先按 `/api/site/bootstrap` 决定显示登录页，
+  登录成功（含冷启动兑换成功）之后才带会话去拉 `/api/taxonomy` —— 匿名访客拿它会 401，
+  提前拉会让首屏落到「初始化失败」而不是登录入口。
+- **第三方登录不构成管理权限**：管理员仍然只来自 `ADMIN_TOKEN`。
+- 站点没配 OAuth 凭证时，`/api/site/bootstrap` 的 `oauthConfigured` / `githubConfigured` 是 false，
+  登录页据此隐藏入口；老服务端不发这两个字段，也按「不显示」处理。
+- 准入（邀请码 / 名额 / 封禁 / 信任等级）与网站完全一致。App 里没有补邀请码的页面，
+  所以这种情况回调带 `error=invite-required`，登录页翻译成「先去网站完成注册」。
+
+### 为什么不用 app_links / uni_links
+
+只需要「取一次回调、取完清掉」这一个动作（`MainActivity` 里 20 行 Kotlin + 一个 MethodChannel），
+而本机工具链对插件升级很敏感（见下方「构建环境注意」）。deep link 的约定写在**三处**，必须一致：
+
+1. `lib/auth_links.dart` 的 `authCallbackScheme` / `authCallbackHost` / `authCallbackPath`
+2. `android/app/src/main/AndroidManifest.xml` 里 `<data android:scheme="radar" android:host="auth" …>`
+3. 服务端 `src/server/auth.ts` 的 `APP_AUTH_REDIRECT`
+
+### 调试
+
+```sh
+# 直接模拟「浏览器把回调交回 App」，不用真的走一遍 OAuth
+adb shell am start -a android.intent.action.VIEW \
+  -d 'radar://auth/callback?code=<真实的交接码>&provider=linuxdo' \
+  top.zichuanlan.radar
+```
+
+交接码怎么拿：正常授权一次，浏览器跳到 `radar://…` 前把 URL 抄下来（Chrome 里长按地址栏可见），
+或在服务端手工签发一个——它必须绑定一个 challenge，而 App 只认自己 verifier 对应的那个：
+
+```sh
+# 1) 点一次「用 LINUX DO 登录」，从 Chrome 地址栏抄下 challenge=（43 字符）
+# 2) 用同一个 challenge 签一张码给某个用户
+node --import tsx -e '
+  const { migrate } = await import("./src/server/db.ts");
+  const { createAppAuthCode } = await import("./src/server/auth.ts");
+  migrate();
+  console.log(createAppAuthCode(<用户 id>, "<抄下来的 challenge>"));
+'
+```
+
+**只能用一次、2 分钟内有效**；verifier 不对或没带 verifier 会被 401，重放同样 401。
+
+```sh
+adb logcat -s flutter          # 看 Dart 侧日志（冷启动回调失败会打「登录回调没接上」）
+```
+
+### 服务器侧要配的东西
+
+App **不需要单独的 OAuth 应用**，也不需要给第三方再注册一个 deep link 回调：
+它复用网站的 `https://<站点>/api/auth/linuxdo/callback` 与 `…/github/callback`，
+deep link 那一步是**服务端** 302 出来的。所以只要网站那边 OAuth 已经能用，App 这边就没有新凭证要填。
 
 ## 接口地址
 
