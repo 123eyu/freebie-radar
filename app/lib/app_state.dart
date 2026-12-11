@@ -1,15 +1,28 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import 'api.dart';
 import 'app_config.dart';
 import 'auth_links.dart';
+import 'feed_query.dart';
 import 'models.dart';
+import 'push_notifications.dart';
+import 'push_socket.dart';
 import 'storage.dart';
+
+/// 创建长连接客户端；测试注入假连接时替换它。
+typedef PushSocketFactory = PushSocketClient Function({
+  required String baseUrl,
+  required SessionCookieStore session,
+  required void Function(PushItem item) onItem,
+});
 
 /// 全局状态：接口地址、站点身份、词表/频道、游客已读。
 ///
 /// 只有「跨页面共享」的东西放这里；一页列表的加载、分页、筛选在 `FeedController`，
 /// 详情页自己的状态在详情页。这样下拉刷新不会牵动别的页面重建。
+
 class AppState extends ChangeNotifier {
   AppState({
     required this.prefs,
@@ -17,9 +30,13 @@ class AppState extends ChangeNotifier {
     RadarApi Function(String baseUrl, SessionCookieStore session)? apiFactory,
     SessionCookieStore Function(String siteKey)? sessionFactory,
     PkceVerifierStore Function(String siteKey)? verifierFactory,
+    PushNotificationHost? pushHost,
+    PushSocketFactory? pushSocketFactory,
   })  : _apiFactory = apiFactory ?? _defaultApiFactory,
         _sessionFactory = sessionFactory ?? _defaultSessionFactory,
         _verifierFactory = verifierFactory ?? _defaultVerifierFactory,
+        _pushHost = pushHost ?? AndroidPushNotificationHost(),
+        _pushSocketFactory = pushSocketFactory ?? _defaultPushSocketFactory,
         _baseUrl = AppConfig.normalize(baseUrl) {
     _rebuildApi();
   }
@@ -42,6 +59,16 @@ class AppState extends ChangeNotifier {
     );
   }
 
+  /// 启动时把本地存过的接口地址同步过来。
+  ///
+  /// 先按编译期默认值同步建状态（首帧不用等 prefs），再切到用户改过的地址；
+  /// 没存过就什么都不做，避免白跑一次 `changeBaseUrl`。
+  Future<void> applyStoredBaseUrl() async {
+    final saved = await prefs.readBaseUrl();
+    if (saved == null || saved.isEmpty) return;
+    await changeBaseUrl(saved);
+  }
+
   static RadarApi _defaultApiFactory(String baseUrl, SessionCookieStore session) =>
       HttpRadarApi(baseUrl: baseUrl, session: session);
 
@@ -52,10 +79,19 @@ class AppState extends ChangeNotifier {
   static PkceVerifierStore _defaultVerifierFactory(String siteKey) =>
       SecurePkceVerifierStore(key: 'radar_pkce|$siteKey');
 
+  static PushSocketClient _defaultPushSocketFactory({
+    required String baseUrl,
+    required SessionCookieStore session,
+    required void Function(PushItem item) onItem,
+  }) =>
+      PushSocketClient(baseUrl: baseUrl, session: session, onItem: onItem);
+
   final LocalPrefs prefs;
   final RadarApi Function(String baseUrl, SessionCookieStore session) _apiFactory;
   final SessionCookieStore Function(String siteKey) _sessionFactory;
   final PkceVerifierStore Function(String siteKey) _verifierFactory;
+  final PushNotificationHost _pushHost;
+  final PushSocketFactory _pushSocketFactory;
 
   String _baseUrl;
   late RadarApi _api;
@@ -71,6 +107,12 @@ class AppState extends ChangeNotifier {
   List<SourceOption>? _sources;
   String? _sourcesError;
   bool _loading = true;
+  bool _pushAlertsEnabled = false;
+  bool _pushCatchUpRan = false;
+  int _lastSeenPushItemId = 0;
+  PushSocketClient? _pushSocket;
+  final StreamController<int> _pushOpenItems = StreamController<int>.broadcast();
+  int? _queuedPushItemId;
 
   String get baseUrl => _baseUrl;
 
@@ -104,6 +146,19 @@ class AppState extends ChangeNotifier {
 
   bool get loading => _loading;
 
+  /// 「新条目提醒」开关（设备级）。开着且已登录时才会维持长连接与前台服务。
+  bool get pushAlertsEnabled => _pushAlertsEnabled;
+
+  /// 点系统通知要打开的条目 id；由根导航订阅（见 main.dart）。
+  Stream<int> get pushOpenItems => _pushOpenItems.stream;
+
+  /// 冷启动时通知点击可能早于订阅者：这里取一次排队的 id。
+  int? takeQueuedPushItem() {
+    final id = _queuedPushItemId;
+    _queuedPushItemId = null;
+    return id;
+  }
+
   AppUser? get user => _bootstrap?.user;
 
   bool get isLoggedIn => user != null;
@@ -127,8 +182,29 @@ class AppState extends ChangeNotifier {
     await _loadGuestRead();
     await _loadBootstrap();
     await _syncTaxonomy(force: false);
+    await _initPushAlerts();
     _loading = false;
     notifyListeners();
+    await _syncPushAlerts();
+  }
+
+  /// 启动时的推送状态恢复：开关偏好、通知点击留下的 item id、常驻通知上的「关闭提醒」。
+  Future<void> _initPushAlerts() async {
+    _pushAlertsEnabled = await prefs.readPushAlertsEnabled();
+    _lastSeenPushItemId = await prefs.readLastSeenPushItemId();
+    _pushHost.setOnOpenItem(_openPushItem);
+    _pushHost.setOnDisabledByUser(() => unawaited(setPushAlertsEnabled(false)));
+    // 冷启动前可能连着点了好几条通知：原生侧是队列，这里按顺序取空，
+    // 只取一个会让先点的那条永远打不开。
+    while (true) {
+      final pending = await _pushHost.takePendingItemId();
+      if (pending == null) break;
+      _openPushItem(pending);
+    }
+    if (await _pushHost.takeDisabledByUser()) {
+      _pushAlertsEnabled = false;
+      await prefs.writePushAlertsEnabled(false);
+    }
   }
 
   Future<void> _loadGuestRead() async {
@@ -189,6 +265,7 @@ class AppState extends ChangeNotifier {
     await _loadBootstrap();
     await _syncTaxonomy(force: false);
     notifyListeners();
+    await _syncPushAlerts();
   }
 
   /// 发起第三方登录：生成 PKCE 凭据、把 verifier 落盘，返回要交给系统浏览器的地址。
@@ -222,17 +299,39 @@ class AppState extends ChangeNotifier {
   int get minTrustLevel => _bootstrap?.minTrustLevel ?? 0;
 
   Future<void> logout() async {
-    await _api.logout();
-    await _loadBootstrap();
-    // 登出后如果站点有登录墙，词表就又变成「游客不该取」的状态
-    await _syncTaxonomy(force: false);
-    notifyListeners();
+    try {
+      await _api.logout();
+    } finally {
+      // `HttpRadarApi.logout` 在 finally 里清掉本地 Cookie 后仍会把网络异常抛出来：
+      // 不管请求成没成，本地都已经是登出态，清理必须照做，否则断网退出会把
+      // 旧账号的前台服务与长连接留在后台。
+      //
+      // 第一句直接停推送，不用 `_syncPushAlerts()`：它按 `isLoggedIn` 判断，
+      // 而这里 `_bootstrap` 还留着旧用户，调用它等于什么都不做。
+      await _stopPushAlerts();
+      try {
+        await _loadBootstrap();
+      } catch (error) {
+        // `_json` 抛的是 HttpException / SocketException，`_loadBootstrap` 只接了
+        // ApiFailure；拉不到身份就按游客处理，不能让旧账号继续留在界面上。
+        _bootstrap = null;
+        _bootstrapError = error is ApiFailure ? error.message : '登出后刷新身份失败';
+      }
+      try {
+        // 登出后如果站点有登录墙，词表就又变成「游客不该取」的状态
+        await _syncTaxonomy(force: false);
+      } catch (_) {
+        _taxonomy = null;
+      }
+      notifyListeners();
+    }
   }
 
   /// 换接口地址：持久化 + 换一套 API/会话/游客偏好。旧站点的状态一律不沿用。
   Future<void> changeBaseUrl(String raw) async {
     final next = AppConfig.normalize(raw);
     if (next.isEmpty || next == _baseUrl) return;
+    await _stopPushAlerts();
     _baseUrl = next;
     await prefs.writeBaseUrl(next);
     _rebuildApi();
@@ -243,12 +342,137 @@ class AppState extends ChangeNotifier {
     await _loadGuestRead();
     notifyListeners();
     await reload();
+    await _syncPushAlerts();
   }
 
   void _rebuildApi() {
     _session = _sessionFactory(siteKey);
     _verifiers = _verifierFactory(siteKey);
     _api = _apiFactory(_baseUrl, _session);
+  }
+
+  /* ------------------------------------------------------------------ *
+   * App 长连接推送（后台服务 + WebSocket + 通知点击）
+   * ------------------------------------------------------------------ */
+
+  /// 打开/关闭「新条目提醒」：持久化偏好，然后按登录态启停前台服务与长连接。
+  Future<void> setPushAlertsEnabled(bool enabled) async {
+    if (_pushAlertsEnabled == enabled) return;
+    _pushAlertsEnabled = enabled;
+    await prefs.writePushAlertsEnabled(enabled);
+    notifyListeners();
+    await _syncPushAlerts();
+  }
+
+  /// 前台恢复时跳过退避立即重连（网络切换同理：WS 出错后本来就会退避重连）。
+  Future<void> resumePushConnection() async {
+    if (!_pushAlertsEnabled || !isLoggedIn) return;
+    await _pushSocket?.reconnectNow();
+  }
+
+  /// 让「前台服务 + 长连接」跟当前身份对齐：登录且开关打开才跑，其余情况全部停掉。
+  Future<void> _syncPushAlerts() async {
+    if (!_pushAlertsEnabled || !isLoggedIn) {
+      await _stopPushAlerts();
+      return;
+    }
+    // 通知权限被拒 / 前台服务起不来时如实回 false：开关必须跟着回到关闭，
+    // 否则用户会以为「已开启」，实际上一条通知都发不出来。
+    final started = await _pushHost.start();
+    if (!started) {
+      _pushAlertsEnabled = false;
+      await prefs.writePushAlertsEnabled(false);
+      notifyListeners();
+      await _stopPushAlerts();
+      return;
+    }
+    final socket = _pushSocket ??= _pushSocketFactory(
+      baseUrl: _baseUrl,
+      session: _session,
+      onItem: _onPushItem,
+    );
+    await socket.start();
+    if (!_pushCatchUpRan) {
+      _pushCatchUpRan = true;
+      // 进程被杀期间没有连接：启动时用现有接口补一次「有没有漏」
+      unawaited(_catchUpPushItems());
+    }
+  }
+
+  Future<void> _stopPushAlerts() async {
+    final socket = _pushSocket;
+    _pushSocket = null;
+    _pushCatchUpRan = false;
+    await socket?.stop();
+    await _pushHost.stop();
+  }
+
+  void _onPushItem(PushItem item) {
+    unawaited(_pushHost.notify(PushNotification(
+      itemId: item.id,
+      title: item.title,
+      body: _pushBody(item),
+    )));
+    unawaited(_rememberPushItem(item.id));
+  }
+
+  String _pushBody(PushItem item) {
+    final parts = [item.category, item.obtain]
+        .whereType<String>()
+        .map((value) => value.trim())
+        .where((value) => value.isNotEmpty)
+        .toList(growable: false);
+    return parts.isEmpty ? '点击查看详情' : '${parts.join(' · ')} · 点击查看详情';
+  }
+
+  Future<void> _rememberPushItem(int id) async {
+    if (id <= _lastSeenPushItemId) return;
+    _lastSeenPushItemId = id;
+    await prefs.writeLastSeenPushItemId(id);
+  }
+
+  /// 启动兜底：拉一页最新条目，比上次通知过的 id 新就发一条汇总通知（点它打开最新那条）。
+  Future<void> _catchUpPushItems() async {
+    if (!_pushAlertsEnabled || !isLoggedIn) return;
+    try {
+      final page = await _api.items(const FeedQuery(preset: 'all', limit: 20, sort: FeedSort.newest));
+      final fresh = page.items.where((item) => item.id > _lastSeenPushItemId).toList(growable: false);
+      if (fresh.isEmpty) return;
+      final newest = fresh.first;
+      await _pushHost.notify(PushNotification(
+        itemId: newest.id,
+        title: '错过 ${fresh.length} 条更新',
+        body: newest.title,
+      ));
+      var maxId = _lastSeenPushItemId;
+      for (final item in fresh) {
+        if (item.id > maxId) maxId = item.id;
+      }
+      _lastSeenPushItemId = maxId;
+      await prefs.writeLastSeenPushItemId(maxId);
+    } on ApiFailure {
+      // 启动兜底失败不阻塞首屏；下次回前台 / 下一次通知会补上
+    }
+  }
+
+  void _openPushItem(int itemId) {
+    if (itemId <= 0) return;
+    if (_pushOpenItems.hasListener) {
+      _pushOpenItems.add(itemId);
+    } else {
+      // 冷启动：通知点击早于根导航订阅，排队等 main.dart 取
+      _queuedPushItemId = itemId;
+    }
+  }
+
+  @override
+  void dispose() {
+    final socket = _pushSocket;
+    _pushSocket = null;
+    unawaited(socket?.stop() ?? Future<void>.value());
+    unawaited(_pushHost.stop());
+    unawaited(_pushOpenItems.close());
+    super.dispose();
   }
 
   /// 来源筛选的下拉数据，成功一次就缓存。

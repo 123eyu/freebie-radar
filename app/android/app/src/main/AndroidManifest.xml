@@ -1,6 +1,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <!-- 拉列表要联网。 -->
     <uses-permission android:name="android.permission.INTERNET"/>
+    <!-- 「新条目提醒」：前台服务 + 常驻通知；Android 13+ 发通知要单独授权。 -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
     <application
         android:label="资源雷达"
         android:name="${applicationName}"
@@ -45,6 +49,11 @@
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
+        <!-- 「新条目提醒」：前台服务保活 + 常驻通知；WebSocket 在 Dart 侧。 -->
+        <service
+            android:name=".PushService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
     </application>
     <!-- Required to query activities that can process text, see:
          https://developer.android.com/training/package-visibility and

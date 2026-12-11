@@ -1,4 +1,5 @@
 import type { Context, Hono } from "hono";
+import type { UpgradeWebSocket } from "hono/ws";
 import { streamSSE } from "hono/streaming";
 import { catalogWithStatus, deleteProvider, exportAllProviders, exportProvider, importProviders, installCatalogEntry, listProviderRows, saveProvider, searchExternal, testProvider } from "./external/index.ts";
 import {
@@ -28,6 +29,7 @@ import { TitleDeduper } from "./enrich/dedup.ts";
 import { aiEnabled, config, pushEnabled } from "./config.ts";
 import { getCookieSettings, toPublicCookieStatus, updateCookieSettings, type CookieSiteKey } from "./cookie-store.ts";
 import { identityOf, loadUserStates, registerAuthRoutes, resolveIdentity, userByRssToken } from "./auth.ts";
+import { PUSH_WS_PATH, registerPushWebSocket } from "./push-ws.ts";
 import {
   createInviteCodes,
   deleteInviteCode,
@@ -1529,7 +1531,7 @@ function takeExternalQuota(key: string, limit: number, windowMs = 60_000): numbe
   return 0;
 }
 
-export function registerApi(app: Hono) {
+export function registerApi(app: Hono, options: { upgradeWebSocket?: UpgradeWebSocket } = {}) {
   registerSecurity(app);
   /**
    * 鉴权分层（顺序即优先级）：
@@ -1549,6 +1551,8 @@ export function registerApi(app: Hono) {
 
     if (path.startsWith("/api/ingest")) return next();
     if (path.startsWith("/api/auth/") || path === "/api/site/bootstrap") return next();
+    // App 长连接自己校验会话：走到这里会被下面的管理区闸门挡掉（那条只给管理凭据）。
+    if (path === PUSH_WS_PATH) return next();
 
     // 登录墙：未登录访客连读接口都拿不到（管理员用 ADMIN_TOKEN 时不受影响）
     const wall = loginWallReject(c, identity);
@@ -4090,4 +4094,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
       "user-" + user.id + "-" + mode,
     );
   });
+
+  // App 长连接：只有传入了 WebSocket 适配器才挂载（index.ts 传，纯 HTTP 测试不传）。
+  if (options.upgradeWebSocket) registerPushWebSocket(app, options.upgradeWebSocket);
 }

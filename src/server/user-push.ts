@@ -24,6 +24,7 @@ import { TitleDeduper, type DedupeEntry } from "./enrich/index.ts";
 import type { FreshItem } from "./collectors/index.ts";
 import { postWebhook as sendWebhook, validateWebhookUrl } from "./webhook.ts";
 import { buildCategoryMultipliers, reorderByPreference } from "./personalize.ts";
+import { broadcastPersonalPush, invalidatePersonalPushUserCache, toPushItemPayload } from "./push-ws.ts";
 
 /* ------------------------------------------------------------------ *
  * 个人推送配置
@@ -191,6 +192,8 @@ export function saveUserPushConfig(userId: number, patch: UserPushPatch): UserPu
     dailyEnabled ? 1 : 0,
     now,
   );
+  // 全局群推的广播对象按「是否有 enabled 个人配置」筛选，保存后立即失效缓存
+  invalidatePersonalPushUserCache();
   return getUserPushConfig(userId);
 }
 
@@ -466,6 +469,20 @@ async function sendToUser(user: ActiveUser, text: string): Promise<void> {
   }
 }
 
+/**
+ * 个人推送投递成功之后的 App 广播。
+ *
+ * 调用点都在 `markSent` 之后：广播失败只打日志，绝不能把已经发出去的个人推送
+ * 标成失败（`broadcastPersonalPush` 自己也吞异常，这里是第二道保险）。
+ */
+function broadcastPersonalPushSafely(userId: number, item: FreshItem): void {
+  try {
+    broadcastPersonalPush(userId, toPushItemPayload(item));
+  } catch (err) {
+    console.warn("[user-push] App 长连接广播失败:", err instanceof Error ? err.message : err);
+  }
+}
+
 function logUserPush(userId: number, kind: string, itemIds: number[], text: string, ok: boolean, error: string | null, reason: string | null): void {
   run(
     "INSERT INTO user_push_logs (user_id, kind, item_ids, text, count, ok, error, reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -571,6 +588,7 @@ async function dispatchForUser(user: ActiveUser, sourceId: string, fresh: FreshI
       await sendToUser(user, text);
       markSent(user.userId, [it.id]);
       logUserPush(user.userId, "instant", [it.id], text, true, null, reason);
+      broadcastPersonalPushSafely(user.userId, it);
       sent += 1;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -756,6 +774,7 @@ async function deliverClaimedUserBatch(
     // 成功：markSent 顺带更新 last_pushed_at；认领记录由 flushOneUser 的 finally 统一释放
     markSent(user.userId, picked.map((p) => p.item.id));
     logUserPush(user.userId, "batch", picked.map((p) => p.item.id), text, true, null, null);
+    for (const p of picked) broadcastPersonalPushSafely(user.userId, p.item);
     run("UPDATE user_push_configs SET last_flush_at = ? WHERE user_id = ?", new Date().toISOString(), user.userId);
     console.log(`[user-push] 用户 ${user.userId} 攒批推送 ${picked.length} 条`);
     return picked.length;

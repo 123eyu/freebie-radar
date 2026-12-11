@@ -11,6 +11,7 @@ import { isBlocked, loadActiveBlockRules } from "./enrich/blocklist.ts";
 import { isPermanentTelegramError, sendTelegram } from "./telegram.ts";
 import type { FreshItem } from "./collectors/index.ts";
 import { CATEGORY_SET, KIND_ORDER, OBTAIN_SET } from "../shared/taxonomy.ts";
+import { broadcastGlobalPush, toPushItemPayload } from "./push-ws.ts";
 
 /* ------------------------------------------------------------------ *
  * 推送设置（存在 settings 表，网页可改，无需重启）
@@ -1235,6 +1236,7 @@ export async function pushInstant(sourceId: string, fresh: FreshItem[]): Promise
       const now = new Date().toISOString();
       run("UPDATE items SET pushed_at = ?, title_key = ? WHERE id = ?", now, titleKey(it.title), it.id);
       logPush("instant", [it.id], text, 1, true, null, reason);
+      broadcastGlobalPushSafely([it]);
       sent += 1;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1498,6 +1500,7 @@ status: string;
         logPush("batch", segmentIds, segment.text, segmentItems.length, true, null, summarizeReasons(segmentItems.map((q) => q.reason)));
       });
       sentCount += segmentItems.length;
+      broadcastGlobalPushSafely(segmentItems.map((q) => q.item));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const where = segments.length > 1 ? `第 ${index + 1}/${segments.length} 段（${segmentIds.length} 条）` : `${segmentIds.length} 条`;
@@ -1567,6 +1570,20 @@ function logPush(
     reason?.slice(0, 300) ?? null,
     new Date().toISOString(),
   );
+}
+
+/**
+ * 全站群推投递成功之后的 App 广播：只发给「在线且没有 enabled 个人推送配置」的用户，
+ * 有个人规则的人走 user-push 的那条路，不会被群推再刷一遍。
+ * 投递标记（pushed_at / 待发行）已经写完，广播失败只打日志。
+ */
+function broadcastGlobalPushSafely(items: readonly FreshItem[]): void {
+  if (!items.length) return;
+  try {
+    broadcastGlobalPush(items.map((item) => toPushItemPayload(item)));
+  } catch (err) {
+    console.warn("[push] App 长连接广播失败:", err instanceof Error ? err.message : err);
+  }
 }
 
 export function recentPushLog(limit = 30) {

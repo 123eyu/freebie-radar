@@ -84,6 +84,11 @@ android {
     }
 }
 
+dependencies {
+    // 只给 `src/test` 的纯 Kotlin 单测用（PendingItemQueue 的顺序/不丢条目），不进 APK。
+    testImplementation("junit:junit:4.13.2")
+}
+
 kotlin {
     compilerOptions {
         jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17

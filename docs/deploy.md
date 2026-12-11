@@ -172,6 +172,40 @@ radar.example.com {
 }
 ```
 
+### App 长连接（`GET /api/push/ws`）
+
+App 的「新条目提醒」不是第三方推送，而是 App 自己维持一条 WebSocket：握手复用 `radar_session` Cookie，
+未登录/会话失效会被 401 拒掉。反向代理必须显式转发升级头，并给空闲连接留出心跳余量——
+服务端每 30 秒发一次 `{"type":"ping"}`、90 秒没收到任何客户端消息就关连接，
+所以 `proxy_read_timeout` 至少 90 秒（建议 120 秒以上）。
+
+Nginx：
+
+```nginx
+location /api/push/ws {
+    proxy_pass http://127.0.0.1:8788;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_read_timeout 120s;
+    proxy_send_timeout 120s;
+}
+```
+
+Caddy 默认就会转发 WebSocket 升级头，`reverse_proxy 127.0.0.1:8788` 无需额外配置；
+如果前面还有 CDN / 云负载均衡，需要确认它没有把空闲连接在 90 秒内掐断（常见 CDN 默认 60–100 秒）：
+必要时把源站与边缘的空闲超时一起调大，否则客户端会不停地退避重连。
+
+**已知限制**：连接表在进程内存里，进程重启后客户端按退避自动重连（1s→2s→…→60s，上限 60 秒）；
+多副本部署时每个副本只广播自己持有的连接；同一账号最多 8 条连接，第 9 条会踢掉最旧的那条。
+服务端每次心跳会定期复核会话（默认每 10 拍、约 5 分钟一次）：会话被删、账号被停用、站点暂停个人端时，
+连接会在下一拍被主动断开，客户端按退避重连会拿到 401。
+App 进程被系统杀掉期间收不到通知（没有第三方推送兜底），国产 ROM 还需要用户把 App 加入电池白名单；
+从最近任务里划掉 App 后常驻通知会消失、收不到后台提醒，需要重新打开 App；
+Android 15 起 `dataSync` 前台服务有「6 小时 / 24 小时」运行限额，到点系统会回调并停掉服务，
+之后同样收不到，直到下次打开 App。
+
 ## 常用运维命令
 
 ```bash

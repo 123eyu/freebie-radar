@@ -1,12 +1,17 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import 'api.dart';
+import 'app_config.dart';
 import 'app_state.dart';
 import 'auth_links.dart';
 import 'pages/feed_page.dart';
+import 'pages/item_detail_page.dart';
 import 'pages/login_page.dart';
-import 'widgets/error_view.dart';
+import 'storage.dart';
 import 'theme.dart';
+import 'widgets/error_view.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -30,29 +35,43 @@ class RadarApp extends StatefulWidget {
   State<RadarApp> createState() => _RadarAppState();
 }
 
-class _RadarAppState extends State<RadarApp> {
+class _RadarAppState extends State<RadarApp> with WidgetsBindingObserver {
+  final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
   AppState? _state;
+  StreamSubscription<int>? _pushItems;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _boot();
+  }
+
+  /// 前台恢复：后台期间连接可能已被系统或代理掐断，跳过退避立即重连。
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) return;
+    unawaited(_state?.resumePushConnection() ?? Future<void>.value());
   }
 
   Future<void> _boot() async {
     final injected = widget.state;
     if (injected != null) {
       setState(() => _state = injected);
+      _listenPushItems(injected);
       await injected.start();
       await _consumeAuthLink(injected);
       return;
     }
-    final state = await AppState.create();
-    if (!mounted) {
-      state.dispose();
-      return;
-    }
+
+    // 先同步建一个默认站点的 AppState：首帧就能渲染出 AppScope + MaterialApp，
+    // 结构从第一帧起保持稳定。否则「先空 MaterialApp、后有状态换 AppScope」会让
+    // 带 GlobalKey 的 Navigator 被复用，停留在第一帧的启动页（长连接/通知要这个 key）。
+    final state = AppState(prefs: LocalPrefs(PrefsKeyValueStore()), baseUrl: AppConfig.defaultBaseUrl);
     setState(() => _state = state);
+    _listenPushItems(state);
+    // 本地存过别的接口地址再切过去；没存过就是默认值，不额外发请求
+    await state.applyStoredBaseUrl();
     await state.start();
     await _consumeAuthLink(state);
   }
@@ -74,14 +93,50 @@ class _RadarAppState extends State<RadarApp> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _pushItems?.cancel();
     if (widget.state == null) _state?.dispose();
     super.dispose();
+  }
+
+  /// 订阅「点通知打开条目」：走现有详情页，不新造一套导航。
+  void _listenPushItems(AppState state) {
+    _pushItems?.cancel();
+    _pushItems = state.pushOpenItems.listen((id) => unawaited(_openItemById(id)));
+    final queued = state.takeQueuedPushItem();
+    if (queued != null) unawaited(_openItemById(queued));
+  }
+
+  Future<void> _openItemById(int id) async {
+    final state = _state;
+    if (state == null) return;
+    try {
+      final item = await state.api.item(id);
+      if (!mounted) return;
+      // 冷启动时首帧可能还没建好 Navigator
+      var navigator = _navigatorKey.currentState;
+      if (navigator == null) {
+        await WidgetsBinding.instance.endOfFrame;
+        navigator = _navigatorKey.currentState;
+      }
+      if (navigator == null) return;
+      await navigator.push(MaterialPageRoute<void>(
+        builder: (_) => ItemDetailPage(
+          item: item,
+          // 从通知进来的详情页没有列表上下文，状态改动由详情页自己负责展示
+          onChanged: (_, {removed = false}) {},
+        ),
+      ));
+    } on ApiFailure catch (error) {
+      debugPrint('打开推送条目 $id 失败：${error.message}');
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final state = _state;
     final app = MaterialApp(
+      navigatorKey: _navigatorKey,
       title: '资源雷达',
       debugShowCheckedModeBanner: false,
       theme: buildTheme(Brightness.light),

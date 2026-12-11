@@ -13,6 +13,7 @@ import '../widgets/item_tile.dart';
 import 'filter_sheet.dart';
 import 'item_detail_page.dart';
 import 'login_page.dart';
+import 'push_settings_page.dart';
 
 /// 首屏：频道 tab + 搜索 + 筛选 + 列表。
 ///
@@ -181,6 +182,12 @@ class _FeedPageState extends State<FeedPage> {
     );
   }
 
+  Future<void> _openPushSettings() async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(builder: (_) => const PushSettingsPage()),
+    );
+  }
+
   Future<void> _openBaseUrlDialog() async {
     final value = await BaseUrlDialog.show(context, _state.baseUrl);
     if (value == null || !mounted) return;
@@ -214,6 +221,8 @@ class _FeedPageState extends State<FeedPage> {
                   }
                 case 'base':
                   await _openBaseUrlDialog();
+                case 'alerts':
+                  await _openPushSettings();
               }
             },
             itemBuilder: (context) => [
@@ -224,6 +233,7 @@ class _FeedPageState extends State<FeedPage> {
                 )
               else if (_state.loginEnabled)
                 const PopupMenuItem<String>(value: 'login', child: Text('登录')),
+              if (_state.isLoggedIn) const PopupMenuItem<String>(value: 'alerts', child: Text('新条目提醒')),
               const PopupMenuItem<String>(value: 'base', child: Text('修改接口地址')),
               if (_state.isLoggedIn) const PopupMenuItem<String>(value: 'logout', child: Text('退出登录')),
             ],

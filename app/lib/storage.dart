@@ -111,6 +111,8 @@ class LocalPrefs {
 
   static const _baseUrlKey = 'base_url';
   static const _lastPresetKey = 'last_preset';
+  static const _pushAlertsKey = 'push_alerts_enabled';
+  static const _pushLastSeenKey = 'push_last_seen_item_id';
 
   /// 游客已读按站点分开：换接口地址后，A 站的条目 id 在 B 站毫无意义。
   static String guestReadKey(String siteKey) => 'guest_read_ids|$siteKey';
@@ -124,6 +126,16 @@ class LocalPrefs {
   Future<String?> readLastPreset() => _store.get(_lastPresetKey);
 
   Future<void> writeLastPreset(String preset) => _store.write(_lastPresetKey, preset);
+
+  /// 「新条目提醒」开关：设备级偏好，不跟站点走（换站点不应该悄悄开始后台常驻）。
+  Future<bool> readPushAlertsEnabled() async => (await _store.get(_pushAlertsKey)) == '1';
+
+  Future<void> writePushAlertsEnabled(bool enabled) => _store.write(_pushAlertsKey, enabled ? '1' : null);
+
+  /// 上一次通过推送通知过的最大条目 id：App 启动时用它判断「有没有漏掉」。
+  Future<int> readLastSeenPushItemId() async => int.tryParse(await _store.get(_pushLastSeenKey) ?? '') ?? 0;
+
+  Future<void> writeLastSeenPushItemId(int id) => _store.write(_pushLastSeenKey, '$id');
 
   /// 游客已读的条目 id。损坏的旧数据按空集合处理，不让它把首页拖垮。
   Future<Set<int>> readGuestReadIds(String siteKey) async {

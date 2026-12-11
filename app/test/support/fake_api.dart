@@ -40,6 +40,8 @@ class FakeRadarApi implements RadarApi {
 
   /// 抛错开关：设置后对应接口直接抛 [ApiFailure]。
   String? bootstrapError;
+  /// 抛非 [ApiFailure]（模拟 `_json` 直接抛 HttpException / SocketException 这类未包装异常）。
+  Object? bootstrapThrow;
   String? taxonomyError;
   String? itemsError;
 
@@ -56,6 +58,7 @@ class FakeRadarApi implements RadarApi {
 
   @override
   Future<SiteBootstrap> bootstrap() async {
+    if (bootstrapThrow != null) throw bootstrapThrow!;
     if (bootstrapError != null) throw ApiFailure(bootstrapError!);
     return SiteBootstrap(
       siteMode: siteMode,
@@ -139,11 +142,15 @@ class FakeRadarApi implements RadarApi {
     return logged;
   }
 
+  /// 模拟「登出请求网络失败」：与真实现一致，本地会话照样先清掉，再把异常抛出去。
+  String? logoutError;
+
   @override
   Future<void> logout() async {
     loggedOutCalls.add('logout');
     loggedIn = false;
     user = null;
+    if (logoutError != null) throw ApiFailure(logoutError!);
   }
 
   @override
