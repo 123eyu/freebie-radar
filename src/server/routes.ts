@@ -73,6 +73,7 @@ import {
   ingestItems,
   markSourceFailure,
   runSource,
+  type RunDrops,
 } from "./collectors/index.ts";
 import type { RawItem } from "./collectors/types.ts";
 import { formatDigestText, lastDigests, runDaily, runWeekly } from "./digest.ts";
@@ -2591,9 +2592,28 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   );
 
 
+  /**
+   * runs.drops 是 JSON 文本（见 collectors/index.ts 的 RunDrops）。读侧就地解析成对象，
+   * 看板与 CI 不必再 JSON.parse 一遍。老库这一列是 NULL、或被人手工改坏时回落 null ——
+   * 一条观测字段不该让列表接口 500。
+   */
+  const parseDrops = (raw: unknown): RunDrops | null => {
+    if (typeof raw !== "string" || raw.length === 0) return null;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as RunDrops) : null;
+    } catch {
+      return null;
+    }
+  };
+
   app.get("/api/runs", (c) => {
     const limit = Math.min(Math.max(Number(c.req.query("limit") ?? 50), 1), 200);
-    return c.json({ runs: all("SELECT * FROM runs ORDER BY id DESC LIMIT ?", limit) });
+    const runs = all<Record<string, unknown>>("SELECT * FROM runs ORDER BY id DESC LIMIT ?", limit).map((row) => ({
+      ...row,
+      drops: parseDrops(row.drops),
+    }));
+    return c.json({ runs });
   });
 
   // ---- 订阅 ----

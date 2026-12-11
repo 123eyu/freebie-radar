@@ -425,7 +425,7 @@ async function dispatchFresh(
   );
   log(`[${sourceId}] ${nonNoise.length}/${fresh.length} 条入 AI 异步审核队列`);
 }
-export function ingestItems(sourceId: string, items: RawItem[]): { inserted: number; skipped: number } {
+export function ingestItems(sourceId: string, items: RawItem[]): { inserted: number; skipped: number; drops: RunDrops } {
   ensureSources();
   const startedAt = new Date().toISOString();
   const t0 = Date.now();
@@ -439,8 +439,8 @@ export function ingestItems(sourceId: string, items: RawItem[]): { inserted: num
     }
     const durationMs = Date.now() - t0;
     run(
-      "UPDATE runs SET finished_at = ?, status = 'ok', fetched = ?, inserted = ?, skipped = ?, duration_ms = ? WHERE id = ?",
-      new Date().toISOString(), items.length, saved.inserted, saved.skipped, durationMs, runId,
+      "UPDATE runs SET finished_at = ?, status = 'ok', fetched = ?, inserted = ?, skipped = ?, drops = ?, duration_ms = ? WHERE id = ?",
+      new Date().toISOString(), items.length, saved.inserted, saved.skipped, JSON.stringify(saved.drops), durationMs, runId,
     );
     run("UPDATE sources SET last_run_at = ?, last_status = 'ok', last_error = NULL WHERE id = ?", startedAt, sourceId);
     return saved;
@@ -608,6 +608,8 @@ export type RunSummary = {
   fetched: number;
   inserted: number;
   skipped: number;
+  /** skipped 的四个分环节出口，见 RunDrops */
+  drops: RunDrops;
   durationMs: number;
   error: string | null;
   cursor: string | null;
@@ -644,12 +646,39 @@ export type FreshItem = {
   publishedAt?: string | null;
 };
 
+/**
+ * 一次采集里「被抓到、却没有写成一条条目」的四个出口，分环节计数。
+ *
+ * 为什么必须拆开：`runs.skipped` 原来是这四件事的和，于是「源在空转」和「源一切正常」
+ * 在监控上长得一模一样 —— v2ex-free 连续 1.5 天 fetched=10 / inserted=0 / skipped=10，
+ * 看着像抓不到，实际全是 existing（同 10 个帖每轮刷新一遍）。分开记账之后，
+ * 「existing 占满」= 窗口没变、「stale 占满」= 保留策略已经不收这段历史、
+ * 「unique 占满」= 同一条链接被别的源先占了、「invalid 占满」= 采集器吐了空标题/空 URL。
+ */
+export type RunDrops = {
+  /** enrichItem 返回 null：标题清洗后为空，或 URL 归一化后为空 */
+  invalid: number;
+  /** 同 source_id + external_id 已存在：本轮只刷新，属于正常稳态，不是丢数据 */
+  existing: number;
+  /** published_at 早于保留线：入库也活不过下一次清理，直接丢 */
+  stale: number;
+  /** url_key 撞唯一索引：这条链接已经被（本源的）另一行占用 */
+  unique: number;
+};
+
+/** 日志用：全 0 时返回空串，别把常态写成噪声 */
+function dropsText(drops: RunDrops): string {
+  const parts = Object.entries(drops).filter(([, n]) => n > 0);
+  if (!parts.length) return "";
+  return " drops={" + parts.map(([k, n]) => `"${k}":${n}`).join(",") + "}";
+}
 
 function persist(
   sourceId: string,
   items: RawItem[],
   aiMap?: Map<number, AiVerdict> | null,
-): { inserted: number; skipped: number; fresh: FreshItem[] } {
+): { inserted: number; skipped: number; drops: RunDrops; fresh: FreshItem[] } {
+  const drops: RunDrops = { invalid: 0, existing: 0, stale: 0, unique: 0 };
   let inserted = 0;
   const fresh: FreshItem[] = [];
   let skipped = 0;
@@ -668,6 +697,7 @@ function persist(
       const e = enrichItem(raw, sourceId, srcHints);
       if (!e) {
         skipped += 1;
+        drops.invalid += 1;
         continue;
       }
 
@@ -857,12 +887,14 @@ const scoreCtx = {
         // 更新路径也要重算屏蔽命中：标题/摘要可能变了，status 也可能在 active/expired 之间翻转
         touchedRows.push({ id: existing.id, source_id: sourceId, title: e.title, summary: e.summary ?? null });
         skipped += 1;
+        drops.existing += 1;
         continue;
       }
       if (e.publishedAt) {
         const pubMs = Date.parse(e.publishedAt);
         if (!Number.isNaN(pubMs) && pubMs < staleCutoffMs) {
           skipped += 1;
+          drops.stale += 1;
           continue;
         }
       }
@@ -929,6 +961,7 @@ canonicalId: null,
       } catch (err) {
         if (/UNIQUE/i.test(String(err))) {
           skipped += 1;
+          drops.unique += 1;
         } else {
           throw err;
         }
@@ -947,7 +980,7 @@ canonicalId: null,
       console.error("[blocklist] 写入屏蔽结果失败:", err instanceof Error ? err.message : String(err));
     }
   }
-  return { inserted, skipped, fresh };
+  return { inserted, skipped, drops, fresh };
 }
 
 export async function runSource(
@@ -980,6 +1013,7 @@ export async function runSource(
   let fetched = 0;
   let inserted = 0;
   let skipped = 0;
+  let drops: RunDrops = { invalid: 0, existing: 0, stale: 0, unique: 0 };
   let error: string | null = null;
   let cursor = source.cursor;
 
@@ -996,6 +1030,7 @@ export async function runSource(
     const saved = persist(sourceId, result.items, null);
     inserted = saved.inserted;
     skipped = saved.skipped;
+    drops = saved.drops;
     if (saved.fresh.length) {
       await dispatchFresh(sourceId, saved.fresh, log);
     }
@@ -1013,12 +1048,13 @@ export async function runSource(
   const finishedAt = new Date().toISOString();
 
   run(
-    "UPDATE runs SET finished_at = ?, status = ?, fetched = ?, inserted = ?, skipped = ?, duration_ms = ?, error = ? WHERE id = ?",
+    "UPDATE runs SET finished_at = ?, status = ?, fetched = ?, inserted = ?, skipped = ?, drops = ?, duration_ms = ?, error = ? WHERE id = ?",
     finishedAt,
     status,
     fetched,
     inserted,
     skipped,
+    JSON.stringify(drops),
     durationMs,
     error,
     runId,
@@ -1033,12 +1069,12 @@ export async function runSource(
   );
 
   log(
-    `[collect] ${sourceId} fetched=${fetched} inserted=${inserted} skipped=${skipped} duration=${durationMs}ms status=${status}${
+    `[collect] ${sourceId} fetched=${fetched} inserted=${inserted} skipped=${skipped} duration=${durationMs}ms status=${status}${dropsText(drops)}${
       error ? ` error=${error}` : ""
     }`,
   );
 
-  return { sourceId, status, fetched, inserted, skipped, durationMs, error, cursor };
+  return { sourceId, status, fetched, inserted, skipped, drops, durationMs, error, cursor };
 }
 
 export async function runAll(
@@ -1058,7 +1094,7 @@ export async function runAll(
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       (options.log ?? console.log)(`[collect] ${id} 启动失败: ${message}`);
-      out.push({ sourceId: id, status: "failed", fetched: 0, inserted: 0, skipped: 0, durationMs: 0, error: message, cursor: null });
+      out.push({ sourceId: id, status: "failed", fetched: 0, inserted: 0, skipped: 0, drops: { invalid: 0, existing: 0, stale: 0, unique: 0 }, durationMs: 0, error: message, cursor: null });
     }
     // 源之间留间隔：Reddit 一类站点对同 IP 连续请求会返回 429
     if (config.sourceGapMs > 0) await new Promise((r) => setTimeout(r, config.sourceGapMs));

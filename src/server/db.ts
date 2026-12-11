@@ -80,6 +80,7 @@ const MIGRATIONS: MigrationEntry[] = [
     fetched      INTEGER NOT NULL DEFAULT 0,
     inserted     INTEGER NOT NULL DEFAULT 0,
     skipped      INTEGER NOT NULL DEFAULT 0,
+    drops        TEXT,
     duration_ms  INTEGER,
     error        TEXT
   );
@@ -881,6 +882,19 @@ const MIGRATIONS: MigrationEntry[] = [
     if (tableColumns(conn, "app_auth_codes").includes("code_challenge")) return;
     conn.exec("ALTER TABLE app_auth_codes ADD COLUMN code_challenge TEXT");
   }),
+  /**
+   * v53：采集运行记录补「分环节丢弃计数」（`runs.drops`）。
+   *
+   * 起因是一次误判：线上 v2ex-free 连续 1.5 天 fetched=10 / inserted=0 / skipped=10，
+   * 看着像「源空转了」，实际这 10 条全是 existing（同一个帖每轮刷新一遍），
+   * 真正被丢掉的（发布时间早于保留线、URL 撞唯一索引、清洗后空标题）
+   * 在 skipped 这一个数里完全分不出来 —— 只能连上机器手工查库才能判断，太贵。
+   *
+   * 现在 skipped 仍保留（保持既有语义与看板），另外把四个出口写进 drops：
+   * `{"invalid":n,"existing":n,"stale":n,"unique":n}`，/api/runs 直接读得到。
+   * 老库靠列存在性检查补列，回拨 user_version 重放时直接空转。
+   */
+  guarded((conn) => repairRunsDropsColumn(conn)),
 ];
 /**
  * 迁移链的段数 = 最新 user_version。
@@ -1270,6 +1284,24 @@ function repairItemsDedupBucket(conn: DatabaseSync): void {
 
 
 /**
+ * runs.drops —— 一次采集里被丢掉的条目按环节计数（JSON，见 collectors/index.ts 的 RunDrops）。
+ *
+ * 只做 ADD COLUMN，不重建表：这一列是纯观测字段，缺了不影响任何写入，读到 null 就当没有。
+ * `ALTER TABLE ADD COLUMN` 没有 IF NOT EXISTS，所以走列存在性检查，回拨 user_version 重放只会空转。
+ *
+ * 幂等性还有一个用途：v53 之前建的库（含生产）在升级时会跑 v53 一次，
+ * 而半成品库（user_version 已越过 v44 却没补列）由 structureRepairMigration 兜底调一次。
+ */
+function repairRunsDropsColumn(conn: DatabaseSync): void {
+  // structureRepairMigration 的约定是「表没建全就什么都不做」：runs 缺失时
+  // PRAGMA table_info 会安静地返回空数组，接着 ALTER TABLE runs 就会撞 no such table，
+  // 把本来只是想自检的启动路径变成 crash loop。
+  if (!tableExists(conn, "runs")) return;
+  if (tableColumns(conn, "runs").includes("drops")) return;
+  conn.exec("ALTER TABLE runs ADD COLUMN drops TEXT");
+}
+
+/**
  * user_item_states.liked —— 公开站点赞信号（v40；v44 补列时也走这里）。
  *
  * 与 items.liked 同属 REQUIRED_COLUMNS，所以修复体必须也在 v44/v45 里跑一遍：
@@ -1351,6 +1383,9 @@ function structureRepairMigration(conn: DatabaseSync): void {
   // v48 的读路径索引也在这里补一次：索引缺失不会让查询报错，只会悄悄退化成全表扫，
   // 「版本号到了、索引没到」这种半成品必须能自愈，否则用户只会觉得「升级后一直很慢」。
   repairItemsReadPathIndexes(conn);
+  // runs.drops：分环节丢弃计数（见 RunDrops）。老库靠这里补列，不推进 user_version ——
+  // 它只是「让 /api/runs 能解释自己」，缺了不影响任何写入，天然可重放。
+  repairRunsDropsColumn(conn);
 }
 
 /**
