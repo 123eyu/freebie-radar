@@ -483,7 +483,7 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
 }
 
 /// 第三方登录品牌小图标：20×20 单色 `ink950` 剪影风格，不引 SVG 依赖。
-/// GitHub 画标准 Octocat 轮廓，LINUX DO 画圆角方块 + 字母 L，两个按钮视觉重量一致。
+/// GitHub 画标准 Octocat 轮廓，LINUX DO 画透明底描边方框 + 字母 L，两个按钮视觉重量一致。
 class ProviderBrandIcon extends StatelessWidget {
   const ProviderBrandIcon({
     super.key,
@@ -556,22 +556,20 @@ class _LinuxDoMarkPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final rect = Rect.fromLTWH(0.5, 0.5, size.width - 1, size.height - 1);
-    final rrect = RRect.fromRectAndRadius(rect, Radius.circular(size.width * 0.22));
-    canvas.drawRRect(rrect, Paint()..color = color);
+    // 透明底 + 单色描边方框与字母 L，深浅色下都没有实心亮块。
+    final stroke = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = size.width * 0.085
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+    final rect = Rect.fromLTWH(size.width * 0.08, size.width * 0.08, size.width * 0.84, size.width * 0.84);
+    canvas.drawRRect(RRect.fromRectAndRadius(rect, Radius.circular(size.width * 0.2)), stroke);
     final l = Path()
-      ..moveTo(size.width * 0.36, size.height * 0.26)
-      ..lineTo(size.width * 0.36, size.height * 0.74)
-      ..lineTo(size.width * 0.68, size.height * 0.74);
-    canvas.drawPath(
-      l,
-      Paint()
-        ..color = Colors.white
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = size.width * 0.11
-        ..strokeCap = StrokeCap.round
-        ..strokeJoin = StrokeJoin.round,
-    );
+      ..moveTo(size.width * 0.37, size.height * 0.28)
+      ..lineTo(size.width * 0.37, size.height * 0.72)
+      ..lineTo(size.width * 0.68, size.height * 0.72);
+    canvas.drawPath(l, stroke);
   }
 
   @override

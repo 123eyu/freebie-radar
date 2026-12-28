@@ -91,6 +91,20 @@ class _BlockRulesPageState extends State<BlockRulesPage> {
     }
   }
 
+  Future<void> _confirmDelete(UserBlockRule rule) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('删除规则？'),
+        content: Text('确定删除屏蔽词「${rule.pattern}」吗？'),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(context).pop(false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.of(context).pop(true), child: const Text('删除')),
+        ],
+      ),
+    );
+    if (ok == true) await _delete(rule);
+  }
   Future<void> _delete(UserBlockRule rule) async {
     if (_busy) return;
     setState(() => _busy = true);
@@ -130,7 +144,6 @@ class _BlockRulesPageState extends State<BlockRulesPage> {
                         onSubmitted: (_) => unawaited(_add()),
                         style: AppType.body.copyWith(color: colors.ink950),
                         decoration: const InputDecoration(
-                          counterText: '',
                           hintText: '输入要屏蔽的关键词',
                         ),
                       ),
@@ -231,7 +244,7 @@ class _BlockRulesPageState extends State<BlockRulesPage> {
                         IconButton(
                           tooltip: '删除 ${rules[i].pattern}',
                           icon: Icon(Icons.delete_outline, size: 20, color: colors.ink400),
-                          onPressed: _busy ? null : () => unawaited(_delete(rules[i])),
+                          onPressed: _busy ? null : () => unawaited(_confirmDelete(rules[i])),
                         ),
                       ],
                     ),

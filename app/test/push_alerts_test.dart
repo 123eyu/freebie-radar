@@ -111,6 +111,52 @@ void main() {
     await waitUntil(() => !host.running);
   });
 
+  test('前台服务被系统停止/超时回调 running=false：开关回弹且长连接与服务停止', () async {
+    final api = FakeRadarApi()..loggedIn = true;
+    final host = NoopPushNotificationHost();
+    final sockets = <FakeSocket>[];
+    final state = AppState(
+      prefs: LocalPrefs(MemoryKeyValueStore()),
+      baseUrl: 'http://radar.test',
+      apiFactory: (_, _) => api,
+      sessionFactory: (_) => MemorySessionCookieStore('session-1'),
+      pushHost: host,
+      pushSocketFactory: ({
+        required String baseUrl,
+        required SessionCookieStore session,
+        required void Function(PushItem item) onItem,
+      }) =>
+          PushSocketClient(
+        baseUrl: baseUrl,
+        session: session,
+        onItem: onItem,
+        opener: (uri, headers) async {
+          final socket = FakeSocket();
+          sockets.add(socket);
+          return socket;
+        },
+        backoff: (_) => const Duration(milliseconds: 5),
+      ),
+    );
+    await state.start();
+    await state.login('lan', 'secret');
+    await state.setPushAlertsEnabled(true);
+    await waitUntil(() => sockets.isNotEmpty && host.running);
+
+    // 服务仍存活时的 running=true 不误关开关。
+    host.emitServiceState(true);
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(state.pushAlertsEnabled, isTrue);
+
+    // Android 15 onTimeout / onDestroy 回调 running=false。
+    host.emitServiceState(false);
+    await waitUntil(() => !state.pushAlertsEnabled);
+    await waitUntil(() => sockets.single._closed.isCompleted);
+    expect(host.running, isFalse);
+    expect(await state.prefs.readPushAlertsEnabled(), isFalse);
+    state.dispose();
+  });
+
   test('退出登录停服务与长连接；未登录时开开关不会连', () async {
     final api = FakeRadarApi();
     final host = NoopPushNotificationHost();

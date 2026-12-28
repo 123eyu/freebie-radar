@@ -9,14 +9,13 @@ import 'package:radar/widgets/item_tile.dart';
 
 /// 列表缩略图槽位：有图 / 无图 / 加载失败三种状态必须长得一样。
 ///
-/// 之前是「有图才占位、没图直接左对齐、图挂了留一个浅灰框」，结果左边距不齐、
-/// 看起来像图挂了一半。现在三种状态共用一个 48×48 的槽，无图与失败都渲染
-/// [CategoryGlyph]，这里把「尺寸一致 / 行高一致 / 失败 == 无图」钉住。
+/// 看起来像图挂了一半。现在三种状态共用一个 40×40 的槽，文字起点对齐；
+/// 无图与失败渲染透明底线性 [CategoryGlyph]（不铺灰底方块）。
 void main() {
   final now = DateTime(2026, 12, 11, 10);
 
   group('缩略图槽位', () {
-    testWidgets('有图与无图的行渲染高度一致，槽位都是 48×48', (tester) async {
+    testWidgets('有图与无图的行渲染高度一致，槽位都是 40×40', (tester) async {
       await _pumpTiles(tester, [
         _item(id: 1, imageUrl: 'https://radar.test/a.png'),
         _item(id: 2),
@@ -36,7 +35,7 @@ void main() {
       expect(tester.getSize(thumbs.at(1)), const Size(ItemThumb.size, ItemThumb.size));
     });
 
-    testWidgets('有图的槽位里先渲染 Image（cover 裁切），尺寸同样是 48×48', (tester) async {
+    testWidgets('有图的槽位里先渲染 Image（cover 裁切），尺寸同样是 40×40', (tester) async {
       await _pumpTiles(tester, [_item(id: 1, imageUrl: 'https://radar.test/a.png')]);
 
       // 第一帧还没走到网络失败：这时槽里是真正的图片部件。
@@ -78,33 +77,44 @@ void main() {
       expect(find.byType(ItemThumb), findsNWidgets(2));
     });
 
-    testWidgets('深色下占位用深色淡底 + ink500 图标', (tester) async {
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: buildTheme(Brightness.dark),
-          home: Scaffold(
-            backgroundColor: AppColors.dark.surface,
-            body: ItemTile(
-              item: _item(id: 1, category: 'ai'),
-              read: false,
-              categoryLabel: 'AI 额度',
-              onTap: () {},
-              now: now,
+    testWidgets('无图占位背景透明不铺灰块，深色用 ink400 线条图标', (tester) async {
+      for (final brightness in Brightness.values) {
+        final colors = brightness == Brightness.dark ? AppColors.dark : AppColors.light;
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildTheme(brightness),
+            home: Scaffold(
+              backgroundColor: colors.surface,
+              body: ItemTile(
+                item: _item(id: 1, category: 'ai'),
+                read: false,
+                categoryLabel: 'AI 额度',
+                onTap: () {},
+                now: now,
+              ),
             ),
           ),
-        ),
-      );
+        );
+        await tester.pumpAndSettle();
 
-      final box = tester.widget<Container>(
-        find.descendant(of: find.byType(CategoryGlyph), matching: find.byType(Container)).first,
-      );
-      final decoration = box.decoration! as BoxDecoration;
-      expect(decoration.color, AppColors.dark.thumb);
-      expect(decoration.color, isNot(AppColors.dark.surfaceSubtle));
+        expect(find.descendant(of: find.byType(CategoryGlyph), matching: find.byType(Container)), findsNothing);
+        expect(find.descendant(of: find.byType(CategoryGlyph), matching: find.byType(ColoredBox)), findsNothing);
+        final icon = tester.widget<Icon>(find.byIcon(Icons.auto_awesome_outlined));
+        expect(icon.color, colors.ink400);
+        expect(icon.size, 20);
+        expect(tester.getSize(find.byType(CategoryGlyph)), const Size(40, 40));
+      }
+    });
 
-      final icon = tester.widget<Icon>(find.byIcon(Icons.auto_awesome_outlined));
-      expect(icon.color, AppColors.dark.ink500);
-      expect(icon.size, 22);
+    testWidgets('有图与无图条目的标题起点一致', (tester) async {
+      await _pumpTiles(tester, [
+        _item(id: 1, imageUrl: 'https://radar.test/a.png'),
+        _item(id: 2),
+      ]);
+      final title = find.text('农行「齐鼓农冬抢好礼」');
+      expect(tester.getTopLeft(title.at(0)).dx, tester.getTopLeft(title.at(1)).dx);
+      expect(tester.getSize(find.byType(ItemThumb).first).width, 40);
+      expect(tester.getSize(find.byType(ItemThumb).last).width, 40);
     });
   });
 

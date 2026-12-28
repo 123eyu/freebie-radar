@@ -7,6 +7,7 @@ import '../channel_taxonomy.dart';
 import '../app_state.dart';
 import '../design/tokens.dart';
 import '../feedback.dart';
+import '../push_enable.dart';
 import '../models.dart';
 import '../widgets/app_choice_chip.dart';
 import 'login_page.dart';
@@ -46,14 +47,14 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
   String? _error;
 
   MyPushSettings? _settings;
-  MyPushSettings? _defaults;
 
   Set<String> _obtainModes = <String>{};
   Set<String> _categories = <String>{};
   int _instantScore = 0;
   List<PushChannelFilter> _channelFilters = const [];
   ChannelTaxonomy? _channelTaxonomy;
-  bool _advancedOpen = false;
+  bool _rangeExpanded = false;
+  bool _testingPush = false;
 
   bool _busy = false;
   int _patchSeq = 0;
@@ -64,8 +65,6 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
   /// 服务端配置行上的开关键（`config.enabled`）。别拿 `settings.enabled`：出厂默认是 true。
   bool _serverEnabled = false;
 
-  /// 最近一次 PATCH 的失败：需要按 `code`（如 `channel_locked`）自救的流程用它。
-  ApiFailure? _lastFailure;
 
   PushPreview? _preview;
   String? _previewError;
@@ -73,8 +72,6 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
   StreamSubscription<String>? _notices;
   bool _started = false;
 
-  /// 服务端「开着推送换通道」被拒时的错误码（`{error, code}`），用来触发「关 → 切 → 开」自救。
-  static const _channelLockedCode = 'channel_locked';
 
   /// 控件只有在「已登录 + 已经拿到服务端设置」时才可操作：
   /// 拿一份假数据让用户改，改完再 PATCH 回去，比禁用更糟。
@@ -141,7 +138,6 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
     if (settingsRaw is Map<String, dynamic>) {
       _channelFilters = PushChannelFilter.listFromJson(settingsRaw['channelFilters']);
     }
-    _defaults = cfg.defaults ?? _defaults;
     _obtainModes = cfg.settings.obtainModes.toSet();
     _categories = cfg.settings.categories.toSet();
     _instantScore = cfg.settings.instantScore;
@@ -156,7 +152,6 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
     if (!mounted) return null;
     final api = AppScope.read(context).api;
     final seq = ++_patchSeq;
-    _lastFailure = null;
     setState(() => _busy = true);
     try {
       final raw = await api.pushConfigJson(patch: patch);
@@ -168,7 +163,6 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
       if (_preview != null) await _refreshPreview();
       return cfg;
     } on ApiFailure catch (error) {
-      _lastFailure = error;
       if (report && mounted) showMessage(context, error.message);
       return null;
     } finally {
@@ -188,62 +182,32 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
     }
   }
 
-  /// 开启提醒。
-  ///
-  /// 服务端的通道护栏是「开着推送不许换通道」（任何方向），所以换通道必须拆成两步：
-  /// **先关 → 再切 → 再开**，每一步都给可见反馈。页面把这三步替用户串起来。
-  Future<void> _enableAlerts() async {
-    // 首次开启：用户还没动过筛选口径（与服务端 `defaults` 逐项相等）时顺手复制全站规则。
-    // 出厂默认只有「直接白嫖」一种形态，不复制的话一开开关反而比网页少收。
-    // 已经调过阈值的人不替他覆盖 —— 那是他自己的规则，要覆盖有「复制全站规则」按钮。
-    final defaults = _defaults;
-    final firstTime = defaults == null || (_settings?.sameRulesAs(defaults) ?? true);
-
+  Future<void> _enableAlerts({bool forceConfirm = false}) async {
+    if (!mounted) return;
+    setState(() => _busy = true);
     final movedChannel = _channel != 'app';
-    if (movedChannel) {
-      // 原通道正在推的时候切走会立刻停掉它，必须先让用户点头；取消则开关回弹、不发请求
-      if (_serverEnabled && await _confirmSwitchToApp() != true) return;
-      if (!await _moveToAppChannel()) return;
+    try {
+      final cfg = await enableAppPushAlerts(
+        api: AppScope.read(context).api,
+        state: AppScope.read(context),
+        copyGlobalWhenDefault: true,
+        alwaysConfirmChannelSwitch: forceConfirm || _serverEnabled,
+        confirmChannelSwitch: _confirmSwitchToAppLabel,
+      );
+      if (!mounted || cfg == null) return;
+      setState(() => _apply(cfg));
+      showMessage(context, movedChannel ? '已切到 App 通知，已开启提醒' : '已开启提醒');
+    } on ApiFailure catch (error) {
+      if (mounted) showMessage(context, error.message, isError: true);
+    } catch (error) {
+      if (mounted) showMessage(context, '开启失败：$error', isError: true);
+    } finally {
+      if (mounted) setState(() => _busy = false);
     }
-
-    var cfg = await _patch({'enabled': true, if (firstTime) 'copyFromGlobal': true}, report: false);
-    if (cfg == null && _lastFailure?.code == _channelLockedCode) {
-      // 兜底：通道被别处改过之类的竞态，服务端会回 channel_locked。
-      // 这时替用户把「关 → 切 → 再开」做完，而不是把错误原文丢给他自己悟。
-      if (!await _moveToAppChannel()) return;
-      cfg = await _patch({'enabled': true, if (firstTime) 'copyFromGlobal': true}, report: false);
-    }
-    if (cfg == null) {
-      _reportFailure('开启失败');
-      return;
-    }
-    if (!mounted) return;
-    await AppScope.read(context).setPushAlertsEnabled(true);
-    if (!mounted) return;
-    // 切通道 + 开启合并为最多 1 条成功提示，不连弹三条互相顶掉。
-    showMessage(context, movedChannel ? '已切到 App 通知，已开启提醒' : '已开启提醒');
   }
 
-  /// 关 → 切到 app。两步都必须成功；任一步失败就停在那一步并显示服务端原文。
-  /// 中间过程不弹成功提示（由 `_enableAlerts` 统一提示最终结果）。
-  Future<bool> _moveToAppChannel() async {
-    if (_serverEnabled) {
-      final paused = await _patch({'enabled': false}, report: false);
-      if (paused == null) {
-        _reportFailure('暂停推送失败');
-        return false;
-      }
-    }
-    final switched = await _patch({'deliverVia': 'app'}, report: false);
-    if (switched == null) {
-      _reportFailure('切换通道失败');
-      return false;
-    }
-    return true;
-  }
   /// 非 app → app 的二次确认：换通道会立刻改变投递去向，不能只是「顺手」发生。
-  Future<bool?> _confirmSwitchToApp() {
-    final from = _channelLabel(_channel);
+  Future<bool?> _confirmSwitchToAppLabel(String from) {
     return showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -258,16 +222,36 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
   }
 
   Future<void> _disableAlerts() async {
-    // 先停本机：常驻通知与长连接立刻消失
-    await AppScope.read(context).setPushAlertsEnabled(false);
-    // 只对 app 通道写 enabled:false —— 别的通道不归这个页面管，更不能顺手改通道
-    if (_channel != 'app') return;
-    await _patch({'enabled': false});
+    try {
+      await disableAppPushAlerts(
+        api: AppScope.read(context).api,
+        state: AppScope.read(context),
+        knownChannel: _channel,
+      );
+    } on ApiFailure catch (error) {
+      if (mounted) showMessage(context, error.message, isError: true);
+    }
   }
 
-  void _reportFailure(String fallback) {
-    if (!mounted) return;
-    showMessage(context, _lastFailure?.message ?? fallback, isError: true);
+  Future<void> _sendTestPush() async {
+    if (_testingPush) return;
+    final api = AppScope.read(context).api;
+    setState(() => _testingPush = true);
+    try {
+      final result = await api.testMyPush();
+      if (!mounted) return;
+      if (result['ok'] == false) {
+        showMessage(context, '${result['error'] ?? '测试推送未送达'}', isError: true);
+      } else {
+        showMessage(context, '测试推送已发送，请留意通知栏');
+      }
+    } on ApiFailure catch (error) {
+      if (mounted) showMessage(context, error.message, isError: true);
+    } catch (error) {
+      if (mounted) showMessage(context, '测试推送失败：$error', isError: true);
+    } finally {
+      if (mounted) setState(() => _testingPush = false);
+    }
   }
 
   String _channelLabel(String channel) {
@@ -466,51 +450,83 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
     return Scaffold(
       backgroundColor: colors.surface,
       appBar: AppBar(title: const Text('新条目提醒')),
-      body: ListView(
-        padding: const EdgeInsets.fromLTRB(AppSpace.lg, AppSpace.md, AppSpace.lg, AppSpace.xxl),
-        children: [
-          _alertsCard(colors, state, enabled),
-          const SizedBox(height: AppSpace.lg),
-          if (!state.isLoggedIn) ...[
-            _loginHint(colors),
-            const SizedBox(height: AppSpace.lg),
-          ],
-          if (_loading)
-            const Padding(
-              padding: EdgeInsets.symmetric(vertical: AppSpace.xl),
-              child: Center(child: SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2))),
-            )
-          else if (_error != null)
-            _errorCard(colors, _error!)
-          else ...[
-            _channelCard(colors, enabled),
-            const SizedBox(height: AppSpace.lg),
-            if (_channelFilters.isEmpty) ...[
-              _obtainsCard(colors, enabled),
-              const SizedBox(height: AppSpace.lg),
-              _categoriesCard(colors, enabled, state.taxonomy),
-            ] else ...[
-              _advancedToggle(colors, enabled),
-              if (_advancedOpen) ...[
-                const SizedBox(height: AppSpace.lg),
-                _obtainsCard(colors, enabled),
+      body: !state.isLoggedIn
+          ? Padding(padding: const EdgeInsets.all(AppSpace.lg), child: _loginGuide(colors))
+          : ListView(
+              padding: const EdgeInsets.fromLTRB(AppSpace.lg, AppSpace.md, AppSpace.lg, AppSpace.xxl),
+              children: [
+                if (_loading)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: AppSpace.xl),
+                    child: Center(child: SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2))),
+                  )
+                else if (_error != null)
+                  _errorCard(colors, _error!)
+                else ...[
+                  _channelStep(colors, enabled),
+                  const SizedBox(height: AppSpace.md),
+                  _alertsStep(colors, state, enabled),
+                  const SizedBox(height: AppSpace.md),
+                  _rangeStep(colors, enabled, state.taxonomy),
+                  const SizedBox(height: AppSpace.md),
+                  _helpStep(colors, enabled),
+                ],
               ],
+            ),
+    );
+  }
+
+  /// ① 渠道与测试：当前投递渠道 + 切换入口 + 发送测试推送。
+  Widget _channelStep(AppColors colors, bool enabled) {
+    return _panel(
+      colors,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('① 渠道与测试', style: AppType.rowLabel.copyWith(color: colors.ink950, fontWeight: FontWeight.w600)),
+          const SizedBox(height: AppSpace.sm),
+          Row(
+            children: [
+              Text('当前通道', style: AppType.meta.copyWith(color: colors.ink400)),
+              const SizedBox(width: AppSpace.sm),
+              Text(_channelLabel(_channel), style: AppType.metaStrong.copyWith(color: colors.ink700)),
             ],
-            const SizedBox(height: AppSpace.lg),
-            _scoreCard(colors, enabled),
-            const SizedBox(height: AppSpace.lg),
-            _actionsRow(colors, enabled),
-            if (_preview != null || _previewError != null) ...[
-              const SizedBox(height: AppSpace.lg),
-              _previewCard(colors),
-            ],
+          ),
+          const SizedBox(height: AppSpace.xs),
+          if (_channel == 'app')
+            Text('当前通过本机 App 接收推送', style: AppType.meta.copyWith(color: colors.ink500))
+          else if (_channel == 'webhook')
+            Text('当前通过 Webhook 接收推送；如需改用本机通知可点击下方按钮。', style: AppType.meta.copyWith(color: colors.ink500))
+          else
+            Text('当前投递到 ${_channelLabel(_channel)}，不会自动改通道。', style: AppType.meta.copyWith(color: colors.ink500)),
+          if (_channel != 'app') ...[
+            const SizedBox(height: AppSpace.sm),
+            OutlinedButton(
+              onPressed: enabled && !_busy ? () => unawaited(_enableAlerts(forceConfirm: true)) : null,
+              child: const Text('改用本机 App 接收推送'),
+            ),
           ],
+          const SizedBox(height: AppSpace.sm),
+          OutlinedButton(
+            onPressed: enabled && !_testingPush ? () => unawaited(_sendTestPush()) : null,
+            child: _testingPush
+                ? Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2, color: colors.accent)),
+                      const SizedBox(width: AppSpace.xs),
+                      const Text('发送中…'),
+                    ],
+                  )
+                : const Text('发送测试推送'),
+          ),
         ],
       ),
     );
   }
 
-  Widget _alertsCard(AppColors colors, AppState state, bool enabled) {
+  /// ② 开启本机提醒：总开关 + 一句说明 + 权限异常提示。
+  Widget _alertsStep(AppColors colors, AppState state, bool enabled) {
     return _panel(
       colors,
       child: Column(
@@ -519,7 +535,7 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
           Row(
             children: [
               Expanded(
-                child: Text('新条目提醒', style: AppType.rowLabel.copyWith(color: colors.ink950)),
+                child: Text('② 开启本机提醒', style: AppType.rowLabel.copyWith(color: colors.ink950, fontWeight: FontWeight.w600)),
               ),
               Semantics(
                 label: '新条目提醒',
@@ -530,42 +546,18 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
               ),
             ],
           ),
-          Text(
-            '保持一条后台连接；有新条目时发系统通知，点通知直接打开条目。',
-            style: AppType.meta.copyWith(color: colors.ink500),
-          ),
+          Text('开启后保持后台连接，新福利到达时发系统通知', style: AppType.meta.copyWith(color: colors.ink500)),
           if (state.pushAlertState == PushAlertState.permissionDenied) ...[
             const SizedBox(height: AppSpace.sm),
             Container(
               padding: const EdgeInsets.all(AppSpace.md),
-              decoration: BoxDecoration(
-                color: colors.alertSoft,
-                borderRadius: AppRadius.smAll,
-              ),
+              decoration: BoxDecoration(color: colors.alertSoft, borderRadius: AppRadius.smAll),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Icon(Icons.notifications_off_outlined, size: 18, color: colors.alertText),
-                      const SizedBox(width: AppSpace.sm),
-                      Expanded(
-                        child: Text(
-                          '系统通知权限未授予，无法弹出提醒。',
-                          style: AppType.meta.copyWith(color: colors.alertText, height: 1.5),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: AppSpace.md),
+                  Text('系统通知权限未授予，无法弹出提醒。', style: AppType.meta.copyWith(color: colors.alertText)),
+                  const SizedBox(height: AppSpace.sm),
                   OutlinedButton.icon(
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: colors.alertText,
-                      side: BorderSide(color: colors.alertText.withValues(alpha: 0.4)),
-                      backgroundColor: colors.surface,
-                      minimumSize: const Size.fromHeight(44),
-                    ),
                     onPressed: () => unawaited(state.openNotificationSettings()),
                     icon: const Icon(Icons.settings_outlined, size: 16),
                     label: const Text('去系统设置开启通知'),
@@ -574,30 +566,11 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
               ),
             ),
           ],
-          const SizedBox(height: AppSpace.xs),
-          // 通道必须可见：换通道会立刻改变投递去向，不能靠猜
-          Row(
-            children: [
-              Text('当前通道', style: AppType.micro.copyWith(color: colors.ink400)),
-              const SizedBox(width: AppSpace.sm),
-              Text(
-                _channelLabel(_channel),
-                style: AppType.micro.copyWith(color: colors.ink600, fontWeight: FontWeight.w600),
-              ),
-            ],
-          ),
-          const SizedBox(height: AppSpace.sm),
-          Divider(height: 1, thickness: 1, color: colors.line),
-          const SizedBox(height: AppSpace.sm),
-          // 离线不补发：必须在界面上让用户看见，否则「关了 App 怎么没收到」会反复出现
-          _note(colors, '关着 App 期间产生的条目不补推：连接只在本进程里，离线时命中的条目不会在下次打开时补发。'),
-          _note(colors, '系统通知可以单独静音（系统设置里关掉「新条目提醒」通道）；进程被杀期间收不到，国产 ROM 要加电池白名单。'),
         ],
       ),
     );
   }
 
-  /// 登录入口：登录态由 AppState 广播，成功后本页自己重取设置，不用退页重进。
   Future<void> _login() async {
     final ok = await Navigator.of(context).push<bool>(
       MaterialPageRoute(builder: (_) => const LoginPage()),
@@ -606,29 +579,129 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
     if (ok == true) unawaited(_load());
   }
 
-  Widget _loginHint(AppColors colors) {
+  Widget _loginGuide(AppColors colors) {
     return _panel(
       colors,
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(Icons.lock_outline, size: 18, color: colors.ink500),
-          const SizedBox(width: AppSpace.md),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text('先登录再配置推送', style: AppType.bodyStrong.copyWith(color: colors.ink950)),
-                const SizedBox(height: 2),
-                Text(
-                  '登录后可为本机选择要接收的推送内容，形态、分类和最低分存到账号上。',
-                  style: AppType.meta.copyWith(color: colors.ink500),
+          Icon(Icons.notifications_none_outlined, size: 28, color: colors.ink500),
+          const SizedBox(height: AppSpace.sm),
+          Text('登录后可开启本机精准推送', style: AppType.rowTitle.copyWith(color: colors.ink950)),
+          const SizedBox(height: AppSpace.xs),
+          Text('选择接收的形态、分类和最低分，规则保存在你的账号上。', style: AppType.meta.copyWith(color: colors.ink500)),
+          const SizedBox(height: AppSpace.lg),
+          FilledButton(onPressed: _login, child: const Text('登录 / 注册')),
+        ],
+      ),
+    );
+  }
+
+  /// ③ 接收范围：默认折叠，展开后为频道 / 形态 / 分类 / 最低分 / 试算。
+  Widget _rangeStep(AppColors colors, bool enabled, Taxonomy? taxonomy) {
+    return _panel(
+      colors,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Semantics(
+            button: true,
+            expanded: _rangeExpanded,
+            label: '接收范围',
+            child: InkWell(
+              key: const ValueKey('push-range-toggle'),
+              onTap: () => setState(() => _rangeExpanded = !_rangeExpanded),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 52),
+                child: Row(
+                  children: [
+                    Text('③ 接收范围', style: AppType.rowLabel.copyWith(color: colors.ink950, fontWeight: FontWeight.w600)),
+                    const SizedBox(width: AppSpace.sm),
+                    Expanded(
+                      child: Text(
+                        _rangeSummary(taxonomy),
+                        textAlign: TextAlign.right,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: AppType.meta.copyWith(color: colors.ink500, fontFeatures: AppType.tabular),
+                      ),
+                    ),
+                    const SizedBox(width: AppSpace.xs),
+                    Icon(_rangeExpanded ? Icons.expand_less : Icons.expand_more, size: 20, color: colors.ink500),
+                  ],
                 ),
-              ],
+              ),
             ),
           ),
-          const SizedBox(width: AppSpace.md),
-          FilledButton(onPressed: _busy ? null : _login, child: const Text('登录')),
+          if (_rangeExpanded) ...[
+            Divider(height: AppSpace.lg, color: colors.line),
+            _channelCard(colors, enabled),
+            Divider(height: AppSpace.lg, color: colors.line),
+            _obtainsCard(colors, enabled),
+            Divider(height: AppSpace.lg, color: colors.line),
+            _categoriesCard(colors, enabled, taxonomy),
+            Divider(height: AppSpace.lg, color: colors.line),
+            _scoreCard(colors, enabled),
+            const SizedBox(height: AppSpace.sm),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: OutlinedButton.icon(
+                onPressed: enabled && !_busy ? () => unawaited(_refreshPreview()) : null,
+                icon: const Icon(Icons.visibility_outlined, size: 18),
+                label: const Text('试算'),
+              ),
+            ),
+            if (_preview != null || _previewError != null) ...[
+              const SizedBox(height: AppSpace.sm),
+              _previewInline(colors),
+            ],
+          ],
+        ],
+      ),
+    );
+  }
+
+  String _rangeSummary(Taxonomy? taxonomy) {
+    if (_settings == null) return '未加载';
+    final totalCats = taxonomy?.categories.length ?? 0;
+    final forms = _obtainModes.isEmpty ? '全部形态' : '形态 ${_obtainModes.length}/${PushSettingsPage.obtainKeys.length}';
+    final cats = _categories.isEmpty ? '不限分类' : '分类 ${_categories.length}/$totalCats';
+    return <String>[
+      forms,
+      if (_channelFilters.isNotEmpty) '频道 ${_channelFilters.length}',
+      cats,
+      '≥$_instantScore 分',
+    ].join(' · ');
+  }
+
+  /// ④ 使用说明与更多操作（默认折叠）。
+  Widget _helpStep(AppColors colors, bool enabled) {
+    return Material(
+      color: colors.surface,
+      shape: RoundedRectangleBorder(
+        borderRadius: AppRadius.lgAll,
+        side: BorderSide(color: colors.line),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: ExpansionTile(
+        tilePadding: const EdgeInsets.symmetric(horizontal: AppSpace.lg),
+        childrenPadding: const EdgeInsets.fromLTRB(AppSpace.lg, 0, AppSpace.lg, AppSpace.md),
+        title: Text('使用说明与更多操作', style: AppType.rowLabel.copyWith(color: colors.ink950, fontWeight: FontWeight.w600)),
+        children: [
+          _note(colors, '关着 App 期间产生的条目不补推：连接只在本进程里，离线时命中的条目不会在下次打开时补发。'),
+          _note(colors, '系统通知可以单独静音（系统设置里关掉「新条目提醒」通道）。'),
+          _note(colors, '进程被杀期间收不到；国产 ROM 要把 App 加入电池白名单、允许后台自启。'),
+          const SizedBox(height: AppSpace.sm),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: OutlinedButton(
+              onPressed: enabled ? () => unawaited(_copyFromGlobal()) : null,
+              child: const Text('复制全站规则'),
+            ),
+          ),
+          const SizedBox(height: AppSpace.xs),
+          Text('复制会用当前全站规则覆盖我的设置（是拷贝不是跟随）。', style: AppType.micro.copyWith(color: colors.ink400)),
         ],
       ),
     );
@@ -655,7 +728,7 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
     final channels = taxonomy?.visibleChannels ?? const <ChannelInfo>[];
     final selected = _channelFilters.isNotEmpty;
     final hasSettings = _settings != null;
-    return _section(
+    return _subsection(
       colors,
       title: '接收频道',
       trailing: Text(
@@ -670,28 +743,16 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
       child: !hasSettings
           ? Text('登录后可选择接收频道。', style: AppType.meta.copyWith(color: colors.ink400))
           : !selected
-              ? Container(
-                  padding: const EdgeInsets.fromLTRB(AppSpace.md, AppSpace.xs, AppSpace.xs, AppSpace.xs),
-                  decoration: BoxDecoration(color: colors.surfaceSubtle, borderRadius: AppRadius.mdAll),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          '当前未单独指定频道（走默认范围）',
-                          style: AppType.meta.copyWith(color: colors.ink600),
-                        ),
-                      ),
-                      TextButton(
-                        onPressed: enabled ? () => unawaited(_selectChannelsMode()) : null,
-                        style: TextButton.styleFrom(
-                          minimumSize: const Size(44, 44),
-                          padding: const EdgeInsets.symmetric(horizontal: AppSpace.sm),
-                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                        ),
-                        child: const Text('按首页频道选择'),
-                      ),
-                    ],
-                  ),
+              ? Row(
+                  children: [
+                    Expanded(
+                      child: Text('当前未单独指定频道（走默认范围）', style: AppType.meta.copyWith(color: colors.ink600)),
+                    ),
+                    TextButton(
+                      onPressed: enabled ? () => unawaited(_selectChannelsMode()) : null,
+                      child: const Text('按首页频道选择'),
+                    ),
+                  ],
                 )
               : Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -775,35 +836,6 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
     );
   }
 
-  Widget _advancedToggle(AppColors colors, bool enabled) {
-    return _panel(
-      colors,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Expanded(child: Text('高级微调', style: AppType.rowLabel.copyWith(color: colors.ink950))),
-              TextButton(
-                onPressed: () => setState(() => _advancedOpen = !_advancedOpen),
-                style: TextButton.styleFrom(
-                  minimumSize: const Size(44, 44),
-                  padding: const EdgeInsets.symmetric(horizontal: AppSpace.sm),
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                ),
-                child: Text(_advancedOpen ? '收起' : '展开形态'),
-              ),
-            ],
-          ),
-          const SizedBox(height: 2),
-          Text(
-            '频道自带内容范围；最低分仍按下方设置生效。',
-            style: AppType.meta.copyWith(color: colors.ink500),
-          ),
-        ],
-      ),
-    );
-  }
 
   Widget _obtainsCard(AppColors colors, bool enabled) {
     final total = PushSettingsPage.obtainKeys.length;
@@ -811,7 +843,7 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
     // 还没拿到服务端设置（未登录 / 加载中）时不能显示「不限」：那时我们并不知道用户的配置，
     // 和分类一样用「已选 — / N」，不然会凭空宣称「你是不限」。
     final hasSettings = _settings != null;
-    return _section(
+    return _subsection(
       colors,
       title: '形态',
       // [] 在服务端是「不限」，不是「一个都不推」：必须显式这么写，
@@ -854,11 +886,11 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
             ? '未指定（全部）'
             : '已选 $selectedCount / $total';
 
-    return _section(
+    return _subsection(
       colors,
       title: '分类',
       trailing: Text(countLabel, style: AppType.micro.copyWith(color: colors.ink400, fontFeatures: AppType.tabular)),
-      caption: '未单独勾选分类表示不限分类；想精确限定请用上方「接收频道」按首页频道挑选。',
+      caption: '「全不选」表示不限分类（空集合在服务端 = 不限），不是一条都不推。',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -882,7 +914,7 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
                   padding: const EdgeInsets.symmetric(horizontal: AppSpace.sm),
                   tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                 ),
-                child: const Text('清空选择'),
+                child: const Text('全不选'),
               ),
             ],
           ),
@@ -909,7 +941,7 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
   }
 
   Widget _scoreCard(AppColors colors, bool enabled) {
-    return _section(
+    return _subsection(
       colors,
       title: '最低分',
       trailing: Text(
@@ -943,48 +975,8 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
     );
   }
 
-  Widget _actionsRow(AppColors colors, bool enabled) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: OutlinedButton.icon(
-                onPressed: enabled && !_busy ? () => unawaited(_refreshPreview()) : null,
-                icon: const Icon(Icons.percent, size: 18),
-                label: const Text('试算'),
-              ),
-            ),
-            const SizedBox(width: AppSpace.md),
-            Expanded(
-              child: FilledButton.icon(
-                onPressed: enabled && !_busy ? () => unawaited(_copyFromGlobal()) : null,
-                icon: const Icon(Icons.download_outlined, size: 18),
-                label: const Text('复制全站规则'),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: AppSpace.sm),
-        Text(
-          '复制：用当前全站规则覆盖我的设置（可反复执行）。这是拷贝，不是跟随 —— 全站以后改了不会自动同步。',
-          style: AppType.meta.copyWith(color: colors.ink400),
-        ),
-      ],
-    );
-  }
-
-  /// 试算卡片。
-  ///
-  /// 标题把「即时」和「攒批」**分开写**，不合成一个总数：合成「共 13 条」会被读成
-  /// 「马上会收到 13 条」，而攒批要等 `batchIntervalMin` 才会发出去，分开写才不骗人。
-  /// 也不要用 `matched` 当标题 —— 那是「通过规则筛选」的条数，不随最低分变
-  /// （服务端 `decide` 在它之后才跑），拿它当标题会让用户拖完滑块以为试算坏了。
-  ///
-  /// `batchIntervalMin === 0` 表示**攒批功能关着**，不是「这批没命中」，
-  /// 所以那种情况写「攒批已关闭」，绝不能写「攒批 0 条」。
-  Widget _previewCard(AppColors colors) {
+  /// 试算内联结果（放在试算按钮下方，不弹多条 SnackBar）。
+  Widget _previewInline(AppColors colors) {
     final preview = _preview;
     final batchClosed = preview?.batchIntervalMin == 0;
     final headline = preview == null
@@ -992,44 +984,48 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
         : batchClosed
             ? '即时 ${preview.instantTotal} 条 · 攒批已关闭'
             : '即时 ${preview.instantTotal} 条 · 攒批 ${preview.batchTotal} 条';
-    return _panel(
-      colors,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (preview != null) ...[
-            Text(headline, style: AppType.bodyStrong.copyWith(color: colors.ink950)),
-            const SizedBox(height: 2),
-            Text(
-              '通过筛选 ${preview.matched} / 扫描 ${preview.scanned} 条',
-              style: AppType.micro.copyWith(color: colors.ink400, fontFeatures: AppType.tabular),
-            ),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (preview != null) ...[
+          Text(headline, style: AppType.bodyStrong.copyWith(color: colors.ink950)),
+          const SizedBox(height: 2),
+          Text(
+            '通过筛选 ${preview.matched} / 扫描 ${preview.scanned} 条',
+            style: AppType.micro.copyWith(color: colors.ink400, fontFeatures: AppType.tabular),
+          ),
+          if (preview.samples.isNotEmpty) ...[
             const SizedBox(height: AppSpace.sm),
-            Text(
-              '口径：按规则命中算，不等于一定推送 —— 实际还受每小时频控、免打扰时段、攒批与去重影响；'
-              '限时/兑换码类条目先经过获取方式判定，不受最低分影响。',
-              style: AppType.meta.copyWith(color: colors.ink500),
-            ),
-          ] else
-            Text(
-              _previewError ?? '试算失败',
-              style: AppType.meta.copyWith(color: colors.alert),
-            ),
-        ],
-      ),
+            Text('前几条命中示例（达到最低分 $_instantScore 分）：', style: AppType.metaStrong.copyWith(color: colors.ink600)),
+            for (final line in preview.samples.take(3))
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Text('• $line', maxLines: 1, overflow: TextOverflow.ellipsis, style: AppType.meta.copyWith(color: colors.ink600)),
+              ),
+          ],
+          const SizedBox(height: AppSpace.sm),
+          Text(
+            '口径：按规则命中算，不等于一定推送 —— 实际还受每小时频控、免打扰时段、攒批与去重影响；'
+            '限时/兑换码类条目先经过获取方式判定，不受最低分影响。',
+            style: AppType.meta.copyWith(color: colors.ink500),
+          ),
+        ] else
+          Text(_previewError ?? '试算失败', style: AppType.meta.copyWith(color: colors.alert)),
+      ],
     );
   }
 
   /// 设置项卡片：标题 + 右侧附属控件 + 一句话说明 + 内容。静态面板零阴影，靠 1px 线分块。
-  Widget _section(
+  /// ③ 内部子区块：白底平铺、不另套内层卡片底色盒。
+  Widget _subsection(
     AppColors colors, {
     required String title,
     String? caption,
     Widget? trailing,
     required Widget child,
   }) {
-    return _panel(
-      colors,
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: AppSpace.xs),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -1043,7 +1039,7 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
             const SizedBox(height: 2),
             Text(caption, style: AppType.meta.copyWith(color: colors.ink500)),
           ],
-          const SizedBox(height: AppSpace.md),
+          const SizedBox(height: AppSpace.sm),
           child,
         ],
       ),

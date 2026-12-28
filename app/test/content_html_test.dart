@@ -1,4 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:radar/design/tokens.dart';
+import 'package:radar/theme.dart';
 import 'package:radar/content_html.dart';
 
 void main() {
@@ -144,5 +147,53 @@ void main() {
     expect(block.plainText, '前面 加粗 斜体');
     expect(block.spans.firstWhere((s) => s.text.contains('加粗')).bold, isTrue);
     expect(block.spans.firstWhere((s) => s.text.contains('斜体')).italic, isTrue);
+  });
+
+  test('h2 解析为独立 heading 块，超长输入标记截断', () {
+    final parsed = ParsedContent.parse('<h2>小节标题</h2><p>正文</p>');
+    expect(parsed.blocks.first.kind, ContentBlockKind.heading);
+    expect(parsed.blocks.first.headingLevel, 2);
+    expect(ParsedContent.parse('字' * 9000).isTruncated, isTrue);
+    expect(ParsedContent.parse('短文本').isTruncated, isFalse);
+  });
+
+  testWidgets('RichContentView 单 SelectionArea、图片 fitWidth、h2 大于正文、超长提示', (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildTheme(Brightness.light),
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: RichContentView(
+              '<h2>领取步骤</h2><p>第一段</p><p>第二段</p><img src="https://img.example/a.png">',
+              baseStyle: AppType.readBody,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    expect(find.byType(SelectionArea), findsOneWidget);
+    final image = tester.widget<Image>(find.byType(Image).first);
+    expect(image.fit, BoxFit.fitWidth);
+
+    final rich = tester.widget<RichText>(
+      find.descendant(of: find.text('领取步骤'), matching: find.byType(RichText)).first,
+    );
+    final baseSpan = rich.text as TextSpan;
+    final effective = baseSpan.style ?? tester.widget<DefaultTextStyle>(find.ancestor(of: find.text('领取步骤'), matching: find.byType(DefaultTextStyle)).first).style;
+    final h2Size = (rich.text as TextSpan).style?.fontSize ?? effective.fontSize;
+    expect(h2Size, greaterThan(15));
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildTheme(Brightness.light),
+        home: Scaffold(
+          body: SingleChildScrollView(child: RichContentView('字' * 9000)),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('正文较长，已省略后续内容，可点击下方按钮查看原帖完整内容'), findsOneWidget);
   });
 }

@@ -51,6 +51,7 @@ class RadarItem {
     this.blockedBy,
     this.dupCount = 1,
     this.aiReason,
+    this.aiVerdict,
   });
 
   final int id;
@@ -90,6 +91,8 @@ class RadarItem {
   final int dupCount;
   final String? aiReason;
 
+  /// AI 结构化结论（若接口 `ai.verdict` 提供），否则界面回落到简短理由。
+  final String? aiVerdict;
   /// 列表/详情展示用的时间：优先发布时间。
   DateTime? get displayTime => publishedAt ?? firstSeenAt;
 
@@ -98,9 +101,12 @@ class RadarItem {
   factory RadarItem.fromJson(Map<String, dynamic> json) {
     final ai = json['ai'];
     String? aiReason;
+    String? aiVerdict;
     if (ai is Map) {
       final reason = ai['reason'];
       if (reason is String && reason.trim().isNotEmpty) aiReason = reason.trim();
+      final verdict = ai['verdict'];
+      if (verdict is String && verdict.trim().isNotEmpty) aiVerdict = verdict.trim();
     }
     final price = json['price'];
     return RadarItem(
@@ -131,6 +137,7 @@ class RadarItem {
       blockedBy: _nullIfEmpty(json['blockedBy'] as String?),
       dupCount: (json['dupCount'] as num?)?.toInt() ?? 1,
       aiReason: aiReason,
+      aiVerdict: aiVerdict,
     );
   }
 
@@ -166,6 +173,7 @@ class RadarItem {
       blockedBy: blockedBy,
       dupCount: dupCount,
       aiReason: aiReason,
+      aiVerdict: aiVerdict,
     );
   }
 }
@@ -525,6 +533,7 @@ class PushPreview {
     this.instantTotal = 0,
     this.batchTotal = 0,
     this.batchIntervalMin,
+    this.samples = const [],
   });
 
   /// 通过规则筛选的条数（`previewUserPush` 的 `matched`）：**不随最低分变**，
@@ -542,6 +551,9 @@ class PushPreview {
   /// 缺失时为 null，界面上按「有攒批」处理，不误报「攒批已关闭」。
   final int? batchIntervalMin;
 
+  /// 试算样例（服务端 `instant` 列表，格式为 `[来源] 标题 · 分值`）。
+  final List<String> samples;
+
   factory PushPreview.fromJson(Map<String, dynamic> json) {
     final caps = json['caps'];
     final rawInterval = caps is Map<String, dynamic> ? caps['batchIntervalMin'] : null;
@@ -551,6 +563,9 @@ class PushPreview {
       instantTotal: (json['instantTotal'] as num?)?.toInt() ?? 0,
       batchTotal: (json['batchTotal'] as num?)?.toInt() ?? 0,
       batchIntervalMin: (rawInterval as num?)?.toInt(),
+      samples: json['instant'] is List
+          ? (json['instant'] as List).whereType<String>().take(5).toList(growable: false)
+          : const [],
     );
   }
 }

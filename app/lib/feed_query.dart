@@ -124,6 +124,13 @@ class FeedQuery {
       range != FeedRange.auto ||
       sort != FeedSort.newest;
 
+  /// 非搜索类筛选是否生效：筛选按钮圆点/描边只看这个，不把搜索词当成筛选。
+  bool get hasNonSearchFilters =>
+      source != null ||
+      categories.isNotEmpty ||
+      range != FeedRange.auto ||
+      sort != FeedSort.newest;
+
   /// 拼成 GET 参数。键名就是服务端 `c.req.query()` 读的那些。
   ///
   /// [now] 只给测试注入固定时间用：`since` 必须是一个确定的 ISO 串，

@@ -81,6 +81,12 @@ Future<AppState> pumpPage(WidgetTester tester, FakeRadarApi api) async {
   return state;
 }
 
+Future<void> expandRange(WidgetTester tester) async {
+  if (find.byType(Slider).evaluate().isNotEmpty) return;
+  await tester.tap(find.text('③ 接收范围'));
+  await tester.pumpAndSettle();
+}
+
 List<String> snackTexts(WidgetTester tester) {
   final texts = <String>[];
   for (final bar in tester.widgetList<SnackBar>(find.byType(SnackBar))) {
@@ -102,6 +108,7 @@ void main() {
       ..loggedIn = true
       ..taxonomyJsonOverride = _taxonomyJson();
     await pumpPage(tester, api);
+    await expandRange(tester);
 
     expect(find.text('不限频道'), findsOneWidget);
     expect(find.text('当前未单独指定频道（走默认范围）'), findsOneWidget);
@@ -152,6 +159,7 @@ void main() {
         {'channel': 'news', 'categories': ['news']},
       ];
     await pumpPage(tester, api);
+    await expandRange(tester);
 
     expect(find.text('已选 1 个频道'), findsOneWidget);
     await tester.tap(find.text('重要新闻'));
@@ -170,6 +178,7 @@ void main() {
         {'channel': 'news', 'categories': ['news']},
       ];
     await pumpPage(tester, api);
+    await expandRange(tester);
 
     await tester.tap(find.text('恢复不限'));
     await tester.pumpAndSettle();

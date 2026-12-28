@@ -32,7 +32,7 @@ class FeedPage extends StatefulWidget {
   final bool embedded;
 
   /// 由「我的」等跨 Tab 入口触发切换固定视图（收藏/已关闭）。
-  final ValueNotifier<({int seq, String preset})?>? presetRequest;
+  final ValueNotifier<({int seq, String preset, String? search})?>? presetRequest;
 
   @override
   State<FeedPage> createState() => _FeedPageState();
@@ -58,6 +58,9 @@ class _FeedPageState extends State<FeedPage> with AutomaticKeepAliveClientMixin 
   StreamSubscription<String>? _catchUpSummarySub;
   /// 推送新增 / 撤销恢复的条目 id：这些行用淡入上移入场，其余行不参与动画。
   final Set<int> _freshIds = <int>{};
+  final Set<int> _pendingPushIds = <int>{};
+  int _unseenPushCount = 0;
+  bool _showBackToTop = false;
 
   @override
   void initState() {
@@ -124,7 +127,13 @@ class _FeedPageState extends State<FeedPage> with AutomaticKeepAliveClientMixin 
   void _onPresetRequest() {
     final req = widget.presetRequest?.value;
     if (req == null || !mounted) return;
-    unawaited(_selectPreset(req.preset));
+    final search = req.search;
+    if (search != null) {
+      _debounce?.cancel();
+      _searchController.text = search;
+    }
+    final targetPreset = req.preset.isEmpty ? _controller.query.preset : req.preset;
+    unawaited(_selectPreset(targetPreset, search: search));
   }
   /// 登录/登出后服务端的个人状态口径变了，重取一次列表。
   void _onAppStateChanged() {
@@ -180,12 +189,19 @@ class _FeedPageState extends State<FeedPage> with AutomaticKeepAliveClientMixin 
     }
   }
 
-  /// 推送到达：只刷新普通频道列表（固定视图 / 搜索 / 筛选下口径不同，不插行）；
-  /// 走静默刷新，旧行保留到新结果回来，新增行淡入，不切骨架不闪屏。
+  /// 推送到达：顶部附近直接静默刷新；往下阅读（>80）时只累计胶囊，不顶走当前视口。
   void _onPushNewItem(PushItem item) {
     if (!mounted) return;
     final query = _controller.query;
     if (FixedView.byKey(query.preset) != null || query.hasFilters) return;
+    final offset = _scrollController.hasClients ? _scrollController.offset : 0.0;
+    if (offset > 80) {
+      setState(() {
+        _unseenPushCount += 1;
+        _pendingPushIds.add(item.id);
+      });
+      return;
+    }
     _freshIds.add(item.id);
     unawaited(_controller.refreshSilently());
   }
@@ -193,25 +209,67 @@ class _FeedPageState extends State<FeedPage> with AutomaticKeepAliveClientMixin 
   void _onScroll() {
     if (!_scrollController.hasClients) return;
     final position = _scrollController.position;
+    final nextShowTop = position.pixels > 600 && _unseenPushCount == 0;
+    if (nextShowTop != _showBackToTop) {
+      setState(() => _showBackToTop = nextShowTop);
+    }
     if (position.pixels >= position.maxScrollExtent - 400) {
       _controller.loadMore();
     }
   }
 
-  Future<void> _selectPreset(String key) async {
-    if (key == _controller.query.preset) return;
+  void _jumpToTop() {
+    if (_scrollController.hasClients && _scrollController.offset > 0) {
+      _scrollController.jumpTo(0);
+    }
+  }
+
+  Future<void> _onNewItemsPillTap() async {
+    if (!mounted) return;
+    setState(() {
+      _unseenPushCount = 0;
+      _freshIds.addAll(_pendingPushIds);
+      _pendingPushIds.clear();
+      _showBackToTop = false;
+    });
+    await _controller.refresh();
+    if (!mounted || !_scrollController.hasClients) return;
+    await _scrollController.animateTo(
+      0,
+      duration: AppMotion.of(context, AppMotion.page),
+      curve: AppMotion.ease,
+    );
+  }
+
+  void _backToTop() {
+    if (!_scrollController.hasClients) return;
+    _scrollController.animateTo(
+      0,
+      duration: AppMotion.of(context, AppMotion.page),
+      curve: AppMotion.ease,
+    );
+  }
+
+  Future<void> _selectPreset(String key, {String? search}) async {
+    final nextSearch = search ?? _controller.query.search;
+    if (key == _controller.query.preset && nextSearch == _controller.query.search) return;
     final view = FixedView.byKey(key);
     if (view != null && view.needLogin && !_state.isLoggedIn) {
       showLoginPrompt(context, action: view.label, onLogin: _openLogin);
       return;
     }
-    // 先把选中项滚进视口再取数：等 `updateQuery` 的响应回来才滚动的话，
-    // 慢网络下用户会盯着一排「没选中」的频道等好几秒。
+    _jumpToTop();
     _freshIds.clear();
+    if (mounted) {
+      setState(() {
+        _unseenPushCount = 0;
+        _showBackToTop = false;
+      });
+    }
     _revealPreset(key);
     await _state.rememberPreset(key);
     if (!mounted) return;
-    await _controller.updateQuery(_controller.query.copyWith(preset: key, offset: 0));
+    await _controller.updateQuery(_controller.query.copyWith(preset: key, search: nextSearch, offset: 0));
   }
 
   /// 把某个频道滚进视口并留出两侧余量；已经可见时几乎只是原地微调。
@@ -233,9 +291,19 @@ class _FeedPageState extends State<FeedPage> with AutomaticKeepAliveClientMixin 
     // 输入停 350ms 再发请求：逐字请求会把后端打满，而且响应顺序还可能乱。
     _debounce = Timer(const Duration(milliseconds: 350), () {
       if (!mounted) return;
-      _freshIds.clear();
-      _controller.updateQuery(_controller.query.copyWith(search: text, offset: 0));
+      _submitSearch(text);
     });
+  }
+
+  void _submitSearch(String text) {
+    if (text == _controller.query.search) return;
+    _jumpToTop();
+    _freshIds.clear();
+    setState(() {
+      _unseenPushCount = 0;
+      _showBackToTop = false;
+    });
+    _controller.updateQuery(_controller.query.copyWith(search: text, offset: 0));
   }
 
   Future<void> _openFilters() async {
@@ -247,9 +315,25 @@ class _FeedPageState extends State<FeedPage> with AutomaticKeepAliveClientMixin 
       taxonomy: taxonomy,
     );
     if (next == null || !mounted) return;
+    _jumpToTop();
     _freshIds.clear();
+    setState(() {
+      _unseenPushCount = 0;
+      _showBackToTop = false;
+    });
     await _controller.updateQuery(next);
   }
+
+  void _clearAllFilters() {
+    _debounce?.cancel();
+    _searchController.clear();
+    _jumpToTop();
+    setState(() => _unseenPushCount = 0);
+    _controller.updateQuery(FeedQuery(preset: _controller.query.preset, limit: _controller.query.limit));
+  }
+
+  String _queryStorageKey(FeedQuery q) =>
+      '${q.preset}|${q.range.wire}|${q.sort.wire}|${q.source ?? ''}|${q.categories.join(',')}|${q.search}';
 
   Future<void> _openLogin() async {
     final ok = await Navigator.of(context).push<bool>(
@@ -361,18 +445,75 @@ class _FeedPageState extends State<FeedPage> with AutomaticKeepAliveClientMixin 
       // 只包列表的话切频道后选中下划线会停在旧频道上（看起来像没切）。
       body: ColoredBox(
         color: colors.surface,
-        child: ListenableBuilder(
-          listenable: _controller,
-          builder: (context, _) => Column(
-            children: [
-              if (widget.embedded) const AppTabHeader(title: '资源雷达'),
-              _channelBar(colors, channels),
-              _searchRow(colors),
-              Divider(height: 1, thickness: 1, color: colors.line),
-              if (_state.catchUpBanner != null) _catchUpSummaryBar(colors, _state.catchUpBanner!),
-              Expanded(child: _buildList(colors)),
-            ],
-          ),
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: ListenableBuilder(
+                listenable: _controller,
+                builder: (context, _) => Column(
+                  children: [
+                    if (widget.embedded) const AppTabHeader(title: '资源雷达'),
+                    _channelBar(colors, channels),
+                    _searchRow(colors),
+                    Divider(height: 1, thickness: 1, color: colors.line),
+                    if (_state.catchUpBanner != null) _catchUpSummaryBar(colors, _state.catchUpBanner!),
+                    Expanded(child: _buildList(colors)),
+                  ],
+                ),
+              ),
+            ),
+            if (_unseenPushCount > 0)
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: AppSpace.md,
+                child: SafeArea(
+                  top: false,
+                  child: Center(
+                    child: Material(
+                      elevation: 4,
+                      borderRadius: AppRadius.lgAll,
+                      color: colors.buttonPrimary,
+                      child: InkWell(
+                        key: const ValueKey('new-items-pill'),
+                        borderRadius: AppRadius.lgAll,
+                        onTap: _onNewItemsPillTap,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: AppSpace.sm),
+                          child: Text(
+                            '↑ $_unseenPushCount 条新福利',
+                            style: AppType.bodyStrong.copyWith(color: colors.onButtonPrimary),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              )
+            else if (_showBackToTop)
+              Positioned(
+                right: AppSpace.lg,
+                bottom: AppSpace.md,
+                child: SafeArea(
+                  top: false,
+                  child: Material(
+                    elevation: 1,
+                    color: colors.surface,
+                    shape: CircleBorder(side: BorderSide(color: colors.line)),
+                    child: InkResponse(
+                      key: const ValueKey('back-to-top-button'),
+                      onTap: _backToTop,
+                      radius: 22,
+                      child: SizedBox(
+                        width: 44,
+                        height: 44,
+                        child: Icon(Icons.arrow_upward, size: 20, color: colors.ink700),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
         ),
       ),
     );
@@ -478,7 +619,7 @@ class _FeedPageState extends State<FeedPage> with AutomaticKeepAliveClientMixin 
   }
 
   Widget _searchRow(AppColors colors) {
-    final hasFilters = _controller.query.hasFilters;
+    final hasFilters = _controller.query.hasNonSearchFilters;
     return Padding(
       padding: const EdgeInsets.fromLTRB(AppSpace.lg, AppSpace.xs, AppSpace.lg, AppSpace.sm),
       child: Row(
@@ -491,10 +632,10 @@ class _FeedPageState extends State<FeedPage> with AutomaticKeepAliveClientMixin 
               onChanged: _onSearchChanged,
               onSubmitted: (text) {
                 _debounce?.cancel();
-                _controller.updateQuery(_controller.query.copyWith(search: text, offset: 0));
+                _submitSearch(text);
               },
+              ),
             ),
-          ),
           const SizedBox(width: AppSpace.sm),
           SizedBox(
             width: 44,
@@ -581,7 +722,7 @@ class _FeedPageState extends State<FeedPage> with AutomaticKeepAliveClientMixin 
         backgroundColor: colors.surface,
         onRefresh: _controller.refresh,
         child: ListView.builder(
-          key: const PageStorageKey<String>('feed-scroll-list'),
+          key: PageStorageKey<String>('feed-scroll-list-${_queryStorageKey(_controller.query)}'),
           controller: _scrollController,
           physics: const AlwaysScrollableScrollPhysics(),
           itemCount: _controller.items.length + 1,
@@ -695,9 +836,7 @@ class _FeedPageState extends State<FeedPage> with AutomaticKeepAliveClientMixin 
           const SizedBox(height: AppSpace.xl),
           Center(
             child: TextButton.icon(
-              onPressed: () => _controller.updateQuery(
-                FeedQuery(preset: preset, limit: _controller.query.limit),
-              ),
+              onPressed: _clearAllFilters,
               icon: const Icon(Icons.filter_alt_off, size: 18),
               label: const Text('清空筛选'),
             ),

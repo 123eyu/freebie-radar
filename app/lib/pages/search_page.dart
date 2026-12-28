@@ -6,23 +6,22 @@ import 'package:material_ui/material_ui.dart';
 import '../api.dart';
 import '../app_state.dart';
 import '../design/tokens.dart';
+import '../feed_query.dart';
 import '../feedback.dart';
 import '../models.dart';
-import '../widgets/error_view.dart';
-import '../widgets/press_scale.dart';
-import 'item_detail_page.dart';
 import '../widgets/app_choice_chip.dart';
+import '../widgets/error_view.dart';
+import '../widgets/item_tile.dart';
+import '../widgets/press_scale.dart';
 import '../widgets/search_field.dart';
+import '../widgets/segmented_switch.dart';
 import '../widgets/tab_header.dart';
+import 'item_detail_page.dart';
 
-/// 检索 Tab：外部资源检索（`/api/external/providers` 与 `/api/external/search`）。
-///
-/// 结果来自第三方搜索源、永不写入站点 `items` 表；若上游链接命中库内已有条目，
-/// 卡片会标记「库内已有」并可直接跳进现有详情页。
+/// 检索 Tab：默认「站内」搜福利库，可切「外部」搜第三方资源源。
 class SearchPage extends StatefulWidget {
   const SearchPage({super.key, this.embedded = false});
 
-  /// 嵌在 4 Tab 底栏壳内时使用统一 [AppTabHeader]，不重复撑 Material AppBar。
   final bool embedded;
 
   @override
@@ -31,18 +30,32 @@ class SearchPage extends StatefulWidget {
 
 class _SearchPageState extends State<SearchPage> with AutomaticKeepAliveClientMixin {
   final _queryController = TextEditingController();
+  Timer? _debounce;
+  int _modeIndex = 0;
 
+  // 站内检索
+  bool _inAppLoading = false;
+  bool _inAppSearched = false;
+  String? _inAppError;
+  String _inAppQuery = '';
+  List<RadarItem> _inAppItems = <RadarItem>[];
+  int _inAppSeq = 0;
+
+  // 外部检索
   bool _providersLoading = true;
   String? _providersError;
   List<ExternalProviderInfo> _providers = const [];
   final Set<String> _selectedProviderIds = <String>{};
-
   bool _searching = false;
   String? _searchError;
   String _lastQuery = '';
   ExternalSearchResponse? _response;
   final List<ExternalProviderResult> _streamed = <ExternalProviderResult>[];
+  int _externalSeq = 0;
+  String? _openingHitUrl;
+  int _detailSeq = 0;
 
+  List<String> _recent = const [];
   bool _started = false;
 
   @override
@@ -54,12 +67,28 @@ class _SearchPageState extends State<SearchPage> with AutomaticKeepAliveClientMi
     if (_started) return;
     _started = true;
     unawaited(_loadProviders());
+    unawaited(_loadRecent());
   }
 
   @override
   void dispose() {
+    _debounce?.cancel();
     _queryController.dispose();
     super.dispose();
+  }
+
+  Future<void> _loadRecent() async {
+    final prefs = AppScope.read(context).prefs;
+    final list = await prefs.readRecentSearches();
+    if (mounted) setState(() => _recent = list);
+  }
+
+  Future<void> _rememberSearch(String keyword) async {
+    final clean = keyword.trim();
+    if (clean.isEmpty) return;
+    final next = [clean, ..._recent.where((w) => w != clean)].take(10).toList(growable: false);
+    setState(() => _recent = next);
+    await AppScope.read(context).prefs.writeRecentSearches(next);
   }
 
   Future<void> _loadProviders() async {
@@ -82,8 +111,7 @@ class _SearchPageState extends State<SearchPage> with AutomaticKeepAliveClientMi
         _providersError = error.message;
         _providersLoading = false;
       });
-    } catch (error, stackTrace) {
-      debugPrint('检索源加载非预期异常：$error\n$stackTrace');
+    } catch (error) {
       if (!mounted) return;
       setState(() {
         _providersError = '$error';
@@ -92,12 +120,94 @@ class _SearchPageState extends State<SearchPage> with AutomaticKeepAliveClientMi
     }
   }
 
-  Future<void> _runSearch({bool refresh = false}) async {
+  void _onQueryChanged(String value) {
+    setState(() {});
+    _debounce?.cancel();
+    _debounce = Timer(const Duration(milliseconds: 400), () {
+      if (!mounted) return;
+      _runCurrentSearch();
+    });
+  }
+
+  void _onSubmitted(String _) {
+    _debounce?.cancel();
+    _runCurrentSearch();
+  }
+
+  void _runCurrentSearch() {
+    _debounce?.cancel();
+    if (_modeIndex == 0) {
+      unawaited(_runInAppSearch());
+    } else {
+      unawaited(_runExternalSearch());
+    }
+  }
+
+  void _onModeChanged(int index) {
+    if (index == _modeIndex) return;
+    hapticSelection();
+    _debounce?.cancel();
+    _inAppSeq += 1;
+    _externalSeq += 1;
+    setState(() {
+      _modeIndex = index;
+      _inAppLoading = false;
+      _searching = false;
+    });
+    if (_queryController.text.trim().isNotEmpty) _runCurrentSearch();
+  }
+
+  Future<void> _runInAppSearch() async {
     final q = _queryController.text.trim();
+    final seq = ++_inAppSeq;
     if (q.isEmpty) {
-      showMessage(context, '请先输入要检索的关键词');
+      setState(() {
+        _inAppItems = [];
+        _inAppSearched = false;
+        _inAppError = null;
+        _inAppLoading = false;
+      });
       return;
     }
+    final api = AppScope.read(context).api;
+    setState(() {
+      _inAppLoading = true;
+      _inAppError = null;
+      _inAppQuery = q;
+    });
+    unawaited(_rememberSearch(q));
+    try {
+      final page = await api.items(const FeedQuery(preset: 'all', limit: 30).copyWith(search: q));
+      if (!mounted || seq != _inAppSeq) return;
+      setState(() {
+        _inAppItems = page.items;
+        _inAppLoading = false;
+        _inAppSearched = true;
+      });
+    } on ApiFailure catch (error) {
+      if (!mounted || seq != _inAppSeq) return;
+      setState(() {
+        _inAppError = error.message;
+        _inAppLoading = false;
+        _inAppSearched = true;
+      });
+    } catch (error) {
+      if (!mounted || seq != _inAppSeq) return;
+      setState(() {
+        _inAppError = '$error';
+        _inAppLoading = false;
+        _inAppSearched = true;
+      });
+    }
+  }
+
+  Future<void> _runExternalSearch({bool refresh = false, String? explicitQuery}) async {
+    final q = (explicitQuery ?? _queryController.text).trim();
+    if (q.isEmpty) {
+      if (mounted) showMessage(context, '请先输入要检索的关键词');
+      return;
+    }
+    final seq = ++_externalSeq;
     final api = AppScope.read(context).api;
     setState(() {
       _searching = true;
@@ -106,30 +216,30 @@ class _SearchPageState extends State<SearchPage> with AutomaticKeepAliveClientMi
       _response = null;
       _streamed.clear();
     });
+    unawaited(_rememberSearch(q));
     try {
       final result = await api.externalSearch(
         q,
         providerIds: _selectedProviderIds.toList(growable: false),
         refresh: refresh,
         onProvider: (provider) {
-          if (!mounted) return;
+          if (!mounted || seq != _externalSeq) return;
           setState(() => _streamed.add(provider));
         },
       );
-      if (!mounted) return;
+      if (!mounted || seq != _externalSeq) return;
       setState(() {
         _response = result;
         _searching = false;
       });
     } on ApiFailure catch (error) {
-      if (!mounted) return;
+      if (!mounted || seq != _externalSeq) return;
       setState(() {
         _searchError = error.message;
         _searching = false;
       });
-    } catch (error, stackTrace) {
-      debugPrint('外部检索非预期异常：$error\n$stackTrace');
-      if (!mounted) return;
+    } catch (error) {
+      if (!mounted || seq != _externalSeq) return;
       setState(() {
         _searchError = '$error';
         _searching = false;
@@ -137,26 +247,89 @@ class _SearchPageState extends State<SearchPage> with AutomaticKeepAliveClientMi
     }
   }
 
+  void _clearSearchInput() {
+    _debounce?.cancel();
+    _queryController.clear();
+    _inAppSeq += 1;
+    setState(() {
+      _inAppItems = [];
+      _inAppSearched = false;
+      _inAppError = null;
+      _inAppLoading = false;
+      _searchError = null;
+      _lastQuery = '';
+      _response = null;
+      _streamed.clear();
+    });
+  }
+
+  Future<void> _goExternalWithCurrentKeyword(String keyword) async {
+    _debounce?.cancel();
+    _queryController.text = keyword;
+    setState(() => _modeIndex = 1);
+    await _runExternalSearch(explicitQuery: keyword);
+  }
+
+  void _applyInAppChanged(RadarItem updated, {bool removed = false, bool restored = false}) {
+    setState(() {
+      if (removed || updated.isHidden) {
+        _inAppItems.removeWhere((item) => item.id == updated.id);
+      } else {
+        final index = _inAppItems.indexWhere((item) => item.id == updated.id);
+        if (index >= 0) _inAppItems[index] = updated;
+      }
+    });
+  }
+
+  Future<void> _toggleInAppStar(RadarItem item) async {
+    final state = AppScope.read(context);
+    if (!state.isLoggedIn) {
+      showMessage(context, '收藏需要登录');
+      return;
+    }
+    try {
+      final result = await state.setStarred(item, !item.starred);
+      if (!mounted || result == null) return;
+      setState(() {
+        final index = _inAppItems.indexWhere((it) => it.id == item.id);
+        if (index >= 0) _inAppItems[index] = item.copyWith(starred: result.starred);
+      });
+    } on ApiFailure catch (error) {
+      if (mounted) showMessage(context, error.message, isError: true);
+    }
+  }
+
+  Future<void> _openInAppItem(RadarItem item) async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => ItemDetailPage(item: item, onChanged: _applyInAppChanged),
+      ),
+    );
+  }
+
   Future<void> _openHit(ExternalHit hit) async {
+    if (_openingHitUrl == hit.url) return;
+    final seq = ++_detailSeq;
+    setState(() => _openingHitUrl = hit.url);
     final existingId = hit.existingItemId;
     if (existingId != null && existingId > 0) {
       try {
         final full = await AppScope.read(context).api.item(existingId);
-        if (!mounted) return;
+        if (!mounted || seq != _detailSeq) return;
+        setState(() => _openingHitUrl = null);
         await Navigator.of(context).push<void>(
           MaterialPageRoute<void>(
-            builder: (_) => ItemDetailPage(
-              item: full,
-              onChanged: (_, {removed = false, restored = false}) {},
-            ),
+            builder: (_) => ItemDetailPage(item: full, onChanged: (_, {removed = false, restored = false}) {}),
           ),
         );
         return;
       } on ApiFailure {
-        // 库内条目已不可见时退回打开原始外链
+        // 库内条目不可见时退回打开原始外链
       }
     }
-    if (!await openExternalUrl(hit.url) && mounted) {
+    if (!mounted || seq != _detailSeq) return;
+    setState(() => _openingHitUrl = null);
+    if (!await openExternalUrl(hit.url) && mounted && seq == _detailSeq) {
       showMessage(context, '无法打开这个链接：\n${hit.url}');
     }
   }
@@ -176,42 +349,74 @@ class _SearchPageState extends State<SearchPage> with AutomaticKeepAliveClientMi
       body: Column(
         children: [
           if (widget.embedded) const AppTabHeader(title: '检索'),
-          Container(
-            color: colors.surface,
-            padding: const EdgeInsets.fromLTRB(AppSpace.lg, AppSpace.sm, AppSpace.lg, AppSpace.md),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(AppSpace.lg, AppSpace.xs, AppSpace.lg, AppSpace.sm),
             child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                _searchBar(colors),
+                SegmentedSwitch(
+                  labels: const ['站内', '外部'],
+                  selectedIndex: _modeIndex,
+                  onChanged: _onModeChanged,
+                ),
                 const SizedBox(height: AppSpace.sm),
-                _providerBar(colors),
+                AppSearchField(
+                  controller: _queryController,
+                  hintText: _modeIndex == 0 ? '搜索站内福利标题与摘要' : '搜索外部资源、游戏、书籍或网盘',
+                  textInputAction: TextInputAction.search,
+                  onChanged: _onQueryChanged,
+                  onSubmitted: _onSubmitted,
+                ),
+                if (_modeIndex == 1) ...[
+                  const SizedBox(height: AppSpace.sm),
+                  _providerBar(colors),
+                ],
+                if (_queryController.text.trim().isEmpty && _recent.isNotEmpty) ...[
+                  const SizedBox(height: AppSpace.xs),
+                  _recentSection(colors),
+                ],
               ],
             ),
           ),
-          if (_searching) LinearProgressIndicator(minHeight: 2, color: colors.accent),
+          if (_inAppLoading || _searching) LinearProgressIndicator(minHeight: 2, color: colors.accent),
           Divider(height: 1, thickness: 1, color: colors.line),
-          Expanded(child: _buildBody(colors)),
+          Expanded(child: _modeIndex == 0 ? _buildInAppBody(colors) : _buildExternalBody(colors)),
         ],
       ),
     );
   }
 
-  Widget _searchBar(AppColors colors) {
-    return Row(
+  Widget _recentSection(AppColors colors) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Expanded(
-          child: AppSearchField(
-            controller: _queryController,
-            hintText: '搜索外部资源、游戏、书籍或网盘',
-            textInputAction: TextInputAction.search,
-            onChanged: (_) => setState(() {}),
-            onSubmitted: (_) => unawaited(_runSearch()),
-          ),
+        Row(
+          children: [
+            Expanded(child: Text('最近搜索', style: AppType.meta.copyWith(color: colors.ink500))),
+            TextButton(
+              onPressed: () async {
+                await AppScope.read(context).prefs.writeRecentSearches(const []);
+                if (mounted) setState(() => _recent = const []);
+              },
+              child: const Text('清空'),
+            ),
+          ],
         ),
-        const SizedBox(width: AppSpace.sm),
-        FilledButton(
-          onPressed: _searching ? null : () => unawaited(_runSearch()),
-          child: const Text('搜索'),
+        Wrap(
+          spacing: AppSpace.xs,
+          runSpacing: 0,
+          children: [
+            for (final word in _recent)
+              AppChoiceChip(
+                label: word,
+                selected: false,
+                onSelected: (_) {
+                  _queryController.text = word;
+                  setState(() {});
+                  _runCurrentSearch();
+                },
+              ),
+          ],
         ),
       ],
     );
@@ -224,12 +429,7 @@ class _SearchPageState extends State<SearchPage> with AutomaticKeepAliveClientMi
     if (_providersError != null) {
       return Row(
         children: [
-          Expanded(
-            child: Text(
-              '检索源加载失败',
-              style: AppType.meta.copyWith(color: colors.alert),
-            ),
-          ),
+          Expanded(child: Text('检索源加载失败', style: AppType.meta.copyWith(color: colors.alert))),
           TextButton(onPressed: _loadProviders, child: const Text('重试')),
         ],
       );
@@ -241,31 +441,23 @@ class _SearchPageState extends State<SearchPage> with AutomaticKeepAliveClientMi
       scrollDirection: Axis.horizontal,
       child: Row(
         children: [
-          _sourceChip(
-            colors,
+          AppChoiceChip(
             label: '全部来源',
             selected: _selectedProviderIds.isEmpty,
-            onTap: () {
-              hapticSelection();
-              setState(_selectedProviderIds.clear);
-            },
+            onSelected: (_) => _onProviderChanged(() => _selectedProviderIds.clear()),
           ),
           for (final provider in _providers) ...[
-            const SizedBox(width: AppSpace.sm),
-            _sourceChip(
-              colors,
+            const SizedBox(width: AppSpace.xs),
+            AppChoiceChip(
               label: provider.label.isEmpty ? provider.id : provider.label,
               selected: _selectedProviderIds.contains(provider.id),
-              onTap: () {
-                hapticSelection();
-                setState(() {
-                  if (_selectedProviderIds.contains(provider.id)) {
-                    _selectedProviderIds.remove(provider.id);
-                  } else {
-                    _selectedProviderIds.add(provider.id);
-                  }
-                });
-              },
+              onSelected: (_) => _onProviderChanged(() {
+                if (_selectedProviderIds.contains(provider.id)) {
+                  _selectedProviderIds.remove(provider.id);
+                } else {
+                  _selectedProviderIds.add(provider.id);
+                }
+              }),
             ),
           ],
         ],
@@ -273,26 +465,73 @@ class _SearchPageState extends State<SearchPage> with AutomaticKeepAliveClientMi
     );
   }
 
-  Widget _sourceChip(
-    AppColors _, {
-    required String label,
-    required bool selected,
-    required VoidCallback onTap,
-  }) {
-    return AppChoiceChip(
-      label: label,
-      selected: selected,
-      onSelected: (_) => onTap(),
+  void _onProviderChanged(VoidCallback mutate) {
+    hapticSelection();
+    _debounce?.cancel();
+    setState(mutate);
+    if (_queryController.text.trim().isNotEmpty) unawaited(_runExternalSearch());
+  }
+
+  Widget _buildInAppBody(AppColors colors) {
+    final state = AppScope.of(context);
+    if (_inAppError != null) {
+      return ErrorView(title: '站内搜索失败', message: _inAppError!, onRetry: _runInAppSearch);
+    }
+    if (_inAppItems.isNotEmpty) {
+      return ListView.builder(
+        key: const PageStorageKey<String>('inapp-search-list'),
+        itemCount: _inAppItems.length,
+        itemBuilder: (context, index) {
+          final item = _inAppItems[index];
+          return ItemTile(
+            item: item,
+            read: state.isRead(item),
+            categoryLabel: state.taxonomy?.labelOfCategory(item.category) ?? (item.category ?? ''),
+            showDivider: index < _inAppItems.length - 1,
+            onTap: () => unawaited(_openInAppItem(item)),
+            onToggleStar: () => unawaited(_toggleInAppStar(item)),
+          );
+        },
+      );
+    }
+    if (_inAppSearched && !_inAppLoading) {
+      return ListView(
+        padding: const EdgeInsets.fromLTRB(AppSpace.xl, 64, AppSpace.xl, AppSpace.xl),
+        children: [
+          Center(child: Icon(Icons.search_off_outlined, size: 40, color: colors.ink300)),
+          const SizedBox(height: AppSpace.md),
+          Text('站内没有找到相关福利', textAlign: TextAlign.center, style: AppType.rowTitle.copyWith(color: colors.ink950)),
+          const SizedBox(height: AppSpace.lg),
+          Wrap(
+            alignment: WrapAlignment.center,
+            spacing: AppSpace.sm,
+            runSpacing: AppSpace.sm,
+            children: [
+              OutlinedButton(onPressed: _clearSearchInput, child: const Text('清空条件')),
+              FilledButton(
+                onPressed: () => unawaited(_goExternalWithCurrentKeyword(_inAppQuery)),
+                child: Text('去外部搜『$_inAppQuery』'),
+              ),
+            ],
+          ),
+        ],
+      );
+    }
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(AppSpace.xl, 80, AppSpace.xl, AppSpace.xl),
+      children: [
+        Center(child: Icon(Icons.manage_search_outlined, size: 40, color: colors.ink300)),
+        const SizedBox(height: AppSpace.md),
+        Text('搜索站内福利库', textAlign: TextAlign.center, style: AppType.rowTitle.copyWith(color: colors.ink950)),
+        const SizedBox(height: AppSpace.xs),
+        Text('输入标题或摘要关键词，找不到时一键去外部资源源搜。', textAlign: TextAlign.center, style: AppType.body.copyWith(color: colors.ink500)),
+      ],
     );
   }
 
-  Widget _buildBody(AppColors colors) {
+  Widget _buildExternalBody(AppColors colors) {
     if (_searchError != null && _streamed.isEmpty) {
-      return ErrorView(
-        title: '外部检索失败',
-        message: _searchError!,
-        onRetry: () => _runSearch(refresh: true),
-      );
+      return ErrorView(title: '外部检索失败', message: _searchError!, onRetry: () => _runExternalSearch(refresh: true));
     }
     final activeResults = _response?.providers ?? _streamed;
     if (_lastQuery.isEmpty && activeResults.isEmpty) {
@@ -301,24 +540,13 @@ class _SearchPageState extends State<SearchPage> with AutomaticKeepAliveClientMi
         children: [
           Center(child: Icon(Icons.travel_explore_outlined, size: 40, color: colors.ink300)),
           const SizedBox(height: AppSpace.md),
-          Text(
-            '跨源即时检索',
-            textAlign: TextAlign.center,
-            style: AppType.rowTitle.copyWith(color: colors.ink950),
-          ),
+          Text('跨源即时检索', textAlign: TextAlign.center, style: AppType.rowTitle.copyWith(color: colors.ink950)),
           const SizedBox(height: AppSpace.xs),
-          Text(
-            '结果实时来自已启用的外部搜索源，不会写入站内列表。',
-            textAlign: TextAlign.center,
-            style: AppType.body.copyWith(color: colors.ink500),
-          ),
+          Text('结果实时来自已启用的外部搜索源，不会写入站内列表。', textAlign: TextAlign.center, style: AppType.body.copyWith(color: colors.ink500)),
         ],
       );
     }
-    final hits = [
-      for (final p in activeResults)
-        if (p.ok) ...p.hits,
-    ];
+    final hits = [for (final p in activeResults) if (p.ok) ...p.hits];
     final failed = activeResults.where((p) => !p.ok).toList(growable: false);
     if (!_searching && hits.isEmpty && failed.isEmpty) {
       return ListView(
@@ -326,31 +554,16 @@ class _SearchPageState extends State<SearchPage> with AutomaticKeepAliveClientMi
         children: [
           Center(child: Icon(Icons.search_off_outlined, size: 40, color: colors.ink300)),
           const SizedBox(height: AppSpace.md),
-          Text(
-            '没有找到「$_lastQuery」相关结果',
-            textAlign: TextAlign.center,
-            style: AppType.rowTitle.copyWith(color: colors.ink950),
-          ),
-          const SizedBox(height: AppSpace.xs),
-          Text(
-            '试试更短的关键词，或切换来源后刷新重试。',
-            textAlign: TextAlign.center,
-            style: AppType.body.copyWith(color: colors.ink500),
-          ),
+          Text('没有找到「$_lastQuery」相关结果', textAlign: TextAlign.center, style: AppType.rowTitle.copyWith(color: colors.ink950)),
           const SizedBox(height: AppSpace.xl),
-          Center(
-            child: OutlinedButton(
-              onPressed: () => _runSearch(refresh: true),
-              child: const Text('跳过缓存重试'),
-            ),
-          ),
+          Center(child: OutlinedButton(onPressed: () => _runExternalSearch(refresh: true), child: const Text('跳过缓存重试'))),
         ],
       );
     }
 
     return RefreshIndicator(
       color: colors.accent,
-      onRefresh: () => _runSearch(refresh: true),
+      onRefresh: () => _runExternalSearch(refresh: true),
       child: ListView(
         key: const PageStorageKey<String>('external-search-list'),
         physics: const AlwaysScrollableScrollPhysics(),
@@ -364,23 +577,9 @@ class _SearchPageState extends State<SearchPage> with AutomaticKeepAliveClientMi
           ),
           if (failed.isNotEmpty) ...[
             const SizedBox(height: AppSpace.sm),
-            Container(
-              padding: const EdgeInsets.all(AppSpace.md),
-              decoration: BoxDecoration(
-                color: colors.alertSoft,
-                borderRadius: AppRadius.smAll,
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  for (final p in failed)
-                    Text(
-                      '${p.label.isEmpty ? p.provider : p.label}：${p.error ?? '检索失败'}',
-                      style: AppType.meta.copyWith(color: colors.alertText),
-                    ),
-                ],
-              ),
-            ),
+            for (final p in failed)
+              Text('${p.label.isEmpty ? p.provider : p.label}：${p.error ?? '检索失败'}',
+                  style: AppType.meta.copyWith(color: colors.alertText)),
           ],
           if (hits.isNotEmpty) ...[
             const SizedBox(height: AppSpace.md),
@@ -409,6 +608,7 @@ class _SearchPageState extends State<SearchPage> with AutomaticKeepAliveClientMi
   Widget _hitCard(AppColors colors, ExternalHit hit) {
     final hasCode = hit.extractCode != null && hit.extractCode!.isNotEmpty;
     final inDb = hit.existingItemId != null && hit.existingItemId! > 0;
+    final opening = _openingHitUrl == hit.url;
     return PressScale(
       child: InkWell(
         onTap: () {
@@ -432,17 +632,15 @@ class _SearchPageState extends State<SearchPage> with AutomaticKeepAliveClientMi
                     ),
                   ),
                   const SizedBox(width: AppSpace.sm),
-                  Icon(Icons.open_in_new, size: 16, color: colors.ink400),
+                  if (opening)
+                    SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: colors.accent))
+                  else
+                    Icon(Icons.open_in_new, size: 16, color: colors.ink400),
                 ],
               ),
               if (hit.summary != null && hit.summary!.isNotEmpty) ...[
                 const SizedBox(height: AppSpace.xs),
-                Text(
-                  hit.summary!,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: AppType.body.copyWith(color: colors.ink500),
-                ),
+                Text(hit.summary!, maxLines: 2, overflow: TextOverflow.ellipsis, style: AppType.body.copyWith(color: colors.ink500)),
               ],
               const SizedBox(height: AppSpace.sm),
               Wrap(
@@ -450,12 +648,7 @@ class _SearchPageState extends State<SearchPage> with AutomaticKeepAliveClientMi
                 runSpacing: AppSpace.xs,
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
-                  _badge(
-                    colors,
-                    hit.providerLabel.isEmpty ? hit.provider : hit.providerLabel,
-                    bg: colors.surfaceSubtle,
-                    fg: colors.ink600,
-                  ),
+                  _badge(colors, hit.providerLabel.isEmpty ? hit.provider : hit.providerLabel, bg: colors.surfaceSubtle, fg: colors.ink600),
                   if (inDb) _badge(colors, '库内已有', bg: colors.dealSoft, fg: colors.deal),
                   if (hit.size != null && hit.size!.isNotEmpty)
                     _badge(colors, hit.size!, bg: colors.surfaceSubtle, fg: colors.ink500),
@@ -463,12 +656,7 @@ class _SearchPageState extends State<SearchPage> with AutomaticKeepAliveClientMi
                     InkWell(
                       onTap: () => unawaited(_copyCode(hit.extractCode!)),
                       borderRadius: AppRadius.smAll,
-                      child: _badge(
-                        colors,
-                        '提取码 ${hit.extractCode}',
-                        bg: colors.codeSoft,
-                        fg: colors.code,
-                      ),
+                      child: _badge(colors, '提取码 ${hit.extractCode}', bg: colors.codeSoft, fg: colors.code),
                     ),
                 ],
               ),

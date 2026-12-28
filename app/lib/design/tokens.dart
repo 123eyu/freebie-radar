@@ -267,6 +267,10 @@ abstract final class AppType {
     height: 1.3,
     letterSpacing: 0.2,
   );
+
+  /// 正文 HTML 的二级标题（18px w700）与三级标题（16px w600）。
+  static const TextStyle contentH2 = TextStyle(fontSize: 18, fontWeight: FontWeight.w700, height: 1.35);
+  static const TextStyle contentH3 = TextStyle(fontSize: 16, fontWeight: FontWeight.w600, height: 1.4);
 }
 
 

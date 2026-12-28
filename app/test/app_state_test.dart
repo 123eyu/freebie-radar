@@ -175,6 +175,9 @@ class _LoginRequiredApi implements RadarApi {
   Future<PushPreview> previewMyPush({int limit = 12}) => inner.previewMyPush(limit: limit);
 
   @override
+  Future<Map<String, dynamic>> testMyPush() => inner.testMyPush();
+
+  @override
   Future<HotReport> hot({int hours = 24, String scope = 'all'}) => inner.hot(hours: hours, scope: scope);
 
   @override

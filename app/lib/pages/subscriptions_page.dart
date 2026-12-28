@@ -74,6 +74,21 @@ class _SubscriptionsPageState extends State<SubscriptionsPage> {
     }
   }
 
+  Future<void> _confirmDelete(UserSubscription sub) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('删除规则？'),
+        content: Text('确定删除关注词「${sub.keyword}」吗？'),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(context).pop(false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.of(context).pop(true), child: const Text('删除')),
+        ],
+      ),
+    );
+    if (ok == true) await _delete(sub);
+  }
+
   Future<void> _delete(UserSubscription sub) async {
     if (_busy) return;
     setState(() => _busy = true);
@@ -110,7 +125,6 @@ class _SubscriptionsPageState extends State<SubscriptionsPage> {
                     onSubmitted: (_) => unawaited(_add()),
                     style: AppType.body.copyWith(color: colors.ink950),
                     decoration: const InputDecoration(
-                      counterText: '',
                       hintText: '输入关键词，如 Epic / Steam / 会员',
                     ),
                   ),
@@ -190,7 +204,7 @@ class _SubscriptionsPageState extends State<SubscriptionsPage> {
                           IconButton(
                             tooltip: '删除 ${_items[i].keyword}',
                             icon: Icon(Icons.delete_outline, size: 20, color: colors.ink400),
-                            onPressed: _busy ? null : () => unawaited(_delete(_items[i])),
+                            onPressed: _busy ? null : () => unawaited(_confirmDelete(_items[i])),
                           ),
                         ],
                       ),

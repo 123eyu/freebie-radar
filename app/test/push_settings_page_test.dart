@@ -129,27 +129,22 @@ MyPushSettings withChannel(MyPushSettings settings, {required String deliverVia,
       enabled: enabled,
     );
 
+Future<void> expandRange(WidgetTester tester) async {
+  if (find.byType(Slider).evaluate().isNotEmpty) return;
+  await tester.tap(find.text('③ 接收范围'));
+  await tester.pumpAndSettle();
+}
+
 void main() {
-  testWidgets('未登录：整页置灰、不发任何推送接口请求', (tester) async {
+  testWidgets('未登录：只显示登录引导卡、不渲染开关与 27 个灰 chip、不发推送请求', (tester) async {
     final api = FakeRadarApi();
     await pumpPage(tester, api);
 
-    expect(find.text('先登录再配置推送'), findsOneWidget);
-    expect(api.pushGets, 0, reason: '未登录不该去撞 401');
-    expect(api.pushPatches, isEmpty);
-    expect(api.previewCalls, 0);
-
-    final chips = tester.widgetList<AppChoiceChip>(find.byType(AppChoiceChip)).toList();
-    expect(chips, isNotEmpty, reason: '形态与分类都要显示出来，只是不可点');
-    expect(chips.every((chip) => chip.onSelected == null), isTrue);
-
-    // 点按钮也不该发请求
-    await tester.tap(find.text('全选'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('试算'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('复制全站规则'));
-    await tester.pumpAndSettle();
+    expect(find.text('登录后可开启本机精准推送'), findsOneWidget);
+    expect(find.widgetWithText(FilledButton, '登录 / 注册'), findsOneWidget);
+    expect(find.byType(Switch), findsNothing);
+    expect(find.byType(AppChoiceChip), findsNothing);
+    expect(api.pushGets, 0);
     expect(api.pushPatches, isEmpty);
     expect(api.previewCalls, 0);
   });
@@ -157,6 +152,7 @@ void main() {
   testWidgets('形态：全取消时提示「至少保留一种形态」且不提交', (tester) async {
     final api = FakeRadarApi()..loggedIn = true;
     await pumpPage(tester, api);
+    await expandRange(tester);
 
     expect(api.pushGets, 1);
     // 假数据里只勾了「直接白嫖」，取消它就是「一种都不剩」
@@ -179,6 +175,7 @@ void main() {
       enabled: false,
     );
     await pumpPage(tester, api);
+    await expandRange(tester);
 
     expect(find.text('不限（全部形态）'), findsOneWidget);
     expect(find.textContaining('一个都不勾 = 不限（全部形态）'), findsOneWidget);
@@ -188,6 +185,7 @@ void main() {
   testWidgets('形态：勾上抽奖后提交的是 obtainModes（六种形态都露出）', (tester) async {
     final api = FakeRadarApi()..loggedIn = true;
     await pumpPage(tester, api);
+    await expandRange(tester);
 
     for (final label in ['抽奖', '试用/限时', '推广/广告']) {
       expect(find.text(label), findsOneWidget, reason: '不许藏起抽奖 / 试用 / 推广');
@@ -203,6 +201,7 @@ void main() {
   testWidgets('分类：全选后计数变成「已选 N / N」，全不选等于不限', (tester) async {
     final api = FakeRadarApi()..loggedIn = true;
     await pumpPage(tester, api);
+    await expandRange(tester);
 
     expect(find.text('未指定（全部）'), findsOneWidget);
 
@@ -211,7 +210,7 @@ void main() {
     expect(find.text('已选 2 / 2'), findsOneWidget);
     expect(api.pushPatches.last['categories'], ['game', 'software']);
 
-    await tester.tap(find.text('清空选择'));
+    await tester.tap(find.text('全不选'));
     await tester.pumpAndSettle();
     expect(find.text('未指定（全部）'), findsOneWidget);
     expect(api.pushPatches.last['categories'], isEmpty, reason: '空数组在服务端是「不限」');
@@ -220,6 +219,7 @@ void main() {
   testWidgets('最低分：滑块提交的键是 instantScore，不是 minScore', (tester) async {
     final api = FakeRadarApi()..loggedIn = true;
     await pumpPage(tester, api);
+    await expandRange(tester);
 
     expect(find.text('70 分'), findsOneWidget);
 
@@ -239,6 +239,7 @@ void main() {
   testWidgets('试算：标题把即时与攒批分开写，且随最低分变化', (tester) async {
     final api = FakeRadarApi()..loggedIn = true;
     await pumpPage(tester, api);
+    await expandRange(tester);
 
     await tester.tap(find.text('试算'));
     await tester.pumpAndSettle();
@@ -263,6 +264,7 @@ void main() {
     api.previewBatchIntervalMin = 0;
     api.previewBatchTotal = 0;
     await pumpPage(tester, api);
+    await expandRange(tester);
 
     await tester.tap(find.text('试算'));
     await tester.pumpAndSettle();
@@ -279,6 +281,9 @@ void main() {
     expect(find.text('当前通道'), findsOneWidget);
     expect(find.text('Telegram'), findsOneWidget);
 
+    await expandRange(tester);
+    await tester.tap(find.text('使用说明与更多操作'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('复制全站规则'));
     await tester.pumpAndSettle();
 

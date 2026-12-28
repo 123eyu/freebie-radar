@@ -97,6 +97,9 @@ abstract class RadarApi {
   /// 按当前设置试算命中条数；[limit] 由服务端夹紧到 1..12。
   Future<PushPreview> previewMyPush({int limit = 12});
 
+  /// 发送一条测试推送（`POST /api/me/push/test`），回包含 `ok` / `error` / `channel`。
+  Future<Map<String, dynamic>> testMyPush();
+
   /// 今日热点报告（`GET /api/hot`）。
   Future<HotReport> hot({int hours = 24, String scope = 'all'});
 
@@ -314,6 +317,9 @@ class HttpRadarApi implements RadarApi {
       await _json('GET', '/api/me/push/preview', query: {'limit': '$limit'}),
     );
   }
+
+  @override
+  Future<Map<String, dynamic>> testMyPush() => _json('POST', '/api/me/push/test');
 
   @override
   Future<HotReport> hot({int hours = 24, String scope = 'all'}) async {

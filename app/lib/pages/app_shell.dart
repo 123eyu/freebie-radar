@@ -25,8 +25,8 @@ class AppShell extends StatefulWidget {
 class _AppShellState extends State<AppShell> {
   late int _index = widget.initialIndex.clamp(0, 3);
   late final Set<int> _visited = <int>{0, _index};
-  final ValueNotifier<({int seq, String preset})?> _presetRequest =
-      ValueNotifier<({int seq, String preset})?>(null);
+  final ValueNotifier<({int seq, String preset, String? search})?> _presetRequest =
+      ValueNotifier<({int seq, String preset, String? search})?>(null);
   int _presetSeq = 0;
 
   @override
@@ -46,7 +46,14 @@ class _AppShellState extends State<AppShell> {
 
   void _openFeedPreset(String preset) {
     _presetSeq += 1;
-    _presetRequest.value = (seq: _presetSeq, preset: preset);
+    _presetRequest.value = (seq: _presetSeq, preset: preset, search: null);
+    _selectTab(0);
+  }
+
+  void _openFeedSearch(String search) {
+    _presetSeq += 1;
+    // preset 留空由 FeedPage 沿用当前频道，只切换搜索词并回到雷达 Tab。
+    _presetRequest.value = (seq: _presetSeq, preset: '', search: search);
     _selectTab(0);
   }
 
@@ -66,7 +73,7 @@ class _AppShellState extends State<AppShell> {
             presetRequest: _presetRequest,
           ),
           _visited.contains(1)
-              ? CuratedPage(key: ValueKey('curated-$siteKey'), embedded: true)
+              ? CuratedPage(key: ValueKey('curated-$siteKey'), embedded: true, onOpenSearch: _openFeedSearch)
               : const SizedBox.shrink(),
           _visited.contains(2)
               ? SearchPage(key: ValueKey('search-$siteKey'), embedded: true)

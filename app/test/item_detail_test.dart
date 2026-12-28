@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -162,7 +163,7 @@ void main() {
         return true;
       },
     );
-    await tester.tap(find.widgetWithText(FilledButton, '打开原文'));
+    await tester.tap(find.widgetWithText(FilledButton, '打开原帖领取'));
     await tester.pumpAndSettle();
 
     expect(opened.single, 'https://store.epicgames.com/p/alan-wake-2');
@@ -175,7 +176,7 @@ void main() {
     final state = await buildState(api);
 
     await pumpDetail(tester, state: state, item: fakeItem(), onOpenUrl: (_) async => false);
-    await tester.tap(find.widgetWithText(FilledButton, '打开原文'));
+    await tester.tap(find.widgetWithText(FilledButton, '打开原帖领取'));
     await tester.pumpAndSettle();
 
     expect(find.textContaining('没有应用能打开这个链接'), findsOneWidget);
@@ -334,10 +335,9 @@ void main() {
     });
   });
 
-  // 360 宽、放大字号下动作栏不能纵向溢出：4 字标签（取消收藏/标记已读）曾把
-  // 固定 48 高的 Column 顶出；「打开原文」在 1.3× 起被硬裁。1.2 / 1.3 / 1.5 各验一次。
+  // 上下两层底栏：4 个辅助键各自 ≥48 高，主 CTA 通栏 48 高，在 1.2/1.3/1.5× 下不溢出。
   for (final scale in const [1.2, 1.3, 1.5]) {
-    testWidgets('360 宽、$scale× 字号下动作栏不溢出且按钮宽 56', (tester) async {
+    testWidgets('360 宽、$scale× 字号下双层动作栏不溢出、标签单行且 CTA ≤48 高', (tester) async {
       tester.view.physicalSize = const Size(360, 800);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -351,22 +351,91 @@ void main() {
       expect(tester.takeException(), isNull, reason: '放大字号下动作栏不应溢出');
       expect(find.text('取消收藏'), findsOneWidget);
       expect(find.text('标记已读'), findsOneWidget);
-      final boxes = tester
-          .widgetList<SizedBox>(find.ancestor(of: find.text('取消收藏'), matching: find.byType(SizedBox)))
-          .where((box) => box.width == 56);
-      expect(boxes, isNotEmpty, reason: '动作按钮宽度要保持基线 56');
-
-      // 小动作标签单行省略，不折两行顶高按钮。
       final starLabel = tester.widget<Text>(find.text('取消收藏'));
       expect(starLabel.maxLines, 1);
       expect(starLabel.overflow, TextOverflow.ellipsis);
 
-      // 「打开原文」大字号下不能被硬裁：走 FittedBox 缩放 + ellipsis 兜底；
-      // 断言按钮高度不超过 48（原 getSize(openLabel).width > 0 在 FittedBox 内恒真）。
-      final openLabel = find.text('打开原文');
+      final openLabel = find.text('打开原帖领取');
       expect(tester.widget<Text>(openLabel).overflow, TextOverflow.ellipsis);
-      final openButton = find.widgetWithText(FilledButton, '打开原文');
-      expect(tester.getSize(openButton).height, lessThanOrEqualTo(48.001), reason: '「打开原文」按钮不能超过 48 高');
+      final openButton = find.widgetWithText(FilledButton, '打开原帖领取');
+      expect(tester.getSize(openButton).height, lessThanOrEqualTo(48.001), reason: '主 CTA 不能超过 48 高');
     });
+  }
+
+  testWidgets('兑换码在封面图上方且首屏内可见可复制，AI 结论露出', (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final item = RadarItem(
+      id: 1,
+      title: '限时福利码兑换活动',
+      sourceId: 'linuxdo',
+      category: 'game',
+      isFree: true,
+      score: 92,
+      codes: const ['FREEBIE-2026'],
+      imageUrl: 'https://img.example/cover.png',
+      summary: '活动说明正文',
+      aiReason: '官方直发且门槛低，值得领。第二条理由不用塞进结论。',
+      url: 'https://example.com',
+      publishedAt: DateTime(2026, 12, 11, 9),
+    );
+    final api = FakeRadarApi(items: [item])..details[1] = item;
+    final state = await buildState(api);
+    await pumpDetail(tester, state: state, item: item);
+
+    final codeFinder = find.byKey(const ValueKey('detail-code-0'));
+    final coverFinder = find.byKey(const ValueKey('detail-cover'));
+    expect(codeFinder, findsOneWidget);
+    expect(coverFinder, findsOneWidget);
+    expect(tester.getTopLeft(codeFinder).dy, lessThan(tester.getTopLeft(coverFinder).dy));
+    expect(tester.getTopLeft(codeFinder).dy, lessThan(844));
+    await tester.ensureVisible(find.widgetWithText(OutlinedButton, '复制'));
+    await tester.pumpAndSettle();
+    await tester.runAsync(() async {
+      await tester.tap(find.widgetWithText(OutlinedButton, '复制'));
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.textContaining('已复制兑换码', findRichText: true), findsOneWidget);
+    expect(find.textContaining('AI 判定：官方直发且门槛低，值得领'), findsOneWidget);
+  });
+
+  testWidgets('收藏请求未完成时主 CTA 与其它辅助按钮仍可点', (tester) async {
+    final gate = Completer<void>();
+    final api = _SlowStarApi(gate, items: [fakeItem()])..loggedIn = true;
+    final state = await buildState(api);
+    var opened = 0;
+    await pumpDetail(tester, state: state, item: fakeItem(), onOpenUrl: (_) async {
+      opened++;
+      return true;
+    });
+
+    await tester.tap(find.text('收藏'));
+    await tester.pump();
+    expect(api.patchStarted, isTrue);
+
+    final cta = tester.widget<FilledButton>(find.widgetWithText(FilledButton, '打开原帖领取'));
+    expect(cta.onPressed, isNotNull, reason: '收藏 busy 不能禁掉主 CTA');
+
+    await tester.tap(find.widgetWithText(FilledButton, '打开原帖领取'));
+    await tester.pumpAndSettle();
+    expect(opened, 1);
+    gate.complete();
+    await tester.pumpAndSettle();
+  });
+}
+
+class _SlowStarApi extends FakeRadarApi {
+  _SlowStarApi(this.gate, {super.items});
+  final Completer<void> gate;
+  bool patchStarted = false;
+
+  @override
+  Future<ItemState> patchState(int id, {bool? starred, bool? read, bool? hidden}) async {
+    patchStarted = true;
+    await gate.future;
+    return super.patchState(id, starred: starred, read: read, hidden: hidden);
   }
 }

@@ -9,6 +9,8 @@ library;
 
 import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
+
+import 'design/tokens.dart';
 /// 一段有样式（可带链接）的文字。
 class ContentSpan {
   const ContentSpan(
@@ -31,28 +33,32 @@ class ContentSpan {
       bold == other.bold && italic == other.italic && monospace == other.monospace && link == other.link;
 }
 
-enum ContentBlockKind { paragraph, bullet, number, quote, code, image, rule }
+enum ContentBlockKind { paragraph, bullet, number, quote, code, image, rule, heading }
 
 /// 一个块级元素。
 class ContentBlock {
-  const ContentBlock(this.kind, {this.spans = const [], this.imageUrl, this.depth = 0});
+  const ContentBlock(this.kind, {this.spans = const [], this.imageUrl, this.depth = 0, this.headingLevel = 0});
 
   final ContentBlockKind kind;
   final List<ContentSpan> spans;
   final String? imageUrl;
   final int depth;
+  final int headingLevel;
 
   String get plainText => spans.map((span) => span.text).join();
 }
 
 /// 解析结果。纯文本输入也走同一套结构，调用方不用分支。
 class ParsedContent {
-  const ParsedContent({required this.blocks, required this.isHtml});
+  const ParsedContent({required this.blocks, required this.isHtml, this.isTruncated = false});
 
   final List<ContentBlock> blocks;
 
   /// 输入里有没有被识别成标签：调试与测试用。
   final bool isHtml;
+
+  /// 输入是否因超过 [_maxInputLength] 被截断。
+  final bool isTruncated;
 
   static const empty = ParsedContent(blocks: [], isHtml: false);
 
@@ -62,11 +68,12 @@ class ParsedContent {
     if (raw == null) return empty;
     final text = raw.trim();
     if (text.isEmpty) return empty;
-    final limited = text.length > _maxInputLength ? text.substring(0, _maxInputLength) : text;
+    final truncated = text.length > _maxInputLength;
+    final limited = truncated ? text.substring(0, _maxInputLength) : text;
     if (!_tagPattern.hasMatch(limited)) {
-      return ParsedContent(blocks: [_paragraphFromPlainText(limited)], isHtml: false);
+      return ParsedContent(blocks: [_paragraphFromPlainText(limited)], isHtml: false, isTruncated: truncated);
     }
-    return ParsedContent(blocks: _HtmlParser(limited).parse(), isHtml: true);
+    return ParsedContent(blocks: _HtmlParser(limited).parse(), isHtml: true, isTruncated: truncated);
   }
 
   /// 纯文本：保留换行（服务端已经把 HTML 洗成文本了），整段一起渲染。
@@ -169,6 +176,7 @@ class _HtmlParser {
   /// 列表嵌套：true 表示这一层是 `<ol>`。
   final List<bool> _listStack = [];
   bool _inPre = false;
+  int _headingLevel = 0;
 
   /// `<li>` 打开时记下的块类型，直到这个 li 收口。
   ContentBlockKind? _pendingKind;
@@ -241,6 +249,11 @@ class _HtmlParser {
   }
 
   void _handleOpen(String name, String attrText, {required bool selfClosing}) {
+    if (RegExp(r'^h[1-6]$').hasMatch(name)) {
+      _flushBlock();
+      _headingLevel = int.parse(name.substring(1));
+      return;
+    }
     switch (name) {
       case 'br':
         _appendRaw('\n');
@@ -291,6 +304,11 @@ class _HtmlParser {
   }
 
   void _handleClose(String name) {
+    if (RegExp(r'^h[1-6]$').hasMatch(name)) {
+      _flushBlock();
+      _headingLevel = 0;
+      return;
+    }
     switch (name) {
       case 'a':
       case 'b':
@@ -380,11 +398,13 @@ class _HtmlParser {
     if (spans.isEmpty || spans.every((span) => span.text.trim().isEmpty)) return;
 
     final kind = pending ??
-        (_inPre
-            ? ContentBlockKind.code
-            : _quoteDepth > 0
-                ? ContentBlockKind.quote
-                : ContentBlockKind.paragraph);
+        (_headingLevel > 0
+            ? ContentBlockKind.heading
+            : _inPre
+                ? ContentBlockKind.code
+                : _quoteDepth > 0
+                    ? ContentBlockKind.quote
+                    : ContentBlockKind.paragraph);
 
     final normalized = kind == ContentBlockKind.code
         ? spans
@@ -395,6 +415,7 @@ class _HtmlParser {
       kind,
       spans: normalized,
       depth: _listStack.isEmpty ? 0 : _listStack.length - 1,
+      headingLevel: kind == ContentBlockKind.heading ? _headingLevel : 0,
     ));
   }
 
@@ -547,7 +568,7 @@ class RichContentView extends StatefulWidget {
     super.key,
     this.baseStyle,
     this.onLinkTap,
-    this.maxImageHeight = 220,
+    this.maxImageHeight = 560,
     this.selectable = true,
   });
 
@@ -596,9 +617,10 @@ class _RichContentViewState extends State<RichContentView> {
   }
 
   @override
+  @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    if (_content.isEmpty) return const SizedBox.shrink();
+    if (_content.isEmpty && !_content.isTruncated) return const SizedBox.shrink();
     final base = widget.baseStyle ?? theme.textTheme.bodyMedium ?? const TextStyle();
     final children = <Widget>[];
     for (final block in _content.blocks) {
@@ -607,7 +629,27 @@ class _RichContentViewState extends State<RichContentView> {
       if (children.isNotEmpty) children.add(const SizedBox(height: 8));
       children.add(child);
     }
-    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: children);
+    if (_content.isTruncated) {
+      if (children.isNotEmpty) children.add(const SizedBox(height: AppSpace.md));
+      children.add(
+        Text(
+          '正文较长，已省略后续内容，可点击下方按钮查看原帖完整内容',
+          style: AppType.meta.copyWith(color: AppColors.of(context).ink500),
+        ),
+      );
+    }
+    final column = Column(crossAxisAlignment: CrossAxisAlignment.start, children: children);
+    // 最外层只包一个 SelectionArea：跨段落拖选复制可用，链接手势仍在 span 上生效。
+    return widget.selectable ? SelectionArea(child: column) : column;
+  }
+
+  TextStyle _headingStyle(int level, TextStyle base) {
+    return switch (level) {
+      1 => AppType.itemTitle.copyWith(fontWeight: FontWeight.w700, color: base.color),
+      2 => AppType.contentH2.copyWith(color: base.color),
+      3 => AppType.contentH3.copyWith(color: base.color),
+      _ => AppType.rowTitle.copyWith(fontWeight: FontWeight.w600, color: base.color),
+    };
   }
 
   Widget? _buildBlock(BuildContext context, ContentBlock block, TextStyle base) {
@@ -616,14 +658,25 @@ class _RichContentViewState extends State<RichContentView> {
       case ContentBlockKind.image:
         final url = block.imageUrl;
         if (url == null) return null;
-        return ClipRRect(
-          borderRadius: BorderRadius.circular(8),
-          child: Image.network(
-            url,
-            fit: BoxFit.cover,
-            height: widget.maxImageHeight,
-            width: double.infinity,
-            errorBuilder: (_, _, _) => const SizedBox.shrink(),
+        return InkWell(
+          onTap: () => _showImageViewer(context, url),
+          child: ClipRRect(
+            borderRadius: AppRadius.mdAll,
+            child: Image.network(
+              url,
+              fit: BoxFit.fitWidth,
+              width: double.infinity,
+              errorBuilder: (_, _, _) => Container(
+                width: double.infinity,
+                height: 88,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: theme.colorScheme.surfaceContainerHighest,
+                  borderRadius: AppRadius.mdAll,
+                ),
+                child: Text('图片加载失败', style: AppType.meta.copyWith(color: AppColors.of(context).ink500)),
+              ),
+            ),
           ),
         );
       case ContentBlockKind.rule:
@@ -637,6 +690,11 @@ class _RichContentViewState extends State<RichContentView> {
             borderRadius: BorderRadius.circular(8),
           ),
           child: _textSpan(context, block, base.copyWith(fontFamily: 'monospace', fontSize: (base.fontSize ?? 14) - 1)),
+        );
+      case ContentBlockKind.heading:
+        return Padding(
+          padding: const EdgeInsets.only(top: 4, bottom: 2),
+          child: _textSpan(context, block, _headingStyle(block.headingLevel, base)),
         );
       default:
         final text = _textSpan(context, block, base);
@@ -698,8 +756,7 @@ class _RichContentViewState extends State<RichContentView> {
           recognizer: _recognizerFor(part.link),
         ),
     ]);
-    final text = Text.rich(span, style: base);
-    return widget.selectable ? SelectionArea(child: text) : text;
+    return Text.rich(span, style: base);
   }
 
   GestureRecognizer? _recognizerFor(String? link) {
@@ -709,4 +766,46 @@ class _RichContentViewState extends State<RichContentView> {
     _recognizers.add(recognizer);
     return recognizer;
   }
+}
+
+/// 正文图片全屏查看：InteractiveViewer 双指缩放 + 关闭按钮，不引第三方包。
+Future<void> _showImageViewer(BuildContext context, String url) {
+  final colors = AppColors.of(context);
+  return showDialog<void>(
+    context: context,
+    barrierColor: Colors.black87,
+    builder: (dialogContext) => Dialog(
+      backgroundColor: Colors.transparent,
+      insetPadding: const EdgeInsets.all(8),
+      child: Stack(
+        children: [
+          Positioned.fill(
+            child: InteractiveViewer(
+              minScale: 0.5,
+              maxScale: 5,
+              child: Image.network(
+                url,
+                fit: BoxFit.contain,
+                errorBuilder: (_, _, _) => Center(
+                  child: Text('图片加载失败', style: AppType.body.copyWith(color: colors.ink400)),
+                ),
+              ),
+            ),
+          ),
+          Positioned(
+            top: 4,
+            right: 4,
+            child: SafeArea(
+              child: IconButton(
+                tooltip: '关闭大图',
+                onPressed: () => Navigator.of(dialogContext).pop(),
+                style: IconButton.styleFrom(backgroundColor: colors.surface.withValues(alpha: 0.9)),
+                icon: Icon(Icons.close, color: colors.ink950),
+              ),
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
 }

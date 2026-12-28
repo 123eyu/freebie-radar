@@ -7,6 +7,7 @@ import '../app_state.dart';
 import '../design/tokens.dart';
 import '../feedback.dart';
 import '../models.dart';
+import '../widgets/app_choice_chip.dart';
 import '../widgets/error_view.dart';
 import '../widgets/item_tile.dart';
 import '../widgets/press_scale.dart';
@@ -16,13 +17,16 @@ import 'item_detail_page.dart';
 
 /// 精选 Tab：顶部分段控件切换「今日热点」（`/api/hot`）与「每日精选」（`/api/digests`）。
 class CuratedPage extends StatefulWidget {
-  const CuratedPage({super.key, this.initialSegment = 0, this.embedded = false});
+  const CuratedPage({super.key, this.initialSegment = 0, this.embedded = false, this.onOpenSearch});
 
   /// 嵌在 4 Tab 底栏壳内时使用统一页内顶栏。
   final bool embedded;
 
   /// 0 = 今日热点，1 = 每日精选（供测试与截图脚本直接定位分段）。
   final int initialSegment;
+
+  /// 点击热词跳转雷达 Tab 并执行搜索（由 AppShell 注入）。
+  final ValueChanged<String>? onOpenSearch;
 
   @override
   State<CuratedPage> createState() => _CuratedPageState();
@@ -40,7 +44,8 @@ class _CuratedPageState extends State<CuratedPage> with AutomaticKeepAliveClient
   List<DigestSummary>? _digests;
 
   bool _started = false;
-
+  final Map<int, RadarItem> _hotItemOverrides = <int, RadarItem>{};
+  final Set<int> _hotRemovedIds = <int>{};
   @override
   bool get wantKeepAlive => true;
 
@@ -127,12 +132,41 @@ class _CuratedPageState extends State<CuratedPage> with AutomaticKeepAliveClient
 
   Future<void> _refreshCurrent() => _segment == 0 ? _loadHot() : _loadDigests();
 
+  RadarItem _radarFor(HotTopItem item) => _hotItemOverrides[item.id] ?? item.toRadarItem();
+
+  void _applyHotChanged(RadarItem updated, {bool removed = false, bool restored = false}) {
+    setState(() {
+      _hotItemOverrides[updated.id] = updated;
+      if (removed) {
+        _hotRemovedIds.add(updated.id);
+      } else if (restored) {
+        _hotRemovedIds.remove(updated.id);
+      }
+    });
+  }
+
+  Future<void> _toggleHotStar(HotTopItem hot) async {
+    final state = AppScope.read(context);
+    final item = _radarFor(hot);
+    if (!state.isLoggedIn) {
+      showMessage(context, '收藏需要登录');
+      return;
+    }
+    try {
+      final result = await state.setStarred(item, !item.starred);
+      if (!mounted || result == null) return;
+      setState(() => _hotItemOverrides[item.id] = item.copyWith(starred: result.starred));
+    } on ApiFailure catch (error) {
+      if (mounted) showMessage(context, error.message, isError: true);
+    }
+  }
+
   Future<void> _openHotItem(HotTopItem hotItem) async {
     await Navigator.of(context).push<void>(
       MaterialPageRoute<void>(
         builder: (_) => ItemDetailPage(
-          item: hotItem.toRadarItem(),
-          onChanged: (_, {removed = false, restored = false}) {},
+          item: _radarFor(hotItem),
+          onChanged: _applyHotChanged,
         ),
       ),
     );
@@ -233,17 +267,45 @@ class _CuratedPageState extends State<CuratedPage> with AutomaticKeepAliveClient
         padding: const EdgeInsets.fromLTRB(AppSpace.lg, AppSpace.md, AppSpace.lg, AppSpace.xxl),
         children: [
           _hotSummaryCard(colors, report),
-          if (report.words.isNotEmpty) ...[
-            const SizedBox(height: AppSpace.xl),
-            _sectionHeader(colors, '热词', trailing: '近 ${report.windowHours} 小时'),
-            const SizedBox(height: AppSpace.sm),
-            _wordWrap(colors, report.words.take(16).toList(growable: false)),
-          ],
           if (report.top.isNotEmpty) ...[
-            const SizedBox(height: AppSpace.xl),
+            const SizedBox(height: AppSpace.xs),
             _sectionHeader(colors, '最值得抢', trailing: '${report.top.length} 条'),
-            const SizedBox(height: AppSpace.sm),
-            _hotItemCard(colors, state, report.top, isNews: false),
+            const SizedBox(height: AppSpace.xs),
+            Builder(builder: (context) {
+              final visibleTop = [
+                for (final item in report.top)
+                  if (!_hotRemovedIds.contains(item.id)) item,
+              ];
+              return Container(
+                decoration: BoxDecoration(
+                  color: colors.surface,
+                  border: Border.all(color: colors.line),
+                  borderRadius: AppRadius.lgAll,
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: Column(
+                  children: [
+                    for (var i = 0; i < visibleTop.length; i++)
+                      ItemTile(
+                        key: ValueKey('curated-top-${visibleTop[i].id}'),
+                        item: _radarFor(visibleTop[i]),
+                        read: state.isRead(_radarFor(visibleTop[i])),
+                        categoryLabel: state.taxonomy?.labelOfCategory(visibleTop[i].category) ??
+                            (visibleTop[i].category ?? ''),
+                        showDivider: i < visibleTop.length - 1,
+                        onTap: () => unawaited(_openHotItem(visibleTop[i])),
+                        onToggleStar: () => unawaited(_toggleHotStar(visibleTop[i])),
+                      ),
+                  ],
+                ),
+              );
+            }),
+          ],
+          if (report.words.isNotEmpty) ...[
+            const SizedBox(height: AppSpace.lg),
+            _sectionHeader(colors, '热词', trailing: '近 ${report.windowHours} 小时'),
+            const SizedBox(height: AppSpace.xs),
+            _wordWrap(colors, report.words.take(10).toList(growable: false)),
           ],
           if (report.topNews.isNotEmpty) ...[
             const SizedBox(height: AppSpace.xl),
@@ -256,84 +318,35 @@ class _CuratedPageState extends State<CuratedPage> with AutomaticKeepAliveClient
     );
   }
 
+  /// 原采集统计大卡压缩为一行紧凑副标，让首屏给「最值得抢」让位。
   Widget _hotSummaryCard(AppColors colors, HotReport report) {
-    return Container(
-      padding: const EdgeInsets.all(AppSpace.lg),
-      decoration: BoxDecoration(
-        color: colors.surface,
-        borderRadius: AppRadius.lgAll,
-        border: Border.all(color: colors.line),
-      ),
-      child: Row(
-        children: [
-          _statCell(colors, '去重条目', '${report.scanned}'),
-          _verticalLine(colors),
-          _statCell(colors, '原始采集', '${report.rawScanned}'),
-          _verticalLine(colors),
-          _statCell(colors, '统计窗口', '${report.windowHours}h'),
-        ],
+    final collected = report.rawScanned > 0 ? report.rawScanned : report.scanned;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: AppSpace.xs),
+      child: Text(
+        '今日采集 $collected 条 · 精选 ${report.top.length} 条 · 窗口 ${report.windowHours}h',
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: AppType.meta.copyWith(color: colors.ink500, fontFeatures: AppType.tabular),
       ),
     );
   }
-
-  Widget _statCell(AppColors colors, String label, String value) {
-    return Expanded(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(label, style: AppType.micro.copyWith(color: colors.ink400)),
-          const SizedBox(height: AppSpace.xs),
-          Text(
-            value,
-            style: AppType.screenTitle.copyWith(color: colors.ink950, fontFeatures: AppType.tabular),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _verticalLine(AppColors colors) => Container(
-        width: 1,
-        height: 28,
-        margin: const EdgeInsets.symmetric(horizontal: AppSpace.md),
-        color: colors.line,
-      );
 
   Widget _wordWrap(AppColors colors, List<HotWord> words) {
-    return Container(
-      padding: const EdgeInsets.all(AppSpace.md),
-      decoration: BoxDecoration(
-        color: colors.surface,
-        borderRadius: AppRadius.lgAll,
-        border: Border.all(color: colors.line),
-      ),
-      child: Wrap(
-        spacing: AppSpace.sm,
-        runSpacing: AppSpace.sm,
-        children: [
-          for (final w in words)
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: AppSpace.sm + 2, vertical: 6),
-              decoration: BoxDecoration(
-                color: w.delta > 0 ? colors.accentSoft : colors.surfaceSubtle,
-                borderRadius: AppRadius.smAll,
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    w.word,
-                    style: AppType.metaStrong.copyWith(color: w.delta > 0 ? colors.accent : colors.ink700),
-                  ),
-                  const SizedBox(width: AppSpace.xs),
-                  Text(
-                    '${w.count}',
-                    style: AppType.micro.copyWith(color: colors.ink400, fontFeatures: AppType.tabular),
-                  ),
-                ],
-              ),
-            ),
-        ],
+    return SizedBox(
+      height: 44,
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        itemCount: words.length,
+        separatorBuilder: (_, _) => const SizedBox(width: AppSpace.xs),
+        itemBuilder: (context, index) {
+          final word = words[index];
+          return AppChoiceChip(
+            label: word.word,
+            selected: false,
+            onSelected: (_) => widget.onOpenSearch?.call(word.word),
+          );
+        },
       ),
     );
   }
@@ -570,6 +583,8 @@ class _DigestDetailPageState extends State<DigestDetailPage> {
   bool _loading = true;
   String? _error;
   DigestDetail? _detail;
+  List<RadarItem> _digestItems = <RadarItem>[];
+  bool _textExpanded = false;
 
   @override
   void initState() {
@@ -588,6 +603,7 @@ class _DigestDetailPageState extends State<DigestDetailPage> {
       if (!mounted) return;
       setState(() {
         _detail = detail;
+        _digestItems = List<RadarItem>.of(detail.items);
         _loading = false;
       });
     } on ApiFailure catch (error) {
@@ -596,6 +612,37 @@ class _DigestDetailPageState extends State<DigestDetailPage> {
         _error = error.message;
         _loading = false;
       });
+    }
+  }
+
+  void _onDigestItemChanged(RadarItem updated, {bool removed = false, bool restored = false}) {
+    setState(() {
+      if (removed) {
+        _digestItems.removeWhere((e) => e.id == updated.id);
+      } else {
+        final index = _digestItems.indexWhere((e) => e.id == updated.id);
+        if (index >= 0) {
+          _digestItems[index] = updated;
+        } else if (restored) {
+          _digestItems.insert(0, updated);
+        }
+      }
+    });
+  }
+
+  Future<void> _toggleDigestStar(int index) async {
+    final state = AppScope.read(context);
+    final item = _digestItems[index];
+    if (!state.isLoggedIn) {
+      showMessage(context, '收藏需要登录');
+      return;
+    }
+    try {
+      final result = await state.setStarred(item, !item.starred);
+      if (!mounted || result == null) return;
+      setState(() => _digestItems[index] = item.copyWith(starred: result.starred));
+    } on ApiFailure catch (error) {
+      if (mounted) showMessage(context, error.message, isError: true);
     }
   }
 
@@ -615,22 +662,61 @@ class _DigestDetailPageState extends State<DigestDetailPage> {
                   children: [
                     if ((_detail?.text ?? '').trim().isNotEmpty) ...[
                       Container(
-                        padding: const EdgeInsets.all(AppSpace.lg),
                         decoration: BoxDecoration(
                           color: colors.surface,
-                          borderRadius: AppRadius.lgAll,
+                          borderRadius: AppRadius.mdAll,
                           border: Border.all(color: colors.line),
                         ),
-                        child: SelectableText(
-                          _detail!.text.trim(),
-                          style: AppType.body.copyWith(color: colors.ink700),
+                        clipBehavior: Clip.antiAlias,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Semantics(
+                              button: true,
+                              expanded: _textExpanded,
+                              child: InkWell(
+                                key: const ValueKey('digest-text-toggle'),
+                                onTap: () => setState(() => _textExpanded = !_textExpanded),
+                                child: ConstrainedBox(
+                                  constraints: const BoxConstraints(minHeight: 48),
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(horizontal: AppSpace.md),
+                                    child: Row(
+                                      children: [
+                                        Expanded(
+                                          child: Text(
+                                            '查看今日日报正文',
+                                            style: AppType.bodyStrong.copyWith(color: colors.ink700),
+                                          ),
+                                        ),
+                                        Icon(
+                                          _textExpanded ? Icons.expand_less : Icons.expand_more,
+                                          size: 20,
+                                          color: colors.ink400,
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            if (_textExpanded)
+                              Padding(
+                                padding: const EdgeInsets.fromLTRB(AppSpace.md, 0, AppSpace.md, AppSpace.md),
+                                child: SelectableText(
+                                  _detail!.text.trim(),
+                                  key: const ValueKey('digest-text-body'),
+                                  style: AppType.body.copyWith(color: colors.ink700),
+                                ),
+                              ),
+                          ],
                         ),
                       ),
-                      const SizedBox(height: AppSpace.xl),
+                      const SizedBox(height: AppSpace.lg),
                     ],
-                    if ((_detail?.items ?? const []).isNotEmpty) ...[
+                    if (_digestItems.isNotEmpty) ...[
                       Text(
-                        '收录条目（${_detail!.items.length}）',
+                        '收录条目（${_digestItems.length}）',
                         style: AppType.metaStrong.copyWith(color: colors.ink500),
                       ),
                       const SizedBox(height: AppSpace.sm),
@@ -638,23 +724,25 @@ class _DigestDetailPageState extends State<DigestDetailPage> {
                         clipBehavior: Clip.antiAlias,
                         decoration: BoxDecoration(
                           color: colors.surface,
-                          borderRadius: AppRadius.lgAll,
+                          borderRadius: AppRadius.mdAll,
                           border: Border.all(color: colors.line),
                         ),
                         child: Column(
                           children: [
-                            for (var i = 0; i < _detail!.items.length; i += 1)
+                            for (var i = 0; i < _digestItems.length; i += 1)
                               ItemTile(
-                                item: _detail!.items[i],
-                                read: state.isRead(_detail!.items[i]),
-                                categoryLabel: state.taxonomy?.labelOfCategory(_detail!.items[i].category) ??
-                                    (_detail!.items[i].category ?? ''),
-                                showDivider: i < _detail!.items.length - 1,
+                                key: ValueKey('digest-item-${_digestItems[i].id}'),
+                                item: _digestItems[i],
+                                read: state.isRead(_digestItems[i]),
+                                categoryLabel: state.taxonomy?.labelOfCategory(_digestItems[i].category) ??
+                                    (_digestItems[i].category ?? ''),
+                                showDivider: i < _digestItems.length - 1,
+                                onToggleStar: () => unawaited(_toggleDigestStar(i)),
                                 onTap: () => Navigator.of(context).push<void>(
                                   MaterialPageRoute<void>(
                                     builder: (_) => ItemDetailPage(
-                                      item: _detail!.items[i],
-                                      onChanged: (_, {removed = false, restored = false}) {},
+                                      item: _digestItems[i],
+                                      onChanged: _onDigestItemChanged,
                                     ),
                                   ),
                                 ),

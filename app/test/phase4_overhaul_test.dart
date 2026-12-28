@@ -191,6 +191,9 @@ void main() {
 
       await tester.tap(find.text('2026-12-23'));
       await tester.pumpAndSettle();
+      expect(find.text('今日精选 3 条高分福利。'), findsNothing, reason: '日报正文默认折叠');
+      await tester.tap(find.text('查看今日日报正文'));
+      await tester.pumpAndSettle();
       expect(find.text('今日精选 3 条高分福利。'), findsOneWidget);
       expect(find.text('归档条目：年度会员'), findsOneWidget);
     });
@@ -227,10 +230,11 @@ void main() {
 
       await tester.tap(find.text('检索'));
       await tester.pumpAndSettle();
+      await tester.tap(find.text('外部'));
+      await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(ChoiceChip, '网盘源A'));
       await tester.enterText(find.byType(TextField), 'Rust');
-      await tester.tap(find.widgetWithText(FilledButton, '搜索'));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 450));
 
       expect(api.externalCalls.single.query, 'Rust');
       expect(api.externalCalls.single.providerIds, ['pan-a']);
@@ -263,6 +267,8 @@ void main() {
       expect(find.text('Steam'), findsOneWidget);
       await tester.tap(find.byTooltip('删除 Steam'));
       await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, '删除'));
+      await tester.pumpAndSettle();
       expect(api.deletedSubscriptions, [1]);
 
       // 2) 屏蔽词
@@ -278,6 +284,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(api.toggledBlockRules.single, (id: 1, enabled: false));
       await tester.tap(find.byTooltip('删除 广告'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, '删除'));
       await tester.pumpAndSettle();
       expect(api.deletedBlockRules, [1]);
 

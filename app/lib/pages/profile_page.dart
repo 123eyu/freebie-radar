@@ -4,6 +4,7 @@ import '../api.dart';
 import '../app_state.dart';
 import '../design/tokens.dart';
 import '../feedback.dart';
+import '../push_enable.dart';
 import '../update_check.dart';
 import '../widgets/press_scale.dart';
 import '../widgets/tab_header.dart';
@@ -47,6 +48,7 @@ class ProfilePage extends StatefulWidget {
 class _ProfilePageState extends State<ProfilePage> {
   bool _busy = false;
   bool _checking = false;
+  bool _pushSwitchBusy = false;
 
   Future<void> _login() async {
     final ok = await Navigator.of(context).push<bool>(
@@ -92,6 +94,52 @@ class _ProfilePageState extends State<ProfilePage> {
     await Navigator.of(context).push<void>(
       MaterialPageRoute(builder: (_) => const PushSettingsPage()),
     );
+  }
+
+  Future<void> _onPushSwitchChanged(AppState state, bool value) async {
+    if (_pushSwitchBusy) return;
+    setState(() => _pushSwitchBusy = true);
+    try {
+      if (value) {
+        final cfg = await enableAppPushAlerts(
+          api: state.api,
+          state: state,
+          alwaysConfirmChannelSwitch: true,
+          confirmChannelSwitch: (channelLabel) => showDialog<bool>(
+            context: context,
+            builder: (dialogContext) => AlertDialog(
+              title: const Text('开启 App 推送？'),
+              content: const Text(
+                '开启后新条目推送将发送到本机 App；若当前使用 Telegram 接收，Telegram 将不再接收同一份个人推送。确定开启 App 推送？',
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.of(dialogContext).pop(false),
+                  child: const Text('取消'),
+                ),
+                FilledButton(
+                  onPressed: () => Navigator.of(dialogContext).pop(true),
+                  child: const Text('确定开启'),
+                ),
+              ],
+            ),
+          ),
+        );
+        if (!mounted) return;
+        if (cfg != null) showMessage(context, '已开启本机提醒');
+      } else {
+        await disableAppPushAlerts(api: state.api, state: state);
+        if (mounted) showMessage(context, '已关闭本机提醒');
+      }
+    } on ApiFailure catch (error) {
+      if (state.pushAlertsEnabled) await state.setPushAlertsEnabled(false);
+      if (mounted) showMessage(context, error.message, isError: true);
+    } catch (error) {
+      if (state.pushAlertsEnabled) await state.setPushAlertsEnabled(false);
+      if (mounted) showMessage(context, '操作失败：$error', isError: true);
+    } finally {
+      if (mounted) setState(() => _pushSwitchBusy = false);
+    }
   }
 
 
@@ -452,7 +500,9 @@ class _ProfilePageState extends State<ProfilePage> {
             label: '新条目提醒',
             child: Switch(
               value: on,
-              onChanged: (value) => state.setPushAlertsEnabled(value),
+              onChanged: state.isLoggedIn && !_pushSwitchBusy
+                  ? (value) => _onPushSwitchChanged(state, value)
+                  : null,
             ),
           ),
         ),

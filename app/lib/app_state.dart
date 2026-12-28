@@ -243,8 +243,13 @@ class AppState extends ChangeNotifier {
   Stream<PushItemStateChanged> get pushItemStateChanges => _pushItemStateChanges.stream;
 
   /// 长连接推来的新条目；列表页订阅后做静默增量刷新（不切骨架、不清空旧行）。
+  /// 长连接推来的新条目；列表页订阅后做静默增量刷新（不切骨架、不清空旧行）。
   Stream<PushItem> get pushNewItems => _pushNewItems.stream;
 
+  /// 测试注入一条长连接新条目事件（走与真实 onItem 相同的广播流）。
+  void emitPushNewItemForTest(PushItem item) {
+    if (!_pushNewItems.isClosed) _pushNewItems.add(item);
+  }
   /// 冷启动时通知点击可能早于订阅者：这里取一次排队的 id。
   int? takeQueuedPushItem() {
     final id = _queuedPushItemId;
@@ -352,6 +357,7 @@ class AppState extends ChangeNotifier {
     }
     _pushHost.setOnOpenItem(_openPushItem);
     _pushHost.setOnDisabledByUser(() => unawaited(setPushAlertsEnabled(false)));
+    _pushHost.setOnServiceState(_onPushServiceState);
     _pushHost.setOnNotificationAction(_handleNotificationAction);
     // 冷启动前可能连着点了好几条通知：原生侧是队列，这里按顺序取空，
     // 只取一个会让先点的那条永远打不开。
@@ -366,6 +372,15 @@ class AppState extends ChangeNotifier {
       _pushAlertsEnabled = false;
       await prefs.writePushAlertsEnabled(false);
     }
+  }
+
+  /// 原生服务被系统超时停服 / 划掉 / 销毁时同步 Dart 开关与长连接，杜绝假绿。
+  void _onPushServiceState(bool running) {
+    if (running || !_pushAlertsEnabled || _disposed) return;
+    _pushAlertsEnabled = false;
+    unawaited(prefs.writePushAlertsEnabled(false));
+    unawaited(_stopPushAlerts());
+    notifyListeners();
   }
 
   Future<void> _loadThemeMode() async {

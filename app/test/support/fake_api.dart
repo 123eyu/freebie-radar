@@ -209,6 +209,10 @@ class FakeRadarApi implements RadarApi {
   List<Map<String, dynamic>> pushChannelFilters = const [];
   int pushGets = 0;
   int previewCalls = 0;
+  int testPushCalls = 0;
+  Map<String, dynamic>? testPushResult;
+  String? testPushError;
+  List<String> previewSamples = const [];
 
   /// 试算候选条目的分数：命中数 = 不低于 `instantScore` 的条数，改阈值时数字会变。
   List<int> previewScores = const [95, 92, 88, 84, 80, 76, 72, 68, 64, 60];
@@ -335,7 +339,16 @@ class FakeRadarApi implements RadarApi {
       instantTotal: instant,
       batchTotal: previewBatchTotal,
       batchIntervalMin: previewBatchIntervalMin,
+      samples: previewSamples,
     );
+  }
+
+  @override
+  Future<Map<String, dynamic>> testMyPush() async {
+    testPushCalls += 1;
+    _requireLoginForPush();
+    if (testPushError != null) throw ApiFailure(testPushError!);
+    return testPushResult ?? {'ok': true, 'channel': pushSettings.deliverVia};
   }
 
   // ── Phase 4 新增接口的假数据与记录 ──────────────────────────────────────────

@@ -114,6 +114,7 @@ class LocalPrefs {
   static const _pushAlertsKey = 'push_alerts_enabled';
   static const _pushLastSeenKey = 'push_last_seen_item_id';
   static const _themeModeKey = 'theme_mode';
+  static const _recentSearchesKey = 'recent_searches';
 
   /// 游客已读按站点分开：换接口地址后，A 站的条目 id 在 B 站毫无意义。
   static String guestReadKey(String siteKey) => 'guest_read_ids|$siteKey';
@@ -132,6 +133,36 @@ class LocalPrefs {
   Future<bool> readPushAlertsEnabled() async => (await _store.get(_pushAlertsKey)) == '1';
 
   Future<void> writePushAlertsEnabled(bool enabled) => _store.write(_pushAlertsKey, enabled ? '1' : null);
+
+  /// 最近搜索（站内与外部共用，最多 10 条，按最近使用排序）。
+  Future<List<String>> readRecentSearches() async {
+    final raw = await _store.get(_recentSearchesKey);
+    if (raw == null || raw.isEmpty) return const [];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return const [];
+      return _normalizeRecent(decoded.whereType<String>());
+    } on FormatException {
+      return const [];
+    }
+  }
+
+  Future<void> writeRecentSearches(List<String> searches) {
+    final clean = _normalizeRecent(searches);
+    return _store.write(_recentSearchesKey, clean.isEmpty ? null : jsonEncode(clean));
+  }
+
+  static List<String> _normalizeRecent(Iterable<String> items) {
+    final seen = <String>{};
+    final out = <String>[];
+    for (final raw in items) {
+      final value = raw.trim();
+      if (value.isEmpty || !seen.add(value)) continue;
+      out.add(value);
+      if (out.length >= 10) break;
+    }
+    return out;
+  }
 
   /// 外观主题模式（浅色 / 深色 / 跟随系统）：设备级偏好，不跟站点走。
   Future<String?> readThemeModeName() => _store.get(_themeModeKey);

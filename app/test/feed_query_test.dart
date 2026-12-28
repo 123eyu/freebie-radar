@@ -83,4 +83,11 @@ void main() {
     expect(FixedView.byKey('all')?.needLogin, isFalse);
     expect(FixedView.byKey('nope'), isNull);
   });
+  test('hasNonSearchFilters 不把搜索词算作筛选', () {
+    const searchOnly = FeedQuery(preset: 'verified', search: 'epic');
+    expect(searchOnly.hasFilters, isTrue);
+    expect(searchOnly.hasNonSearchFilters, isFalse);
+    expect(searchOnly.copyWith(categories: ['game']).hasNonSearchFilters, isTrue);
+    expect(searchOnly.copyWith(range: FeedRange.day1).hasNonSearchFilters, isTrue);
+  });
 }

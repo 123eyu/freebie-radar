@@ -5,7 +5,9 @@ import 'package:radar/api.dart';
 import 'package:radar/app_state.dart';
 import 'package:radar/feed_query.dart';
 import 'package:radar/main.dart';
+import 'package:radar/design/tokens.dart';
 import 'package:radar/push_notifications.dart';
+import 'package:radar/push_socket.dart';
 import 'package:radar/storage.dart';
 import 'package:radar/widgets/item_tile.dart';
 import 'package:radar/widgets/app_choice_chip.dart';
@@ -346,5 +348,84 @@ void main() {
 
     expect(find.textContaining('撤销失败'), findsOneWidget);
     expect(find.byType(ItemTile), findsNothing);
+  });
+
+  Finder verticalFeedList() => find.byWidgetPredicate(
+        (w) => w is ListView && w.scrollDirection == Axis.vertical && w.controller != null,
+      );
+
+  ScrollController feedScrollController(WidgetTester tester) =>
+      tester.widget<ListView>(verticalFeedList().first).controller!;
+
+  testWidgets('切频道回顶到 0，切底部 Tab 再切回保持原滚动位置', (tester) async {
+    final items = [for (var i = 1; i <= 40; i++) fakeItem(id: i, title: '福利条目 $i')];
+    await pumpApp(tester, FakeRadarApi(items: items));
+    final controller = feedScrollController(tester);
+    controller.jumpTo(240);
+    await tester.pump();
+    expect(controller.offset, greaterThan(100));
+
+    await tester.tap(find.text('重要新闻'));
+    await tester.pumpAndSettle();
+    expect(feedScrollController(tester).offset, 0);
+
+    feedScrollController(tester).jumpTo(180);
+    await tester.pump();
+    await tester.tap(find.text('精选'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('雷达'));
+    await tester.pumpAndSettle();
+    expect(feedScrollController(tester).offset, closeTo(180, 1));
+  });
+
+  testWidgets('阅读中收到推送不顶走当前行，出现新福利胶囊；点击刷新回顶并消失', (tester) async {
+    final api = FakeRadarApi(items: [for (var i = 1; i <= 30; i++) fakeItem(id: i, title: '福利条目 $i')]);
+    final state = await pumpApp(tester, api);
+    feedScrollController(tester).jumpTo(160);
+    await tester.pump();
+
+    final beforeFirstId = tester.widgetList<ItemTile>(find.byType(ItemTile)).first.item.id;
+    final beforeQueryCount = api.itemQueries.length;
+    api.itemList = [
+      fakeItem(id: 99, title: '刚推送的新福利'),
+      fakeItem(id: 100, title: '第二条新福利'),
+      ...api.itemList,
+    ];
+    state.emitPushNewItemForTest(const PushItem(id: 99, title: '刚推送的新福利'));
+    await tester.pump();
+    state.emitPushNewItemForTest(const PushItem(id: 100, title: '第二条新福利'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('↑ 2 条新福利'), findsOneWidget);
+    expect(tester.widgetList<ItemTile>(find.byType(ItemTile)).first.item.id, beforeFirstId, reason: '未点胶囊前当前首条不被顶走');
+    expect(api.itemQueries.length, beforeQueryCount, reason: '阅读中收到推送不立即插行刷新');
+
+    await tester.tap(find.byKey(const ValueKey('new-items-pill')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('new-items-pill')), findsNothing);
+    expect(feedScrollController(tester).offset, closeTo(0, 1));
+    expect(tester.widgetList<ItemTile>(find.byType(ItemTile)).first.item.id, 99);
+  });
+
+  testWidgets('只有搜索词时筛选按钮不亮非搜索筛选态，空态清空同步清掉输入框', (tester) async {
+    final api = FakeRadarApi(items: const []);
+    await pumpApp(tester, api);
+    await tester.enterText(find.byType(TextField).first, 'epic');
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pumpAndSettle();
+    expect(api.itemQueries.last.search, 'epic');
+    expect(tester.widget<Icon>(find.byIcon(Icons.tune_outlined)).color, AppColors.light.ink600);
+
+    await tester.tap(find.text('清空筛选'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(find.byType(TextField).first).controller!.text, '');
+    expect(api.itemQueries.last.search, '');
+
+    await tester.tap(find.byTooltip('筛选'));
+    await tester.pumpAndSettle();
+    expect(find.text('当前未设置筛选条件'), findsOneWidget);
+    await tester.tap(find.widgetWithText(AppChoiceChip, '今天'));
+    await tester.pump();
+    expect(find.textContaining('生效中：'), findsOneWidget);
   });
 }

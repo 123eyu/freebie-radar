@@ -75,6 +75,27 @@ class _FilterSheetState extends State<FilterSheet> {
       _categories = [];
       _source = null;
     });
+    // 明确反馈草稿已清空（仍需点「应用筛选」生效）。
+    ScaffoldMessenger.of(context).hideCurrentSnackBar();
+  }
+
+  String _draftSummary(List<SourceOption>? sources) {
+    final parts = <String>[
+      for (final key in _categories) widget.taxonomy.labelOfCategory(key),
+      if (_range != FeedRange.auto) _range.label,
+      if (_sort != FeedSort.newest) _sort.label,
+      if (_source != null) _sourceLabel(sources),
+    ].where((s) => s.isNotEmpty).toList();
+    return parts.isEmpty ? '当前未设置筛选条件' : '生效中：${parts.join(' · ')}';
+  }
+
+  String _sourceLabel(List<SourceOption>? sources) {
+    if (sources != null) {
+      for (final source in sources) {
+        if (source.id == _source) return source.name;
+      }
+    }
+    return _source ?? '';
   }
 
   void _apply() {
@@ -110,6 +131,14 @@ class _FilterSheetState extends State<FilterSheet> {
                   const Spacer(),
                   TextButton(onPressed: _reset, child: const Text('重置')),
                 ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 0, 20, AppSpace.xs),
+              child: Text(
+                _draftSummary(state.sources),
+                key: const ValueKey('filter-summary'),
+                style: AppType.meta.copyWith(color: colors.ink500),
               ),
             ),
             Flexible(

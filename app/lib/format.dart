@@ -14,11 +14,30 @@ String formatTime(DateTime? time, {DateTime? now}) {
   return formatDate(time);
 }
 
+/// 剩余有效时间；已过期返回 null，不足 1 分钟提示即将结束。
+String? formatRemaining(DateTime expiresAt, {DateTime? now}) {
+  final diff = expiresAt.difference(now ?? DateTime.now());
+  if (diff.isNegative || diff == Duration.zero) return null;
+  if (diff.inMinutes < 1) return '即将结束';
+  if (diff.inHours < 1) return '剩 ${diff.inMinutes} 分钟';
+  if (diff.inDays < 1) return '剩 ${diff.inHours} 小时';
+  return '剩 ${diff.inDays} 天';
+}
+
 /// `2026-01-02`
 String formatDate(DateTime time) {
   final month = time.month.toString().padLeft(2, '0');
   final day = time.day.toString().padLeft(2, '0');
   return '${time.year}-$month-$day';
+}
+
+/// `01-02 03:04`（月日时分，详情截止时间用）
+String formatMonthDayTime(DateTime time) {
+  final month = time.month.toString().padLeft(2, '0');
+  final day = time.day.toString().padLeft(2, '0');
+  final hour = time.hour.toString().padLeft(2, '0');
+  final minute = time.minute.toString().padLeft(2, '0');
+  return '$month-$day $hour:$minute';
 }
 
 /// `2026-01-02 03:04`
