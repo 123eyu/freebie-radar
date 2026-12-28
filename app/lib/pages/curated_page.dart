@@ -11,11 +11,15 @@ import '../widgets/error_view.dart';
 import '../widgets/item_tile.dart';
 import '../widgets/press_scale.dart';
 import '../widgets/segmented_switch.dart';
+import '../widgets/tab_header.dart';
 import 'item_detail_page.dart';
 
 /// 精选 Tab：顶部分段控件切换「今日热点」（`/api/hot`）与「每日精选」（`/api/digests`）。
 class CuratedPage extends StatefulWidget {
-  const CuratedPage({super.key, this.initialSegment = 0});
+  const CuratedPage({super.key, this.initialSegment = 0, this.embedded = false});
+
+  /// 嵌在 4 Tab 底栏壳内时使用统一页内顶栏。
+  final bool embedded;
 
   /// 0 = 今日热点，1 = 每日精选（供测试与截图脚本直接定位分段）。
   final int initialSegment;
@@ -147,23 +151,37 @@ class _CuratedPageState extends State<CuratedPage> with AutomaticKeepAliveClient
     super.build(context);
     final colors = AppColors.of(context);
     return Scaffold(
-      backgroundColor: colors.canvas,
-      appBar: AppBar(
-        title: const Text('精选'),
-        actions: [
-          IconButton(
-            tooltip: '刷新',
-            icon: const Icon(Icons.refresh),
-            onPressed: _refreshCurrent,
-          ),
-          const SizedBox(width: AppSpace.xs),
-        ],
-      ),
+      backgroundColor: colors.surface,
+      appBar: widget.embedded
+          ? null
+          : AppBar(
+              title: const Text('精选'),
+              actions: [
+                IconButton(
+                  tooltip: '刷新',
+                  icon: const Icon(Icons.refresh),
+                  onPressed: _refreshCurrent,
+                ),
+                const SizedBox(width: AppSpace.xs),
+              ],
+            ),
       body: Column(
         children: [
+          if (widget.embedded)
+            AppTabHeader(
+              title: '精选',
+              actions: [
+                IconButton(
+                  tooltip: '刷新',
+                  icon: const Icon(Icons.refresh_outlined, size: 22),
+                  onPressed: _refreshCurrent,
+                ),
+                const SizedBox(width: AppSpace.xs),
+              ],
+            ),
           Container(
             color: colors.surface,
-            padding: const EdgeInsets.fromLTRB(AppSpace.lg, 0, AppSpace.lg, AppSpace.md),
+            padding: const EdgeInsets.fromLTRB(AppSpace.lg, AppSpace.xs, AppSpace.lg, AppSpace.md),
             child: SegmentedSwitch(
               labels: const ['今日热点', '每日精选'],
               selectedIndex: _segment,
@@ -402,7 +420,7 @@ class _CuratedPageState extends State<CuratedPage> with AutomaticKeepAliveClient
                 const SizedBox(width: AppSpace.sm),
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-                  decoration: BoxDecoration(color: badgeBg, borderRadius: AppRadius.smAll),
+                  decoration: BoxDecoration(color: badgeBg, borderRadius: AppRadius.xsAll),
                   child: Text(
                     '${item.score}',
                     style: AppType.micro.copyWith(color: badgeFg, fontFeatures: AppType.tabular),
@@ -475,17 +493,17 @@ class _CuratedPageState extends State<CuratedPage> with AutomaticKeepAliveClient
           hapticSelection();
           unawaited(_openDigest(summary));
         },
-        child: SizedBox(
-          height: 58,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 58),
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: AppSpace.lg),
+            padding: const EdgeInsets.symmetric(horizontal: AppSpace.lg, vertical: AppSpace.md),
             child: Row(
               children: [
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
                   decoration: BoxDecoration(
                     color: isWeekly ? colors.accentSoft : colors.surfaceSubtle,
-                    borderRadius: AppRadius.smAll,
+                    borderRadius: AppRadius.xsAll,
                   ),
                   child: Text(
                     isWeekly ? '周报' : '日报',

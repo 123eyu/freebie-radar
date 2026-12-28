@@ -13,6 +13,8 @@ import '../push_socket.dart';
 import '../widgets/error_view.dart';
 import '../widgets/feed_skeleton.dart';
 import '../widgets/item_tile.dart';
+import '../widgets/search_field.dart';
+import '../widgets/tab_header.dart';
 import 'filter_sheet.dart';
 import 'item_detail_page.dart';
 import 'login_page.dart';
@@ -341,11 +343,12 @@ class _FeedPageState extends State<FeedPage> with AutomaticKeepAliveClientMixin 
     final channels = taxonomy?.visibleChannels ?? const <ChannelConfig>[];
 
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('资源雷达'),
-        actions: widget.embedded
-            ? null
-            : [
+      backgroundColor: colors.surface,
+      appBar: widget.embedded
+          ? null
+          : AppBar(
+              title: const Text('资源雷达'),
+              actions: [
                 IconButton(
                   tooltip: '我的',
                   icon: const Icon(Icons.account_circle_outlined),
@@ -353,15 +356,16 @@ class _FeedPageState extends State<FeedPage> with AutomaticKeepAliveClientMixin 
                 ),
                 const SizedBox(width: AppSpace.xs),
               ],
-      ),
-      // 整块 body 跟着 controller 重建：频道条的选中态、搜索框、列表都读同一个 query，
-      // 只包列表的话切频道后频道条高亮会停在旧频道上（看起来像没切）。
+            ),
+      // 整块 body 跟着 controller 重建：频道条、搜索框、列表都读同一个 query，
+      // 只包列表的话切频道后选中下划线会停在旧频道上（看起来像没切）。
       body: ColoredBox(
         color: colors.surface,
         child: ListenableBuilder(
           listenable: _controller,
           builder: (context, _) => Column(
             children: [
+              if (widget.embedded) const AppTabHeader(title: '资源雷达'),
               _channelBar(colors, channels),
               _searchRow(colors),
               Divider(height: 1, thickness: 1, color: colors.line),
@@ -374,19 +378,16 @@ class _FeedPageState extends State<FeedPage> with AutomaticKeepAliveClientMixin 
     );
   }
 
-  /// 紧凑药丸：高 32、圆角 8，整条区域 44 高（触控够高），选中项滚进视口。
+  /// 下划线频道行：文字下方 2px accent 短横线表示选中，整条热区 ≥44dp。
   Widget _channelBar(AppColors colors, List<ChannelConfig> channels) {
     final preset = _controller.query.preset;
     final entries = <({String key, String label})>[
       for (final channel in channels) (key: channel.key, label: channel.label),
-      // 固定视图：口径由服务端 FIXED_VIEW_DEFAULTS 决定，不是频道。
       if (_state.isLoggedIn) ...[
         (key: FixedView.starred.key, label: FixedView.starred.label),
         (key: FixedView.hidden.key, label: FixedView.hidden.label),
       ],
     ];
-    // 药丸视觉高度是 32×scale，上下各留 6 给热区；整条高度取 max(44, 药丸 + 12)，
-    // 1.0× 正好 44（视觉 32 / 触控 44），放大字号时整条跟着长高，不截断药丸。
     final scaler = MediaQuery.textScalerOf(context);
     final pillHeight = scaler.scale(32);
     final barHeight = pillHeight + 12 > 44 ? pillHeight + 12 : 44.0;
@@ -422,7 +423,6 @@ class _FeedPageState extends State<FeedPage> with AutomaticKeepAliveClientMixin 
     final scaler = MediaQuery.textScalerOf(context);
     final pillHeight = scaler.scale(32);
     return Semantics(
-      // TalkBack 要能念出「当前频道」：只给 InkWell 的话读屏只知道它可点。
       button: true,
       selected: selected,
       label: label,
@@ -430,35 +430,45 @@ class _FeedPageState extends State<FeedPage> with AutomaticKeepAliveClientMixin 
       excludeSemantics: true,
       child: SizedBox(
         key: key,
-        // 外层是热区（≥44），药丸本体只有 32×scale，视觉不再被热区撑胖。
         height: pillHeight + 12 > 44 ? pillHeight + 12 : 44,
         child: InkWell(
           onTap: () {
             hapticSelection();
             onTap();
           },
-          borderRadius: AppRadius.mdAll,
+          borderRadius: AppRadius.smAll,
           child: Center(
             child: Container(
-              // 写死高度（不再用 alignment）：alignment 会让容器撑满外层热区，
-              // 1.0× 时药丸就变成 44 高，设计稿的 32 丢掉。
               key: const ValueKey('channel-pill'),
               height: pillHeight,
               padding: const EdgeInsets.symmetric(horizontal: AppSpace.md),
-              decoration: BoxDecoration(
-                color: selected ? colors.accentSoft : Colors.transparent,
-                borderRadius: AppRadius.mdAll,
-              ),
-              child: Center(
-                child: Text(
-                  label,
-                  maxLines: 1,
-                  softWrap: false,
-                  style: AppType.body.copyWith(
-                    fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-                    color: selected ? colors.accent : colors.ink500,
+              color: Colors.transparent,
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    label,
+                    maxLines: 1,
+                    softWrap: false,
+                    style: AppType.body.copyWith(
+                      height: 1.3,
+                      fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                      color: selected ? colors.accent : colors.ink600,
+                    ),
                   ),
-                ),
+                  const SizedBox(height: AppSpace.xs),
+                  AnimatedContainer(
+                    duration: AppMotion.of(context, AppMotion.instant),
+                    curve: AppMotion.ease,
+                    height: 2,
+                    width: 20,
+                    decoration: BoxDecoration(
+                      color: selected ? colors.accent : Colors.transparent,
+                      borderRadius: AppRadius.xsAll,
+                    ),
+                  ),
+                ],
               ),
             ),
           ),
@@ -470,12 +480,22 @@ class _FeedPageState extends State<FeedPage> with AutomaticKeepAliveClientMixin 
   Widget _searchRow(AppColors colors) {
     final hasFilters = _controller.query.hasFilters;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(AppSpace.lg, AppSpace.sm, AppSpace.lg, AppSpace.sm),
+      padding: const EdgeInsets.fromLTRB(AppSpace.lg, AppSpace.xs, AppSpace.lg, AppSpace.sm),
       child: Row(
         children: [
-          Expanded(child: _searchField(colors)),
+          Expanded(
+            child: AppSearchField(
+              controller: _searchController,
+              hintText: '搜索标题与摘要',
+              textInputAction: TextInputAction.search,
+              onChanged: _onSearchChanged,
+              onSubmitted: (text) {
+                _debounce?.cancel();
+                _controller.updateQuery(_controller.query.copyWith(search: text, offset: 0));
+              },
+            ),
+          ),
           const SizedBox(width: AppSpace.sm),
-          // 热区 44×44（见 delta A 的触控下限），视觉方块仍是 40×40。
           SizedBox(
             width: 44,
             height: 44,
@@ -487,35 +507,18 @@ class _FeedPageState extends State<FeedPage> with AutomaticKeepAliveClientMixin 
                   _openFilters();
                 },
                 borderRadius: AppRadius.mdAll,
-                child: Center(
-                  child: Stack(
-                    clipBehavior: Clip.none,
-                    children: [
-                      Container(
-                        width: 40,
-                        height: 40,
-                        decoration: BoxDecoration(
-                          color: hasFilters ? colors.accentSoft : colors.surfaceSubtle,
-                          borderRadius: AppRadius.mdAll,
-                        ),
-                        child: Icon(
-                          Icons.tune,
-                          size: 20,
-                          color: hasFilters ? colors.accent : colors.ink600,
-                        ),
-                      ),
-                      // 有筛选时只点一个小圆点，不再挂数字 Badge。
-                      if (hasFilters)
-                        Positioned(
-                          top: 6,
-                          right: 6,
-                          child: Container(
-                            width: 6,
-                            height: 6,
-                            decoration: BoxDecoration(color: colors.accent, shape: BoxShape.circle),
-                          ),
-                        ),
-                    ],
+                child: Container(
+                  decoration: BoxDecoration(
+                    color: colors.surface,
+                    borderRadius: AppRadius.mdAll,
+                    border: Border.all(color: hasFilters ? colors.accent : colors.line),
+                  ),
+                  child: Center(
+                    child: Icon(
+                      Icons.tune_outlined,
+                      size: 20,
+                      color: hasFilters ? colors.accent : colors.ink600,
+                    ),
                   ),
                 ),
               ),
@@ -548,54 +551,6 @@ class _FeedPageState extends State<FeedPage> with AutomaticKeepAliveClientMixin 
   }
 
 
-  Widget _searchField(AppColors colors) {
-    return Container(
-      height: 40,
-      padding: const EdgeInsets.symmetric(horizontal: AppSpace.md),
-      decoration: BoxDecoration(color: colors.surfaceSubtle, borderRadius: AppRadius.mdAll),
-      child: Row(
-        children: [
-          Icon(Icons.search, size: 18, color: colors.ink400),
-          const SizedBox(width: AppSpace.sm),
-          Expanded(
-            child: TextField(
-              controller: _searchController,
-              textInputAction: TextInputAction.search,
-              onChanged: _onSearchChanged,
-              onSubmitted: (text) {
-                _debounce?.cancel();
-                _controller.updateQuery(_controller.query.copyWith(search: text, offset: 0));
-              },
-              style: AppType.body.copyWith(color: colors.ink950, height: 1.2),
-              cursorColor: colors.accent,
-              cursorHeight: 16,
-              decoration: InputDecoration(
-                isCollapsed: true,
-                border: InputBorder.none,
-                enabledBorder: InputBorder.none,
-                focusedBorder: InputBorder.none,
-                hintText: '搜索标题与摘要',
-                hintStyle: AppType.body.copyWith(color: colors.ink400, height: 1.2),
-              ),
-            ),
-          ),
-          if (_searchController.text.isNotEmpty)
-            Tooltip(
-              message: '清空',
-              child: InkResponse(
-                radius: 18,
-                onTap: () {
-                  _searchController.clear();
-                  _onSearchChanged('');
-                  setState(() {});
-                },
-                child: Icon(Icons.close, size: 18, color: colors.ink400),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
 
   Widget _buildList(AppColors colors) {
     final Widget child;

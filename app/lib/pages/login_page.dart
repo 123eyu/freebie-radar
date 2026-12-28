@@ -276,7 +276,7 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
+    final colors = AppColors.of(context);
     final state = AppScope.of(context);
     final enabled = state.loginEnabled;
     final bootstrap = state.bootstrap;
@@ -287,64 +287,78 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
     final busy = _awaiting != null;
 
     return Scaffold(
+      backgroundColor: colors.surface,
       appBar: AppBar(title: const Text('登录')),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(20, 16, 20, 32),
         children: [
-          Text('登录后可以跨设备同步', style: theme.textTheme.titleMedium),
-          const SizedBox(height: 6),
+          Text('登录后可以跨设备同步', style: AppType.bodyStrong.copyWith(color: colors.ink950)),
+          const SizedBox(height: AppSpace.xs),
           Text(
             '收藏、已读、关闭都会记在账号上；不登录也能浏览，已读只存在这台设备里。',
-            style: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+            style: AppType.body.copyWith(color: colors.ink500),
           ),
-          const SizedBox(height: 22),
+          const SizedBox(height: AppSpace.xl),
           if (!enabled)
-            Card(
-              color: theme.colorScheme.surfaceContainerHighest,
-              child: Padding(
-                padding: const EdgeInsets.all(14),
-                child: Text('站点当前已关闭登录，无法在这里登录。', style: theme.textTheme.bodyMedium),
+            Container(
+              padding: const EdgeInsets.all(AppSpace.md),
+              decoration: BoxDecoration(
+                color: colors.surfaceSubtle,
+                borderRadius: AppRadius.smAll,
               ),
+              child: Text('站点当前已关闭登录，无法在这里登录。', style: AppType.body.copyWith(color: colors.ink700)),
             )
           else ...[
             if (providers.isNotEmpty) ...[
               Text(
                 '第三方账号（和网站同一个登录态）',
-                style: theme.textTheme.labelLarge?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+                style: AppType.metaStrong.copyWith(color: colors.ink500),
               ),
-              const SizedBox(height: 10),
+              const SizedBox(height: AppSpace.sm),
               for (final provider in providers) ...[
-                OutlinedButton.icon(
-                  onPressed: busy || _submitting ? null : () => _startThirdParty(provider),
-                  icon: Icon(
-                    provider == 'github' ? Icons.code : Icons.forum_outlined,
-                    size: 20,
-                  ),
-                  label: Text('用 ${_providers[provider]} 登录'),
-                ),
-                const SizedBox(height: 8),
-              ],
-              const SizedBox(height: 12),
-              Row(
-                children: [
-                  const Expanded(child: Divider()),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
-                    child: Text(
-                      '或者用账号密码',
-                      style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+                SizedBox(
+                  width: double.infinity,
+                  height: 44,
+                  child: OutlinedButton(
+                    onPressed: busy || _submitting ? null : () => _startThirdParty(provider),
+                    style: OutlinedButton.styleFrom(
+                      backgroundColor: colors.surface,
+                      foregroundColor: colors.ink950,
+                      side: BorderSide(color: colors.line),
+                      elevation: 0,
+                      shape: const RoundedRectangleBorder(borderRadius: AppRadius.mdAll),
+                    ),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        ProviderBrandIcon(provider: provider, size: 20, color: colors.ink950),
+                        const SizedBox(width: AppSpace.sm),
+                        Text('用 ${_providers[provider]} 登录', style: AppType.bodyStrong.copyWith(color: colors.ink950)),
+                      ],
                     ),
                   ),
-                  const Expanded(child: Divider()),
+                ),
+                const SizedBox(height: AppSpace.sm),
+              ],
+              const SizedBox(height: AppSpace.sm),
+              Row(
+                children: [
+                  Expanded(child: Divider(color: colors.line)),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: AppSpace.md),
+                    child: Text('或者用账号密码', style: AppType.meta.copyWith(color: colors.ink400)),
+                  ),
+                  Expanded(child: Divider(color: colors.line)),
                 ],
               ),
-              const SizedBox(height: 14),
+              const SizedBox(height: AppSpace.lg),
             ] else
               Padding(
-                padding: const EdgeInsets.only(bottom: 16),
+                padding: const EdgeInsets.only(bottom: AppSpace.lg),
                 child: Text(
                   '这个站点没有开启第三方登录，请用账号密码登录。',
-                  style: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+                  style: AppType.body.copyWith(color: colors.ink500),
                 ),
               ),
             TextField(
@@ -353,7 +367,7 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
               enableSuggestions: false,
               autofillHints: const [AutofillHints.username],
               textInputAction: TextInputAction.next,
-              decoration: const InputDecoration(labelText: '用户名', border: OutlineInputBorder()),
+              decoration: const InputDecoration(labelText: '用户名'),
             ),
             const SizedBox(height: 14),
             PasswordField(
@@ -365,48 +379,58 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
             ),
             const SizedBox(height: 20),
             FilledButton(
+              style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(48)),
               onPressed: _submitting || busy ? null : _submit,
               child: _submitting
-                  ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                  ? SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2, color: colors.onButtonPrimary),
+                    )
                   : const Text('登录'),
             ),
           ],
           if (busy) ...[
             const SizedBox(height: 18),
-            Card(
-              color: theme.colorScheme.surfaceContainerHighest,
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(14, 10, 6, 10),
-                child: Row(
-                  children: [
-                    const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Text(
-                        '正在等浏览器里完成 ${_providers[_awaiting]} 授权…\n授权完会自动回到 App。',
-                        style: theme.textTheme.bodyMedium,
-                      ),
+            Container(
+              padding: const EdgeInsets.fromLTRB(14, 10, 6, 10),
+              decoration: BoxDecoration(
+                color: colors.surfaceSubtle,
+                borderRadius: AppRadius.mdAll,
+              ),
+              child: Row(
+                children: [
+                  SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2, color: colors.accent),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      '正在等浏览器里完成 ${_providers[_awaiting]} 授权…\n授权完会自动回到 App。',
+                      style: AppType.meta.copyWith(color: colors.ink700),
                     ),
-                    TextButton(onPressed: _cancelPending, child: const Text('取消')),
-                  ],
-                ),
+                  ),
+                  TextButton(onPressed: _cancelPending, child: const Text('取消')),
+                ],
               ),
             ),
           ],
           if (_error != null) ...[
             const SizedBox(height: 18),
-            Text('登录失败：', style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.error)),
+            Text('登录失败：', style: AppType.metaStrong.copyWith(color: colors.alertText)),
             const SizedBox(height: 6),
             Container(
               width: double.infinity,
               padding: const EdgeInsets.all(12),
               decoration: BoxDecoration(
-                color: theme.colorScheme.surfaceContainerHighest,
-                borderRadius: AppRadius.lgAll,
+                color: colors.alertSoft,
+                borderRadius: AppRadius.smAll,
               ),
               child: SelectableText(
                 _error!,
-                style: theme.textTheme.bodyMedium,
+                style: AppType.body.copyWith(color: colors.alertText),
               ),
             ),
           ],
@@ -414,7 +438,7 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
             const SizedBox(height: 16),
             Text(
               _info!,
-              style: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+              style: AppType.body.copyWith(color: colors.ink500),
             ),
           ],
           const SizedBox(height: 16),
@@ -440,8 +464,8 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
                       Flexible(
                         child: Text(
                           '接口地址：${state.baseUrl}',
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: theme.colorScheme.onSurfaceVariant,
+                          style: AppType.meta.copyWith(
+                            color: colors.ink500,
                             decoration: TextDecoration.underline,
                           ),
                         ),
@@ -456,4 +480,100 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
       ),
     );
   }
+}
+
+/// 第三方登录品牌小图标：20×20 单色 `ink950` 剪影风格，不引 SVG 依赖。
+/// GitHub 画标准 Octocat 轮廓，LINUX DO 画圆角方块 + 字母 L，两个按钮视觉重量一致。
+class ProviderBrandIcon extends StatelessWidget {
+  const ProviderBrandIcon({
+    super.key,
+    required this.provider,
+    this.size = 20,
+    this.color = const Color(0xFF111318),
+  });
+
+  final String provider;
+  final double size;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return CustomPaint(
+      size: Size.square(size),
+      painter: provider == 'github' ? _GitHubMarkPainter(color) : _LinuxDoMarkPainter(color),
+    );
+  }
+}
+
+class _GitHubMarkPainter extends CustomPainter {
+  const _GitHubMarkPainter(this.color);
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final scale = size.width / 24.0;
+    canvas.save();
+    canvas.scale(scale);
+    final p = Path()
+      ..moveTo(12, 2.5)
+      ..cubicTo(6.5, 2.5, 2, 6.9, 2, 12.3)
+      ..cubicTo(2, 16.6, 4.7, 20.2, 8.4, 21.5)
+      ..cubicTo(8.8, 21.6, 9, 21.4, 9, 21)
+      ..lineTo(9, 19.4)
+      ..cubicTo(6.7, 19.9, 6.2, 18.3, 6.2, 18.3)
+      ..cubicTo(5.8, 17.3, 5.1, 17, 5.1, 17)
+      ..cubicTo(4.3, 16.4, 5.2, 16.4, 5.2, 16.4)
+      ..cubicTo(6, 16.5, 6.4, 17.3, 6.4, 17.3)
+      ..cubicTo(7.1, 18.5, 8.3, 18.1, 8.9, 17.8)
+      ..cubicTo(9, 17.2, 9.2, 16.8, 9.5, 16.5)
+      ..cubicTo(7.4, 16.2, 5.2, 15.4, 5.2, 11.8)
+      ..cubicTo(5.2, 10.8, 5.5, 9.9, 6.1, 9.2)
+      ..cubicTo(6, 8.8, 5.8, 7.8, 6.2, 6.6)
+      ..cubicTo(6.2, 6.6, 7.1, 6.3, 9, 7.5)
+      ..cubicTo(9.8, 7.3, 10.9, 7.2, 12, 7.2)
+      ..cubicTo(13.1, 7.2, 14.2, 7.3, 15, 7.5)
+      ..cubicTo(16.9, 6.3, 17.8, 6.6, 17.8, 6.6)
+      ..cubicTo(18.2, 7.8, 18, 8.8, 17.9, 9.2)
+      ..cubicTo(18.5, 9.9, 18.8, 10.8, 18.8, 11.8)
+      ..cubicTo(18.8, 15.4, 16.6, 16.2, 14.5, 16.5)
+      ..cubicTo(14.9, 16.8, 15.1, 17.4, 15.1, 18.3)
+      ..lineTo(15.1, 21)
+      ..cubicTo(15.1, 21.4, 15.3, 21.6, 15.7, 21.5)
+      ..cubicTo(19.4, 20.2, 22, 16.6, 22, 12.3)
+      ..cubicTo(22, 6.9, 17.5, 2.5, 12, 2.5)
+      ..close();
+    canvas.drawPath(p, Paint()..color = color);
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(covariant _GitHubMarkPainter oldDelegate) => oldDelegate.color != color;
+}
+
+class _LinuxDoMarkPainter extends CustomPainter {
+  const _LinuxDoMarkPainter(this.color);
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final rect = Rect.fromLTWH(0.5, 0.5, size.width - 1, size.height - 1);
+    final rrect = RRect.fromRectAndRadius(rect, Radius.circular(size.width * 0.22));
+    canvas.drawRRect(rrect, Paint()..color = color);
+    final l = Path()
+      ..moveTo(size.width * 0.36, size.height * 0.26)
+      ..lineTo(size.width * 0.36, size.height * 0.74)
+      ..lineTo(size.width * 0.68, size.height * 0.74);
+    canvas.drawPath(
+      l,
+      Paint()
+        ..color = Colors.white
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = size.width * 0.11
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _LinuxDoMarkPainter oldDelegate) => oldDelegate.color != color;
 }

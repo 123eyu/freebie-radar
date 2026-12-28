@@ -11,13 +11,19 @@ import '../models.dart';
 import '../widgets/error_view.dart';
 import '../widgets/press_scale.dart';
 import 'item_detail_page.dart';
+import '../widgets/app_choice_chip.dart';
+import '../widgets/search_field.dart';
+import '../widgets/tab_header.dart';
 
 /// 检索 Tab：外部资源检索（`/api/external/providers` 与 `/api/external/search`）。
 ///
 /// 结果来自第三方搜索源、永不写入站点 `items` 表；若上游链接命中库内已有条目，
 /// 卡片会标记「库内已有」并可直接跳进现有详情页。
 class SearchPage extends StatefulWidget {
-  const SearchPage({super.key});
+  const SearchPage({super.key, this.embedded = false});
+
+  /// 嵌在 4 Tab 底栏壳内时使用统一 [AppTabHeader]，不重复撑 Material AppBar。
+  final bool embedded;
 
   @override
   State<SearchPage> createState() => _SearchPageState();
@@ -165,13 +171,14 @@ class _SearchPageState extends State<SearchPage> with AutomaticKeepAliveClientMi
     super.build(context);
     final colors = AppColors.of(context);
     return Scaffold(
-      backgroundColor: colors.canvas,
-      appBar: AppBar(title: const Text('检索')),
+      backgroundColor: colors.surface,
+      appBar: widget.embedded ? null : AppBar(title: const Text('检索')),
       body: Column(
         children: [
+          if (widget.embedded) const AppTabHeader(title: '检索'),
           Container(
             color: colors.surface,
-            padding: const EdgeInsets.fromLTRB(AppSpace.lg, 0, AppSpace.lg, AppSpace.md),
+            padding: const EdgeInsets.fromLTRB(AppSpace.lg, AppSpace.sm, AppSpace.lg, AppSpace.md),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -193,48 +200,12 @@ class _SearchPageState extends State<SearchPage> with AutomaticKeepAliveClientMi
     return Row(
       children: [
         Expanded(
-          child: Container(
-            height: 44,
-            padding: const EdgeInsets.symmetric(horizontal: AppSpace.md),
-            decoration: BoxDecoration(
-              color: colors.surfaceSubtle,
-              borderRadius: AppRadius.mdAll,
-            ),
-            child: Row(
-              children: [
-                Icon(Icons.search, size: 18, color: colors.ink400),
-                const SizedBox(width: AppSpace.sm),
-                Expanded(
-                  child: TextField(
-                    controller: _queryController,
-                    textInputAction: TextInputAction.search,
-                    onChanged: (_) => setState(() {}),
-                    onSubmitted: (_) => unawaited(_runSearch()),
-                    style: AppType.body.copyWith(color: colors.ink950, height: 1.2),
-                    cursorColor: colors.accent,
-                    decoration: InputDecoration(
-                      isCollapsed: true,
-                      border: InputBorder.none,
-                      enabledBorder: InputBorder.none,
-                      focusedBorder: InputBorder.none,
-                      hintText: '搜索外部资源、游戏、书籍或网盘',
-                      hintStyle: AppType.body.copyWith(color: colors.ink400, height: 1.2),
-                    ),
-                  ),
-                ),
-                if (_queryController.text.isNotEmpty)
-                  IconButton(
-                    tooltip: '清空',
-                    padding: EdgeInsets.zero,
-                    constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
-                    icon: Icon(Icons.close, size: 18, color: colors.ink400),
-                    onPressed: () {
-                      _queryController.clear();
-                      setState(() {});
-                    },
-                  ),
-              ],
-            ),
+          child: AppSearchField(
+            controller: _queryController,
+            hintText: '搜索外部资源、游戏、书籍或网盘',
+            textInputAction: TextInputAction.search,
+            onChanged: (_) => setState(() {}),
+            onSubmitted: (_) => unawaited(_runSearch()),
           ),
         ),
         const SizedBox(width: AppSpace.sm),
@@ -303,31 +274,15 @@ class _SearchPageState extends State<SearchPage> with AutomaticKeepAliveClientMi
   }
 
   Widget _sourceChip(
-    AppColors colors, {
+    AppColors _, {
     required String label,
     required bool selected,
     required VoidCallback onTap,
   }) {
-    return SizedBox(
-      height: 44,
-      child: Center(
-        child: ChoiceChip(
-          label: Text(label),
-          selected: selected,
-          onSelected: (_) => onTap(),
-          showCheckmark: false,
-          backgroundColor: colors.surfaceSubtle,
-          selectedColor: colors.accentSoft,
-          side: BorderSide(color: selected ? colors.accent : colors.line),
-          labelStyle: AppType.meta.copyWith(
-            fontFamily: 'Roboto',
-            color: selected ? colors.accent : colors.ink600,
-            fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-          ),
-          materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-          visualDensity: VisualDensity.compact,
-        ),
-      ),
+    return AppChoiceChip(
+      label: label,
+      selected: selected,
+      onSelected: (_) => onTap(),
     );
   }
 
@@ -413,8 +368,7 @@ class _SearchPageState extends State<SearchPage> with AutomaticKeepAliveClientMi
               padding: const EdgeInsets.all(AppSpace.md),
               decoration: BoxDecoration(
                 color: colors.alertSoft,
-                borderRadius: AppRadius.mdAll,
-                border: Border.all(color: colors.alert.withValues(alpha: 0.25)),
+                borderRadius: AppRadius.smAll,
               ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -422,7 +376,7 @@ class _SearchPageState extends State<SearchPage> with AutomaticKeepAliveClientMi
                   for (final p in failed)
                     Text(
                       '${p.label.isEmpty ? p.provider : p.label}：${p.error ?? '检索失败'}',
-                      style: AppType.meta.copyWith(color: colors.alert),
+                      style: AppType.meta.copyWith(color: colors.alertText),
                     ),
                 ],
               ),
@@ -528,7 +482,7 @@ class _SearchPageState extends State<SearchPage> with AutomaticKeepAliveClientMi
   Widget _badge(AppColors colors, String label, {required Color bg, required Color fg}) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-      decoration: BoxDecoration(color: bg, borderRadius: AppRadius.smAll),
+      decoration: BoxDecoration(color: bg, borderRadius: AppRadius.xsAll),
       child: Text(label, style: AppType.micro.copyWith(color: fg)),
     );
   }

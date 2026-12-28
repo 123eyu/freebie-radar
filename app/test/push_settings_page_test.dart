@@ -6,6 +6,7 @@ import 'package:radar/api.dart';
 import 'package:radar/app_state.dart';
 import 'package:radar/models.dart';
 import 'package:radar/pages/push_settings_page.dart';
+import 'package:radar/widgets/app_choice_chip.dart';
 import 'package:radar/push_notifications.dart';
 import 'package:radar/push_socket.dart';
 import 'package:radar/storage.dart';
@@ -138,7 +139,7 @@ void main() {
     expect(api.pushPatches, isEmpty);
     expect(api.previewCalls, 0);
 
-    final chips = tester.widgetList<FilterChip>(find.byType(FilterChip)).toList();
+    final chips = tester.widgetList<AppChoiceChip>(find.byType(AppChoiceChip)).toList();
     expect(chips, isNotEmpty, reason: '形态与分类都要显示出来，只是不可点');
     expect(chips.every((chip) => chip.onSelected == null), isTrue);
 

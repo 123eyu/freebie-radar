@@ -66,10 +66,10 @@ class _AppShellState extends State<AppShell> {
             presetRequest: _presetRequest,
           ),
           _visited.contains(1)
-              ? CuratedPage(key: ValueKey('curated-$siteKey'))
+              ? CuratedPage(key: ValueKey('curated-$siteKey'), embedded: true)
               : const SizedBox.shrink(),
           _visited.contains(2)
-              ? SearchPage(key: ValueKey('search-$siteKey'))
+              ? SearchPage(key: ValueKey('search-$siteKey'), embedded: true)
               : const SizedBox.shrink(),
           _visited.contains(3)
               ? ProfilePage(

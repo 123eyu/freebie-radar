@@ -7,7 +7,7 @@ class PasswordField extends StatefulWidget {
     required this.controller,
     required this.labelText,
     required this.autofillHint,
-    this.border = const OutlineInputBorder(),
+    this.border,
     this.textInputAction,
     this.onSubmitted,
   });

@@ -8,6 +8,7 @@ import 'package:radar/main.dart';
 import 'package:radar/push_notifications.dart';
 import 'package:radar/storage.dart';
 import 'package:radar/widgets/item_tile.dart';
+import 'package:radar/widgets/app_choice_chip.dart';
 
 import 'support/fake_api.dart';
 
@@ -91,8 +92,10 @@ void main() {
 
     await tester.tap(find.byTooltip('筛选'));
     await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(ChoiceChip, '近 3 天'));
-    await tester.tap(find.widgetWithText(FilterChip, '游戏'));
+    await tester.tap(find.widgetWithText(AppChoiceChip, '近 3 天'));
+    await tester.ensureVisible(find.text('游戏').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(AppChoiceChip, '游戏'));
     await tester.pumpAndSettle();
     await tester.tap(find.widgetWithText(FilledButton, '应用筛选'));
     await tester.pumpAndSettle();

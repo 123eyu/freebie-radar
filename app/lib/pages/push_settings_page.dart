@@ -8,6 +8,7 @@ import '../app_state.dart';
 import '../design/tokens.dart';
 import '../feedback.dart';
 import '../models.dart';
+import '../widgets/app_choice_chip.dart';
 import 'login_page.dart';
 
 /// 个人设置里的「新条目提醒」。
@@ -198,7 +199,8 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
     final defaults = _defaults;
     final firstTime = defaults == null || (_settings?.sameRulesAs(defaults) ?? true);
 
-    if (_channel != 'app') {
+    final movedChannel = _channel != 'app';
+    if (movedChannel) {
       // 原通道正在推的时候切走会立刻停掉它，必须先让用户点头；取消则开关回弹、不发请求
       if (_serverEnabled && await _confirmSwitchToApp() != true) return;
       if (!await _moveToAppChannel()) return;
@@ -218,10 +220,12 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
     if (!mounted) return;
     await AppScope.read(context).setPushAlertsEnabled(true);
     if (!mounted) return;
-    showMessage(context, '已开启提醒');
+    // 切通道 + 开启合并为最多 1 条成功提示，不连弹三条互相顶掉。
+    showMessage(context, movedChannel ? '已切到 App 通知，已开启提醒' : '已开启提醒');
   }
 
   /// 关 → 切到 app。两步都必须成功；任一步失败就停在那一步并显示服务端原文。
+  /// 中间过程不弹成功提示（由 `_enableAlerts` 统一提示最终结果）。
   Future<bool> _moveToAppChannel() async {
     if (_serverEnabled) {
       final paused = await _patch({'enabled': false}, report: false);
@@ -229,17 +233,14 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
         _reportFailure('暂停推送失败');
         return false;
       }
-      if (mounted) showMessage(context, '已暂停推送');
     }
     final switched = await _patch({'deliverVia': 'app'}, report: false);
     if (switched == null) {
       _reportFailure('切换通道失败');
       return false;
     }
-    if (mounted) showMessage(context, '已切到 App 通知');
     return true;
   }
-
   /// 非 app → app 的二次确认：换通道会立刻改变投递去向，不能只是「顺手」发生。
   Future<bool?> _confirmSwitchToApp() {
     final from = _channelLabel(_channel);
@@ -266,7 +267,7 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
 
   void _reportFailure(String fallback) {
     if (!mounted) return;
-    showMessage(context, _lastFailure?.message ?? fallback);
+    showMessage(context, _lastFailure?.message ?? fallback, isError: true);
   }
 
   String _channelLabel(String channel) {
@@ -463,7 +464,7 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
     final enabled = state.isLoggedIn && _settings != null;
 
     return Scaffold(
-      backgroundColor: colors.canvas,
+      backgroundColor: colors.surface,
       appBar: AppBar(title: const Text('新条目提醒')),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(AppSpace.lg, AppSpace.md, AppSpace.lg, AppSpace.xxl),
@@ -520,9 +521,12 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
               Expanded(
                 child: Text('新条目提醒', style: AppType.rowLabel.copyWith(color: colors.ink950)),
               ),
-              Switch(
-                value: state.pushAlertsEnabled,
-                onChanged: enabled ? (value) => unawaited(_toggleAlerts(value)) : null,
+              Semantics(
+                label: '新条目提醒',
+                child: Switch(
+                  value: state.pushAlertsEnabled,
+                  onChanged: enabled ? (value) => unawaited(_toggleAlerts(value)) : null,
+                ),
               ),
             ],
           ),
@@ -536,8 +540,7 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
               padding: const EdgeInsets.all(AppSpace.md),
               decoration: BoxDecoration(
                 color: colors.alertSoft,
-                borderRadius: AppRadius.mdAll,
-                border: Border.all(color: colors.alert.withValues(alpha: 0.25)),
+                borderRadius: AppRadius.smAll,
               ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -545,12 +548,12 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
                   Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Icon(Icons.notifications_off_outlined, size: 18, color: colors.alert),
+                      Icon(Icons.notifications_off_outlined, size: 18, color: colors.alertText),
                       const SizedBox(width: AppSpace.sm),
                       Expanded(
                         child: Text(
                           '系统通知权限未授予，无法弹出提醒。',
-                          style: AppType.meta.copyWith(color: colors.alert, height: 1.5),
+                          style: AppType.meta.copyWith(color: colors.alertText, height: 1.5),
                         ),
                       ),
                     ],
@@ -558,8 +561,8 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
                   const SizedBox(height: AppSpace.md),
                   OutlinedButton.icon(
                     style: OutlinedButton.styleFrom(
-                      foregroundColor: colors.alert,
-                      side: BorderSide(color: colors.alert.withValues(alpha: 0.45)),
+                      foregroundColor: colors.alertText,
+                      side: BorderSide(color: colors.alertText.withValues(alpha: 0.4)),
                       backgroundColor: colors.surface,
                       minimumSize: const Size.fromHeight(44),
                     ),
@@ -681,7 +684,7 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
                       TextButton(
                         onPressed: enabled ? () => unawaited(_selectChannelsMode()) : null,
                         style: TextButton.styleFrom(
-                          minimumSize: const Size(44, 30),
+                          minimumSize: const Size(44, 44),
                           padding: const EdgeInsets.symmetric(horizontal: AppSpace.sm),
                           tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                         ),
@@ -701,7 +704,7 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
                         TextButton(
                           onPressed: enabled ? () => unawaited(_resetChannelFilters()) : null,
                           style: TextButton.styleFrom(
-                            minimumSize: const Size(44, 28),
+                            minimumSize: const Size(44, 44),
                             padding: const EdgeInsets.symmetric(horizontal: AppSpace.sm),
                             tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                           ),
@@ -741,7 +744,7 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
                 TextButton(
                   onPressed: enabled ? () => unawaited(_selectAllChannelCategories(channel.key)) : null,
                   style: TextButton.styleFrom(
-                    minimumSize: const Size(44, 28),
+                    minimumSize: const Size(44, 44),
                     padding: const EdgeInsets.symmetric(horizontal: AppSpace.sm),
                     tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   ),
@@ -784,7 +787,7 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
               TextButton(
                 onPressed: () => setState(() => _advancedOpen = !_advancedOpen),
                 style: TextButton.styleFrom(
-                  minimumSize: const Size(44, 28),
+                  minimumSize: const Size(44, 44),
                   padding: const EdgeInsets.symmetric(horizontal: AppSpace.sm),
                   tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                 ),
@@ -854,37 +857,42 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
     return _section(
       colors,
       title: '分类',
-      trailing: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text(countLabel, style: AppType.micro.copyWith(color: colors.ink400, fontFeatures: AppType.tabular)),
-          const SizedBox(width: AppSpace.xs),
-          TextButton(
-            onPressed: enabled ? () => unawaited(_selectAllCategories(true)) : null,
-            style: TextButton.styleFrom(
-              minimumSize: const Size(44, 28),
-              padding: const EdgeInsets.symmetric(horizontal: AppSpace.sm),
-              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            ),
-            child: const Text('全选'),
-          ),
-          TextButton(
-            onPressed: enabled ? () => unawaited(_selectAllCategories(false)) : null,
-            style: TextButton.styleFrom(
-              minimumSize: const Size(56, 28),
-              padding: const EdgeInsets.symmetric(horizontal: AppSpace.sm),
-              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            ),
-            child: const Text('清空选择'),
-          ),
-        ],
-      ),
+      trailing: Text(countLabel, style: AppType.micro.copyWith(color: colors.ink400, fontFeatures: AppType.tabular)),
       caption: '未单独勾选分类表示不限分类；想精确限定请用上方「接收频道」按首页频道挑选。',
-      child: categories.isEmpty
-          ? Text('词表还没加载出来，稍后重试。', style: AppType.meta.copyWith(color: colors.ink400))
-          : Wrap(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: [
+              TextButton(
+                onPressed: enabled ? () => unawaited(_selectAllCategories(true)) : null,
+                style: TextButton.styleFrom(
+                  minimumSize: const Size(44, 44),
+                  padding: const EdgeInsets.symmetric(horizontal: AppSpace.sm),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                child: const Text('全选'),
+              ),
+              const SizedBox(width: AppSpace.xs),
+              TextButton(
+                onPressed: enabled ? () => unawaited(_selectAllCategories(false)) : null,
+                style: TextButton.styleFrom(
+                  minimumSize: const Size(56, 44),
+                  padding: const EdgeInsets.symmetric(horizontal: AppSpace.sm),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                child: const Text('清空选择'),
+              ),
+            ],
+          ),
+          const SizedBox(height: AppSpace.xs),
+          if (categories.isEmpty)
+            Text('词表还没加载出来，稍后重试。', style: AppType.meta.copyWith(color: colors.ink400))
+          else
+            Wrap(
               spacing: AppSpace.sm,
-              runSpacing: AppSpace.sm,
+              runSpacing: AppSpace.xs,
               children: [
                 for (final item in categories)
                   _chip(
@@ -895,6 +903,8 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
                   ),
               ],
             ),
+        ],
+      ),
     );
   }
 
@@ -910,14 +920,16 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Slider(
-            value: _instantScore.toDouble().clamp(0, 100),
-            min: 0,
-            max: 100,
-            divisions: 20,
-            label: '$_instantScore',
-            onChanged: enabled ? (value) => setState(() => _instantScore = value.round()) : null,
-            onChangeEnd: enabled ? (value) => unawaited(_commitScore(value)) : null,
+          Semantics(
+            label: '最低推送分数',
+            child: Slider(
+              value: _instantScore.toDouble().clamp(0, 100),
+              min: 0,
+              max: 100,
+              label: '$_instantScore',
+              onChanged: enabled ? (value) => setState(() => _instantScore = value.round()) : null,
+              onChangeEnd: enabled ? (value) => unawaited(_commitScore(value)) : null,
+            ),
           ),
           Row(
             children: [
@@ -1050,33 +1062,12 @@ class _PushSettingsPageState extends State<PushSettingsPage> {
     );
   }
 
-  /// 多选项 chip：选中态用 accentSoft 底，未选中用 surfaceSubtle；不画阴影、不加勾选图标，
-  /// 靠底色与描边区分（和列表/筛选面板同一套语言）。
-  Widget _chip(AppColors colors, {required String label, required bool selected, ValueChanged<bool>? onSelected}) {
-    return FilterChip(
-      label: Text(
-        label,
-        style: AppType.meta.copyWith(
-          color: onSelected == null
-              ? colors.ink300
-              : selected
-                  ? colors.accent
-                  : colors.ink600,
-          fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-        ),
-      ),
+  /// 多选项 chip：统一走 [AppChoiceChip]（选中靛青字+浅靛底+1px 靛边，未选白底灰边，外层热区 ≥44dp）。
+  Widget _chip(AppColors _, {required String label, required bool selected, ValueChanged<bool>? onSelected}) {
+    return AppChoiceChip(
+      label: label,
       selected: selected,
       onSelected: onSelected,
-      showCheckmark: false,
-      backgroundColor: colors.surfaceSubtle,
-      selectedColor: colors.accentSoft,
-      disabledColor: colors.surfaceSubtle,
-      side: BorderSide(color: selected ? colors.accent : colors.line),
-      shape: const RoundedRectangleBorder(borderRadius: AppRadius.smAll),
-      visualDensity: VisualDensity.compact,
-      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-      padding: const EdgeInsets.symmetric(horizontal: AppSpace.sm, vertical: 2),
-      labelPadding: const EdgeInsets.symmetric(horizontal: 2),
     );
   }
 

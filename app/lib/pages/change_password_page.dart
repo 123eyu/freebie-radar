@@ -74,60 +74,45 @@ class _ChangePasswordPageState extends State<ChangePasswordPage> {
   Widget build(BuildContext context) {
     final colors = AppColors.of(context);
     return Scaffold(
-      backgroundColor: colors.canvas,
+      backgroundColor: colors.surface,
       appBar: AppBar(title: const Text('修改密码')),
       body: ListView(
-        padding: const EdgeInsets.fromLTRB(AppSpace.lg, AppSpace.md, AppSpace.lg, AppSpace.xxl),
+        padding: const EdgeInsets.fromLTRB(AppSpace.lg, AppSpace.lg, AppSpace.lg, AppSpace.xxl),
         children: [
-          Container(
-            padding: const EdgeInsets.all(AppSpace.lg),
-            decoration: BoxDecoration(
-              color: colors.surface,
-              borderRadius: AppRadius.lgAll,
-              border: Border.all(color: colors.line),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text(
-                  '第三方登录账号首次设置密码可留空「当前密码」；保存后其他设备会话将自动下线。',
-                  style: AppType.meta.copyWith(color: colors.ink500),
-                ),
-                const SizedBox(height: AppSpace.lg),
-                PasswordField(
-                  controller: _currentController,
-                  labelText: '当前密码（首次设置可留空）',
-                  autofillHint: AutofillHints.password,
-                  textInputAction: TextInputAction.next,
-                  border: const UnderlineInputBorder(),
-                ),
-                const SizedBox(height: AppSpace.md),
-                PasswordField(
-                  controller: _newController,
-                  labelText: '新密码',
-                  autofillHint: AutofillHints.newPassword,
-                  textInputAction: TextInputAction.next,
-                  border: const UnderlineInputBorder(),
-                ),
-                const SizedBox(height: AppSpace.md),
-                PasswordField(
-                  controller: _confirmController,
-                  labelText: '确认新密码',
-                  autofillHint: AutofillHints.newPassword,
-                  border: const UnderlineInputBorder(),
-                  onSubmitted: (_) => unawaited(_submit()),
-                ),
-                if (_error != null) ...[
-                  const SizedBox(height: AppSpace.md),
-                  Text(_error!, style: AppType.meta.copyWith(color: colors.alert)),
-                ],
-                const SizedBox(height: AppSpace.xl),
-                FilledButton(
-                  onPressed: _busy ? null : () => unawaited(_submit()),
-                  child: Text(_busy ? '保存中…' : '保存新密码'),
-                ),
-              ],
-            ),
+          Text(
+            '第三方登录账号首次设置密码可留空「当前密码」；保存后其他设备会话将自动下线。',
+            style: AppType.body.copyWith(color: colors.ink500),
+          ),
+          const SizedBox(height: AppSpace.xl),
+          PasswordField(
+            controller: _currentController,
+            labelText: '当前密码（首次设置可留空）',
+            autofillHint: AutofillHints.password,
+            textInputAction: TextInputAction.next,
+          ),
+          const SizedBox(height: AppSpace.lg),
+          PasswordField(
+            controller: _newController,
+            labelText: '新密码',
+            autofillHint: AutofillHints.newPassword,
+            textInputAction: TextInputAction.next,
+          ),
+          const SizedBox(height: AppSpace.lg),
+          PasswordField(
+            controller: _confirmController,
+            labelText: '确认新密码',
+            autofillHint: AutofillHints.newPassword,
+            onSubmitted: (_) => unawaited(_submit()),
+          ),
+          if (_error != null) ...[
+            const SizedBox(height: AppSpace.md),
+            Text(_error!, style: AppType.meta.copyWith(color: colors.alertText)),
+          ],
+          const SizedBox(height: AppSpace.xl),
+          FilledButton(
+            style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(48)),
+            onPressed: _busy ? null : () => unawaited(_submit()),
+            child: Text(_busy ? '保存中…' : '保存新密码'),
           ),
         ],
       ),

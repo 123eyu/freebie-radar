@@ -4,7 +4,7 @@ import '../app_state.dart';
 import '../feed_query.dart';
 import '../design/tokens.dart';
 import '../models.dart';
-
+import '../widgets/app_choice_chip.dart';
 /// 筛选面板：时间窗、排序、分类、来源。
 ///
 /// 只改「显式筛选」，频道默认口径仍然由服务端按 preset 决定——
@@ -92,7 +92,7 @@ class _FilterSheetState extends State<FilterSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
+    final colors = AppColors.of(context);
     final state = AppScope.of(context);
     return Padding(
       padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
@@ -106,7 +106,7 @@ class _FilterSheetState extends State<FilterSheet> {
               padding: const EdgeInsets.fromLTRB(20, 0, 12, 4),
               child: Row(
                 children: [
-                  Text('筛选', style: theme.textTheme.titleMedium),
+                  Text('筛选', style: AppType.rowLabel.copyWith(color: colors.ink950, fontWeight: FontWeight.w600)),
                   const Spacer(),
                   TextButton(onPressed: _reset, child: const Text('重置')),
                 ],
@@ -117,42 +117,42 @@ class _FilterSheetState extends State<FilterSheet> {
                 shrinkWrap: true,
                 padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
                 children: [
-                  _sectionTitle(theme, '时间窗'),
+                  _sectionTitle('时间窗'),
                   Wrap(
-                    spacing: 8,
-                    runSpacing: 4,
+                    spacing: AppSpace.sm,
+                    runSpacing: AppSpace.xs,
                     children: [
                       for (final range in FeedRange.values)
-                        ChoiceChip(
-                          label: Text(range.label),
+                        AppChoiceChip(
+                          label: range.label,
                           selected: _range == range,
                           onSelected: (_) => setState(() => _range = range),
                         ),
                     ],
                   ),
-                  const SizedBox(height: 16),
-                  _sectionTitle(theme, '排序'),
+                  const SizedBox(height: AppSpace.lg),
+                  _sectionTitle('排序'),
                   Wrap(
-                    spacing: 8,
-                    runSpacing: 4,
+                    spacing: AppSpace.sm,
+                    runSpacing: AppSpace.xs,
                     children: [
                       for (final sort in FeedSort.values)
-                        ChoiceChip(
-                          label: Text(sort.label),
+                        AppChoiceChip(
+                          label: sort.label,
                           selected: _sort == sort,
                           onSelected: (_) => setState(() => _sort = sort),
                         ),
                     ],
                   ),
-                  const SizedBox(height: 16),
-                  _sectionTitle(theme, '分类'),
+                  const SizedBox(height: AppSpace.lg),
+                  _sectionTitle('分类'),
                   Wrap(
-                    spacing: 8,
-                    runSpacing: 4,
+                    spacing: AppSpace.sm,
+                    runSpacing: AppSpace.xs,
                     children: [
                       for (final category in widget.taxonomy.categories)
-                        FilterChip(
-                          label: Text(category.label),
+                        AppChoiceChip(
+                          label: category.label,
                           selected: _categories.contains(category.key),
                           onSelected: (selected) => setState(() {
                             if (selected) {
@@ -164,18 +164,15 @@ class _FilterSheetState extends State<FilterSheet> {
                         ),
                     ],
                   ),
-                  const SizedBox(height: 16),
-                  _sectionTitle(theme, '来源'),
-                  _sourceField(theme, state.sources),
+                  const SizedBox(height: AppSpace.lg),
+                  _sectionTitle('来源'),
+                  _sourceField(colors, state.sources),
                   if (state.sourcesError != null)
                     Padding(
-                      padding: const EdgeInsets.only(top: 8),
+                      padding: const EdgeInsets.only(top: AppSpace.sm),
                       child: Text(
                         state.sourcesError!,
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          fontFamily: 'monospace',
-                          color: theme.colorScheme.error,
-                        ),
+                        style: AppType.meta.copyWith(color: colors.alertText),
                       ),
                     ),
                   const SizedBox(height: 8),
@@ -198,15 +195,15 @@ class _FilterSheetState extends State<FilterSheet> {
     );
   }
 
-  Widget _sourceField(ThemeData theme, List<SourceOption>? sources) {
+  Widget _sourceField(AppColors colors, List<SourceOption>? sources) {
     if (sources == null) {
       return Padding(
         padding: const EdgeInsets.symmetric(vertical: 8),
         child: Row(
           children: [
-            const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)),
+            SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: colors.accent)),
             const SizedBox(width: 12),
-            Text('正在读取来源列表…', style: theme.textTheme.bodySmall),
+            Text('正在读取来源列表…', style: AppType.meta.copyWith(color: colors.ink500)),
           ],
         ),
       );
@@ -215,7 +212,7 @@ class _FilterSheetState extends State<FilterSheet> {
     return DropdownButtonFormField<String?>(
       initialValue: known ? _source : null,
       isExpanded: true,
-      decoration: const InputDecoration(labelText: '来源', isDense: true),
+      decoration: const InputDecoration(isDense: true),
       items: [
         const DropdownMenuItem<String?>(value: null, child: Text('全部来源')),
         for (final source in sources)
@@ -228,10 +225,11 @@ class _FilterSheetState extends State<FilterSheet> {
     );
   }
 
-  Widget _sectionTitle(ThemeData theme, String text) {
+  Widget _sectionTitle(String text) {
+    final colors = AppColors.of(context);
     return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: Text(text, style: theme.textTheme.labelLarge?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
+      padding: const EdgeInsets.only(bottom: AppSpace.xs),
+      child: Text(text, style: AppType.metaStrong.copyWith(color: colors.ink500)),
     );
   }
 }

@@ -6,6 +6,7 @@ import '../design/tokens.dart';
 import '../feedback.dart';
 import '../update_check.dart';
 import '../widgets/press_scale.dart';
+import '../widgets/tab_header.dart';
 import '../widgets/error_view.dart';
 import '../widgets/segmented_switch.dart';
 import 'login_page.dart';
@@ -173,181 +174,185 @@ class _ProfilePageState extends State<ProfilePage> {
     final loggedIn = state.isLoggedIn;
 
     return Scaffold(
-      backgroundColor: colors.canvas,
-      appBar: AppBar(title: const Text('我的')),
-      body: ListView(
-        padding: const EdgeInsets.fromLTRB(AppSpace.lg, AppSpace.md, AppSpace.lg, AppSpace.xxl),
+      backgroundColor: colors.surface,
+      appBar: widget.embedded ? null : AppBar(title: const Text('我的')),
+      body: Column(
         children: [
-          _account(colors, state),
-          if (loggedIn) ...[
-            const SizedBox(height: AppSpace.xl),
-            _group(
-              colors,
-              '阅读',
-              [
-                _row(
-                  colors,
-                  icon: Icons.star_border,
-                  title: '我的收藏',
-                  onTap: () {
-                    if (widget.embedded && widget.onOpenPreset != null) {
-                      widget.onOpenPreset!('starred');
-                    } else {
-                      Navigator.of(context).pop(ProfileAction.starred);
-                    }
-                  },
-                ),
-                _row(
-                  colors,
-                  icon: Icons.visibility_off_outlined,
-                  title: '已关闭',
-                  onTap: () {
-                    if (widget.embedded && widget.onOpenPreset != null) {
-                      widget.onOpenPreset!('hidden');
-                    } else {
-                      Navigator.of(context).pop(ProfileAction.hidden);
-                    }
-                  },
-                ),
-              ],
-            ),
-            const SizedBox(height: AppSpace.xl),
-            _group(
-              colors,
-              '个性化与接入',
-              [
-                _row(
-                  colors,
-                  icon: Icons.bookmark_border,
-                  title: '关注词',
-                  subtitle: '管理优先提醒的关键词',
-                  onTap: () => Navigator.of(context).push<void>(
-                    MaterialPageRoute<void>(builder: (_) => const SubscriptionsPage()),
-                  ),
-                ),
-                _row(
-                  colors,
-                  icon: Icons.block_outlined,
-                  title: '屏蔽词',
-                  subtitle: '过滤不想看到的关键词',
-                  onTap: () => Navigator.of(context).push<void>(
-                    MaterialPageRoute<void>(builder: (_) => const BlockRulesPage()),
-                  ),
-                ),
-                _row(
-                  colors,
-                  icon: Icons.smart_toy_outlined,
-                  title: 'Bot Token / Muse',
-                  subtitle: '生成凭证与一键复制接入提示词',
-                  onTap: () => Navigator.of(context).push<void>(
-                    MaterialPageRoute<void>(builder: (_) => const BotTokensPage()),
-                  ),
-                ),
-                _row(
-                  colors,
-                  icon: Icons.password_outlined,
-                  title: '修改密码',
-                  subtitle: '设置或更新登录密码',
-                  onTap: () => Navigator.of(context).push<void>(
-                    MaterialPageRoute<void>(builder: (_) => const ChangePasswordPage()),
-                  ),
-                ),
-              ],
-            ),
-          ],
-          const SizedBox(height: AppSpace.xl),
-          _group(
-            colors,
-            '提醒',
-            [_reminderRow(colors, state)],
-          ),
-          const SizedBox(height: AppSpace.xl),
-          _group(
-            colors,
-            '外观',
-            [_themeRow(colors, state)],
-          ),
-          const SizedBox(height: AppSpace.xl),
-          _group(
-            colors,
-            '站点',
-            [
-              _row(
-                colors,
-                icon: Icons.dns_outlined,
-                title: '接口地址',
-                subtitle: _hostOf(state.baseUrl),
-                onTap: _openBaseUrl,
-              ),
-            ],
-          ),
-          const SizedBox(height: AppSpace.xl),
-          _group(
-            colors,
-            '关于',
-            [
-              _row(
-                colors,
-                icon: Icons.tag,
-                title: '版本',
-                trailing: Text(
-                  ProfilePage.version,
-                  style: AppType.micro.copyWith(color: colors.ink400, fontFeatures: AppType.tabular),
-                ),
-              ),
-
-              _row(
-                colors,
-                icon: Icons.system_update,
-                title: '检查更新',
-                subtitle: '查看 GitHub 是否有新版本',
-                onTap: _checking ? null : _checkUpdate,
-                trailing: _checking
-                    ? CircularProgressIndicator(
-                        strokeWidth: 2, color: colors.ink400,
-                      )
-                    : null,
-              ),
-              _row(colors, icon: Icons.code, title: '项目主页', onTap: _openHomepage),
-              _row(
-                colors,
-                icon: Icons.description_outlined,
-                title: '开源许可',
-                onTap: () => showLicensePage(
-                  context: context,
-                  applicationName: '资源雷达',
-                  applicationVersion: ProfilePage.version,
-                ),
-              ),
-            ],
-          ),
-          if (loggedIn) ...[
-            const SizedBox(height: AppSpace.xl),
-            Container(
-              clipBehavior: Clip.antiAlias,
-              decoration: BoxDecoration(
-                color: colors.surface,
-                borderRadius: AppRadius.lgAll,
-                border: Border.all(color: colors.line),
-              ),
-              child: PressScale(
-                child: InkWell(
-                  onTap: _busy ? null : _logout,
-                  child: SizedBox(
-                    height: 48,
-                    child: Center(
-                      child: Text(
-                        '退出登录',
-                        style: AppType.bodyStrong.copyWith(color: colors.alert),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ],
+          if (widget.embedded) const AppTabHeader(title: '我的'),
+          Expanded(child: _bodyList(colors, state, loggedIn)),
         ],
       ),
+    );
+  }
+
+  Widget _bodyList(AppColors colors, AppState state, bool loggedIn) {
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(AppSpace.lg, AppSpace.sm, AppSpace.lg, AppSpace.xxl),
+      children: [
+        _account(colors, state),
+        if (loggedIn) ...[
+          const SizedBox(height: AppSpace.lg),
+          _group(
+            colors,
+            '阅读',
+            [
+              _row(
+                colors,
+                icon: Icons.star_outline,
+                title: '我的收藏',
+                onTap: () {
+                  if (widget.embedded && widget.onOpenPreset != null) {
+                    widget.onOpenPreset!('starred');
+                  } else {
+                    Navigator.of(context).pop(ProfileAction.starred);
+                  }
+                },
+              ),
+              _row(
+                colors,
+                icon: Icons.visibility_off_outlined,
+                title: '已关闭',
+                onTap: () {
+                  if (widget.embedded && widget.onOpenPreset != null) {
+                    widget.onOpenPreset!('hidden');
+                  } else {
+                    Navigator.of(context).pop(ProfileAction.hidden);
+                  }
+                },
+              ),
+            ],
+          ),
+          const SizedBox(height: AppSpace.lg),
+          _group(
+            colors,
+            '个性化与接入',
+            [
+              _row(
+                colors,
+                icon: Icons.bookmark_outline,
+                title: '关注词',
+                subtitle: '管理优先提醒的关键词',
+                onTap: () => Navigator.of(context).push<void>(
+                  MaterialPageRoute<void>(builder: (_) => const SubscriptionsPage()),
+                ),
+              ),
+              _row(
+                colors,
+                icon: Icons.block_outlined,
+                title: '屏蔽词',
+                subtitle: '过滤不想看到的关键词',
+                onTap: () => Navigator.of(context).push<void>(
+                  MaterialPageRoute<void>(builder: (_) => const BlockRulesPage()),
+                ),
+              ),
+              _row(
+                colors,
+                icon: Icons.smart_toy_outlined,
+                title: 'Bot Token / Muse',
+                subtitle: '生成凭证与一键复制接入提示词',
+                onTap: () => Navigator.of(context).push<void>(
+                  MaterialPageRoute<void>(builder: (_) => const BotTokensPage()),
+                ),
+              ),
+              _row(
+                colors,
+                icon: Icons.password_outlined,
+                title: '修改密码',
+                subtitle: '设置或更新登录密码',
+                onTap: () => Navigator.of(context).push<void>(
+                  MaterialPageRoute<void>(builder: (_) => const ChangePasswordPage()),
+                ),
+              ),
+            ],
+          ),
+        ],
+        const SizedBox(height: AppSpace.lg),
+        _group(
+          colors,
+          '提醒',
+          [_reminderRow(colors, state)],
+        ),
+        const SizedBox(height: AppSpace.lg),
+        _group(
+          colors,
+          '外观',
+          [_themeRow(colors, state)],
+        ),
+        const SizedBox(height: AppSpace.lg),
+        _group(
+          colors,
+          '站点',
+          [
+            _row(
+              colors,
+              icon: Icons.dns_outlined,
+              title: '接口地址',
+              subtitle: _hostOf(state.baseUrl),
+              onTap: _openBaseUrl,
+            ),
+          ],
+        ),
+        const SizedBox(height: AppSpace.lg),
+        _group(
+          colors,
+          '关于',
+          [
+            _row(
+              colors,
+              icon: Icons.info_outline,
+              title: '版本',
+              trailing: Text(
+                ProfilePage.version,
+                style: AppType.micro.copyWith(color: colors.ink400, fontFeatures: AppType.tabular),
+              ),
+            ),
+            _row(
+              colors,
+              icon: Icons.system_update_outlined,
+              title: '检查更新',
+              subtitle: '查看 GitHub 是否有新版本',
+              onTap: _checking ? null : _checkUpdate,
+              trailing: _checking
+                  ? SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2, color: colors.ink400),
+                    )
+                  : null,
+            ),
+            _row(colors, icon: Icons.open_in_new_outlined, title: '项目主页', onTap: _openHomepage),
+            _row(
+              colors,
+              icon: Icons.description_outlined,
+              title: '开源许可',
+              onTap: () => showLicensePage(
+                context: context,
+                applicationName: '资源雷达',
+                applicationVersion: ProfilePage.version,
+              ),
+            ),
+          ],
+        ),
+        if (loggedIn) ...[
+          const SizedBox(height: AppSpace.lg),
+          Divider(height: 1, thickness: 1, color: colors.line),
+          PressScale(
+            child: InkWell(
+              onTap: _busy ? null : _logout,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 52),
+                child: Center(
+                  child: Text(
+                    '退出登录',
+                    style: AppType.bodyStrong.copyWith(color: colors.alertText),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Divider(height: 1, thickness: 1, color: colors.line),
+        ],
+      ],
     );
   }
 
@@ -356,14 +361,14 @@ class _ProfilePageState extends State<ProfilePage> {
     final user = state.user;
     if (user == null) {
       return Padding(
-        padding: const EdgeInsets.symmetric(vertical: AppSpace.xl),
+        padding: const EdgeInsets.symmetric(vertical: AppSpace.md, horizontal: AppSpace.xs),
         child: Row(
           children: [
             Container(
-              width: 48,
-              height: 48,
+              width: 44,
+              height: 44,
               decoration: BoxDecoration(color: colors.surfaceSubtle, shape: BoxShape.circle),
-              child: Icon(Icons.person_outline, size: 24, color: colors.ink400),
+              child: Icon(Icons.person_outline, size: 22, color: colors.ink500),
             ),
             const SizedBox(width: AppSpace.md),
             Expanded(
@@ -374,12 +379,12 @@ class _ProfilePageState extends State<ProfilePage> {
                   const SizedBox(height: AppSpace.xs),
                   Text(
                     '登录后可跨设备同步收藏与已读',
-                    style: AppType.body.copyWith(color: colors.ink500),
+                    style: AppType.meta.copyWith(color: colors.ink500),
                   ),
                 ],
               ),
             ),
-            const SizedBox(width: AppSpace.md),
+            const SizedBox(width: AppSpace.sm),
             if (state.loginEnabled) FilledButton(onPressed: _busy ? null : _login, child: const Text('登录')),
           ],
         ),
@@ -443,20 +448,22 @@ class _ProfilePageState extends State<ProfilePage> {
           title: '新条目提醒',
           subtitle: subtitle,
           onTap: _openPushSettings,
-          trailing: Switch(
-            value: on,
-            onChanged: (value) => state.setPushAlertsEnabled(value),
+          trailing: Semantics(
+            label: '新条目提醒',
+            child: Switch(
+              value: on,
+              onChanged: (value) => state.setPushAlertsEnabled(value),
+            ),
           ),
         ),
         if (alertState == PushAlertState.permissionDenied)
           Padding(
-            padding: const EdgeInsets.fromLTRB(AppSpace.lg, 0, AppSpace.lg, AppSpace.md),
+            padding: const EdgeInsets.fromLTRB(AppSpace.xs, 0, AppSpace.xs, AppSpace.md),
             child: Container(
               padding: const EdgeInsets.all(AppSpace.md),
               decoration: BoxDecoration(
                 color: colors.alertSoft,
-                borderRadius: AppRadius.mdAll,
-                border: Border.all(color: colors.alert.withValues(alpha: 0.25)),
+                borderRadius: AppRadius.smAll,
               ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -464,12 +471,12 @@ class _ProfilePageState extends State<ProfilePage> {
                   Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Icon(Icons.notifications_off_outlined, size: 18, color: colors.alert),
+                      Icon(Icons.notifications_off_outlined, size: 18, color: colors.alertText),
                       const SizedBox(width: AppSpace.sm),
                       Expanded(
                         child: Text(
                           '系统已禁止通知权限，请在系统设置中允许通知。',
-                          style: AppType.meta.copyWith(color: colors.alert, height: 1.5),
+                          style: AppType.meta.copyWith(color: colors.alertText, height: 1.5),
                         ),
                       ),
                     ],
@@ -477,8 +484,8 @@ class _ProfilePageState extends State<ProfilePage> {
                   const SizedBox(height: AppSpace.md),
                   OutlinedButton.icon(
                     style: OutlinedButton.styleFrom(
-                      foregroundColor: colors.alert,
-                      side: BorderSide(color: colors.alert.withValues(alpha: 0.45)),
+                      foregroundColor: colors.alertText,
+                      side: BorderSide(color: colors.alertText.withValues(alpha: 0.4)),
                       backgroundColor: colors.surface,
                       minimumSize: const Size.fromHeight(44),
                     ),
@@ -497,7 +504,7 @@ class _ProfilePageState extends State<ProfilePage> {
   Widget _themeRow(AppColors colors, AppState state) {
     final current = state.themeMode;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(AppSpace.lg, AppSpace.md, AppSpace.lg, AppSpace.md),
+      padding: const EdgeInsets.fromLTRB(AppSpace.xs, AppSpace.sm, AppSpace.xs, AppSpace.xs),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -526,31 +533,20 @@ class _ProfilePageState extends State<ProfilePage> {
     );
   }
 
-  /// 分组名 + 一张「surface 卡 + 1px 行分隔线」的容器。静态面板零阴影。
+  /// 平铺白画布分组：组标题（12px w600 ink500）+ 白底行 + 1px 细分隔线，不再白卡套灰底。
   Widget _group(AppColors colors, String title, List<Widget> rows) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Padding(
-          padding: const EdgeInsets.only(left: AppSpace.xs, bottom: AppSpace.sm),
-          child: Text(title, style: AppType.micro.copyWith(color: colors.ink400, letterSpacing: 0.4)),
+          padding: const EdgeInsets.only(left: AppSpace.xs, bottom: AppSpace.xs),
+          child: Text(title, style: AppType.metaStrong.copyWith(color: colors.ink500)),
         ),
-        Container(
-          clipBehavior: Clip.antiAlias,
-          decoration: BoxDecoration(
-            color: colors.surface,
-            borderRadius: AppRadius.lgAll,
-            border: Border.all(color: colors.line),
-          ),
-          child: Column(
-            children: [
-              for (var index = 0; index < rows.length; index += 1) ...[
-                if (index > 0) Divider(height: 1, thickness: 1, indent: AppSpace.lg, color: colors.line),
-                rows[index],
-              ],
-            ],
-          ),
-        ),
+        for (var index = 0; index < rows.length; index += 1) ...[
+          if (index > 0) Divider(height: 1, thickness: 1, color: colors.line),
+          rows[index],
+        ],
+        Divider(height: 1, thickness: 1, color: colors.line),
       ],
     );
   }
@@ -572,42 +568,42 @@ class _ProfilePageState extends State<ProfilePage> {
                 hapticSelection();
                 onTap();
               },
-      child: SizedBox(
-        height: 56,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: AppSpace.lg),
-          child: Row(
-            children: [
-              Icon(icon, size: 20, color: colors.ink600),
-              const SizedBox(width: AppSpace.md),
-              Expanded(
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(title, style: AppType.rowLabel.copyWith(color: colors.ink950)),
-                    if (subtitle != null)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 2),
-                        child: Text(
-                          subtitle,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: AppType.meta.copyWith(color: colors.ink400),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 56),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: AppSpace.xs, vertical: AppSpace.sm),
+            child: Row(
+              children: [
+                Icon(icon, size: 20, color: colors.ink600),
+                const SizedBox(width: AppSpace.md),
+                Expanded(
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(title, style: AppType.rowLabel.copyWith(color: colors.ink950)),
+                      if (subtitle != null)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 2),
+                          child: Text(
+                            subtitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: AppType.meta.copyWith(color: colors.ink400),
+                          ),
                         ),
-                      ),
-                  ],
+                    ],
+                  ),
                 ),
-              ),
-              if (trailing != null) ...[const SizedBox(width: AppSpace.sm), trailing],
-              if (showChevron) ...[
-                const SizedBox(width: AppSpace.xs),
-                Icon(Icons.chevron_right, size: 18, color: colors.ink400),
+                if (trailing != null) ...[const SizedBox(width: AppSpace.sm), trailing],
+                if (showChevron) ...[
+                  const SizedBox(width: AppSpace.xs),
+                  Icon(Icons.chevron_right, size: 18, color: colors.ink400),
+                ],
               ],
-            ],
+            ),
           ),
         ),
-      ),
       ),
     );
   }

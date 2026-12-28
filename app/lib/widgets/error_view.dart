@@ -50,7 +50,7 @@ class ErrorView extends StatelessWidget {
           decoration: BoxDecoration(color: colors.surfaceSubtle, borderRadius: AppRadius.mdAll),
           child: SelectableText(
             message,
-            style: AppType.meta.copyWith(fontFamily: 'monospace', color: colors.ink600),
+            style: AppType.meta.copyWith(color: colors.ink600),
           ),
         ),
         const SizedBox(height: AppSpace.xl),

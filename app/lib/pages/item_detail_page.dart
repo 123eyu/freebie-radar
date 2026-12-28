@@ -433,7 +433,7 @@ class _ItemDetailPageState extends State<ItemDetailPage> {
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.all(AppSpace.lg),
-      decoration: BoxDecoration(color: colors.codeSoft, borderRadius: AppRadius.lgAll),
+      decoration: BoxDecoration(color: colors.codeSoft, borderRadius: AppRadius.xsAll),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -480,35 +480,40 @@ class _ItemDetailPageState extends State<ItemDetailPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          InkWell(
-            onTap: () => setState(() => _aiExpanded = !_aiExpanded),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: AppSpace.lg, vertical: AppSpace.md),
-              child: Row(
-                children: [
-                  Text('AI 判定', style: AppType.bodyStrong.copyWith(color: colors.ink950)),
-                  const Spacer(),
-                  Text(
-                    _aiExpanded ? '收起' : '判定理由',
-                    style: AppType.meta.copyWith(color: colors.ink500),
-                  ),
-                  const SizedBox(width: AppSpace.xs),
-                  AnimatedSwitcher(
-                    duration: AppMotion.of(context, AppMotion.standard),
-                    switchInCurve: AppMotion.ease,
-                    switchOutCurve: AppMotion.ease,
-                    transitionBuilder: (child, animation) => RotationTransition(
-                      turns: Tween<double>(begin: 0.5, end: 1).animate(animation),
-                      child: child,
+          Semantics(
+            button: true,
+            expanded: _aiExpanded,
+            label: 'AI 判定详情',
+            child: InkWell(
+              onTap: () => setState(() => _aiExpanded = !_aiExpanded),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: AppSpace.lg, vertical: AppSpace.md),
+                child: Row(
+                  children: [
+                    Text('AI 判定', style: AppType.bodyStrong.copyWith(color: colors.ink950)),
+                    const Spacer(),
+                    Text(
+                      _aiExpanded ? '收起' : '判定理由',
+                      style: AppType.meta.copyWith(color: colors.ink500),
                     ),
-                    child: Icon(
-                      _aiExpanded ? Icons.expand_less : Icons.expand_more,
-                      key: ValueKey<bool>(_aiExpanded),
-                      size: 18,
-                      color: colors.ink400,
+                    const SizedBox(width: AppSpace.xs),
+                    AnimatedSwitcher(
+                      duration: AppMotion.of(context, AppMotion.standard),
+                      switchInCurve: AppMotion.ease,
+                      switchOutCurve: AppMotion.ease,
+                      transitionBuilder: (child, animation) => RotationTransition(
+                        turns: Tween<double>(begin: 0.5, end: 1).animate(animation),
+                        child: child,
+                      ),
+                      child: Icon(
+                        _aiExpanded ? Icons.expand_less : Icons.expand_more,
+                        key: ValueKey<bool>(_aiExpanded),
+                        size: 18,
+                        color: colors.ink400,
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),
@@ -548,7 +553,7 @@ class _ItemDetailPageState extends State<ItemDetailPage> {
           const SizedBox(height: AppSpace.xs),
           SelectableText(
             message,
-            style: AppType.meta.copyWith(fontFamily: 'monospace', color: colors.alert),
+            style: AppType.meta.copyWith(color: colors.alertText),
           ),
           Align(
             alignment: Alignment.centerRight,
@@ -593,7 +598,7 @@ class _ItemDetailPageState extends State<ItemDetailPage> {
               ),
               _actionButton(
                 colors,
-                icon: Icons.share,
+                icon: Icons.share_outlined,
                 label: '分享',
                 onTap: _busy ? null : _share,
               ),

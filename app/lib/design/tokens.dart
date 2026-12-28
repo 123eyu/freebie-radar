@@ -24,6 +24,13 @@ class AppColors {
     required this.lineStrong,
     required this.brand,
     required this.onBrand,
+    required this.buttonPrimary,
+    required this.onButtonPrimary,
+    this.buttonPrimaryBorder,
+    required this.snackbarBg,
+    required this.onSnackbarBg,
+    required this.snackbarAction,
+    required this.alertText,
     required this.accent,
     required this.accentSoft,
     required this.deal,
@@ -68,11 +75,32 @@ class AppColors {
   /// 输入框描边。
   final Color lineStrong;
 
-  /// 主按钮底。
+  /// 品牌色底（兼容旧引用保留；主按钮请用 [buttonPrimary] 配对 [onButtonPrimary]）。
   final Color brand;
 
-  /// 主按钮字色。
+  /// [brand] 上的前景色。
   final Color onBrand;
+
+  /// 主按钮底：浅色炭黑、深色深靛 accent，绝不用近白亮块。
+  final Color buttonPrimary;
+
+  /// [buttonPrimary] 上的前景色（浅深两态均为白字，对比度 >10:1）。
+  final Color onButtonPrimary;
+
+  /// 深色下主按钮的一圈略亮细边，让深靛按钮从深背景浮出来；浅色可空。
+  final Color? buttonPrimaryBorder;
+
+  /// SnackBar 底（浅深都是深色炭面，不用 ink950 以免深色变白块）。
+  final Color snackbarBg;
+
+  /// SnackBar 正文色。
+  final Color onSnackbarBg;
+
+  /// SnackBar Action（撤销等）文字色，与按钮前景解耦。
+  final Color snackbarAction;
+
+  /// 警告正文色（`alert` 在 `alertSoft` 上只有 4.41:1，`alertText` 补到 ≥4.5:1）。
+  final Color alertText;
 
   /// 未读点、链接、激活态图标。
   final Color accent;
@@ -111,6 +139,13 @@ class AppColors {
     lineStrong: Color(0xFFD1D5DE),
     brand: Color(0xFF111318),
     onBrand: Color(0xFFFFFFFF),
+    buttonPrimary: Color(0xFF111318),
+    onButtonPrimary: Color(0xFFFFFFFF),
+    buttonPrimaryBorder: null,
+    snackbarBg: Color(0xFF1B1E26),
+    onSnackbarBg: Color(0xFFF6F7F9),
+    snackbarAction: Color(0xFFC7D2FE),
+    alertText: Color(0xFFB91C1C),
     accent: Color(0xFF312E81),
     accentSoft: Color(0xFFEEF0FF),
     deal: Color(0xFF047857),
@@ -138,6 +173,13 @@ class AppColors {
     lineStrong: Color(0xFF333A46),
     brand: Color(0xFFE7E9EE),
     onBrand: Color(0xFF111318),
+    buttonPrimary: Color(0xFF312E81),
+    onButtonPrimary: Color(0xFFFFFFFF),
+    buttonPrimaryBorder: Color(0xFF4B449E),
+    snackbarBg: Color(0xFF232833),
+    onSnackbarBg: Color(0xFFECEEF2),
+    snackbarAction: Color(0xFFA5B4FC),
+    alertText: Color(0xFFFCA5A5),
     accent: Color(0xFF8B93F8),
     accentSoft: Color(0x248B93F8),
     deal: Color(0xFF34D399),
@@ -166,48 +208,51 @@ abstract final class AppSpace {
   static const double rowY = 10;
 }
 
-/// 圆角只有三档；状态点、头像圈用全圆。
+/// 圆角四档：xs=4（徽标/小码片）、sm=6（chip/内嵌小块）、md=8 与 lg=8（卡片/弹窗/输入框）。
+/// 状态点、头像圈用全圆。
 abstract final class AppRadius {
+  static const double xs = 4;
   static const double sm = 6;
   static const double md = 8;
-  static const double lg = 12;
+  static const double lg = 8;
 
+  static const BorderRadius xsAll = BorderRadius.all(Radius.circular(xs));
   static const BorderRadius smAll = BorderRadius.all(Radius.circular(sm));
   static const BorderRadius mdAll = BorderRadius.all(Radius.circular(md));
   static const BorderRadius lgAll = BorderRadius.all(Radius.circular(lg));
 }
 
-/// 字阶。除这几档外不出现别的字号（详情页条目标题 20 是唯一例外，
-/// 它是「内容标题」不是页面标题，见 [itemTitle]）。
+/// 字阶。允许的字号集合只有 `11 / 12 / 14 / 15(仅长文) / 17 / 20 / 22`，
+/// 组件文字一律从这里取档位，不在页面里散落 `fontSize:` 字面量。
 abstract final class AppType {
   static const List<FontFeature> tabular = [FontFeature.tabularFigures()];
 
-  /// 页面大标题。
+  /// 页面大标题（22px）。
   static const TextStyle pageTitle = TextStyle(fontSize: 22, fontWeight: FontWeight.w600, height: 1.25);
 
-  /// 详情页条目标题。
+  /// 详情页条目标题（20px，内容标题而非页面标题）。
   static const TextStyle itemTitle = TextStyle(fontSize: 20, fontWeight: FontWeight.w600, height: 1.3);
 
-  /// AppBar 标题、账号名、详情页来源名。
+  /// AppBar / 一级 Tab 顶栏标题（17px）。
   static const TextStyle screenTitle = TextStyle(fontSize: 17, fontWeight: FontWeight.w600, height: 1.35);
 
-  /// 列表标题（未读）。
-  static const TextStyle rowTitle = TextStyle(fontSize: 15, fontWeight: FontWeight.w600, height: 1.4);
+  /// 列表标题（未读 14px w500；未读用墨色与状态点区分，不靠满屏粗黑）。
+  static const TextStyle rowTitle = TextStyle(fontSize: 14, fontWeight: FontWeight.w500, height: 1.4);
 
-  /// 列表标题（已读）。
-  static const TextStyle rowTitleRead = TextStyle(fontSize: 15, fontWeight: FontWeight.w400, height: 1.4);
+  /// 列表标题（已读 14px w400）。
+  static const TextStyle rowTitleRead = TextStyle(fontSize: 14, fontWeight: FontWeight.w400, height: 1.4);
 
-  /// 设置项、表单控件里的一级文字。
-  static const TextStyle rowLabel = TextStyle(fontSize: 15, fontWeight: FontWeight.w400, height: 1.4);
+  /// 设置项、表单控件里的一级文字（14px w400）。
+  static const TextStyle rowLabel = TextStyle(fontSize: 14, fontWeight: FontWeight.w400, height: 1.4);
 
-  /// 一般正文、设置项说明。
+  /// 一般正文、按钮、设置项说明（14px）。
   static const TextStyle body = TextStyle(fontSize: 14, fontWeight: FontWeight.w400, height: 1.6);
 
-  /// 需要被当成按钮/强调的一行正文。
+  /// 需要被当成按钮/强调的一行正文（14px w600）。
   static const TextStyle bodyStrong = TextStyle(fontSize: 14, fontWeight: FontWeight.w600, height: 1.5);
 
-  /// 详情页正文长文。
-  static const TextStyle readBody = TextStyle(fontSize: 16, fontWeight: FontWeight.w400, height: 1.7);
+  /// 长文阅读专用档（15px，仅限详情摘要/正文快照等长段落，不作 UI 标签）。
+  static const TextStyle readBody = TextStyle(fontSize: 15, fontWeight: FontWeight.w400, height: 1.7);
 
   /// 来源 · 分类 · 时间这类元信息。
   static const TextStyle meta = TextStyle(fontSize: 12, fontWeight: FontWeight.w400, height: 1.4);

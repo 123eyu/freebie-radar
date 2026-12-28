@@ -8,38 +8,39 @@ import 'design/tokens.dart';
 /// 的派生色），和 `DESIGN.md` 的「纯白画布 + 1px 冷灰细线」不是一回事。这里只让
 /// Material 组件吃到我们给的那几个颜色，剩下的视觉层次由页面自己用细线表达。
 ThemeData buildTheme(Brightness brightness) {
-  final colors = brightness == Brightness.dark ? AppColors.dark : AppColors.light;
+  final dark = brightness == Brightness.dark;
+  final colors = dark ? AppColors.dark : AppColors.light;
 
   final scheme = ColorScheme(
     brightness: brightness,
-    primary: colors.brand,
-    onPrimary: colors.onBrand,
+    primary: colors.accent,
+    onPrimary: dark ? colors.canvas : colors.surface,
     secondary: colors.accent,
-    // accent 在浅色是深靛蓝、深色是亮靛蓝，两种情况都配 onBrand 才读得清。
-    onSecondary: colors.onBrand,
+    // accent 在浅色是深靛蓝、深色是亮靛蓝，前景分别配白与深底保证 ≥4.5:1。
+    onSecondary: dark ? colors.canvas : colors.surface,
     error: colors.alert,
-    onError: colors.onBrand,
+    onError: dark ? colors.canvas : colors.surface,
     surface: colors.surface,
     onSurface: colors.ink950,
   ).copyWith(
     secondaryContainer: colors.accentSoft,
     onSecondaryContainer: colors.accent,
     errorContainer: colors.alertSoft,
-    onErrorContainer: colors.alert,
+    onErrorContainer: colors.alertText,
     surfaceContainerHighest: colors.surfaceSubtle,
     surfaceContainerHigh: colors.surfaceSubtle,
-    surfaceContainer: colors.canvas,
+    surfaceContainer: colors.surface,
     surfaceContainerLow: colors.surface,
     surfaceTint: Colors.transparent,
     onSurfaceVariant: colors.ink500,
     outline: colors.ink400,
     outlineVariant: colors.line,
-    inverseSurface: colors.brand,
-    onInverseSurface: colors.onBrand,
+    inverseSurface: colors.snackbarBg,
+    onInverseSurface: colors.onSnackbarBg,
   );
 
   final textTheme = TextTheme(
-    // 只有 pageTitle / itemTitle 两档大标题，其余全部落在 11–17 之间。
+    // 字阶严格对应 AppType：11 / 12 / 14 / 15(仅 readBody) / 17 / 20 / 22。
     displayLarge: AppType.pageTitle.copyWith(color: colors.ink950),
     displayMedium: AppType.pageTitle.copyWith(color: colors.ink950),
     displaySmall: AppType.pageTitle.copyWith(color: colors.ink950),
@@ -48,8 +49,8 @@ ThemeData buildTheme(Brightness brightness) {
     headlineSmall: AppType.itemTitle.copyWith(color: colors.ink950),
     titleLarge: AppType.screenTitle.copyWith(color: colors.ink950),
     titleMedium: AppType.rowTitle.copyWith(color: colors.ink950),
-    titleSmall: AppType.rowTitle.copyWith(color: colors.ink950),
-    bodyLarge: AppType.rowTitleRead.copyWith(color: colors.ink600),
+    titleSmall: AppType.rowTitleRead.copyWith(color: colors.ink950),
+    bodyLarge: AppType.rowLabel.copyWith(color: colors.ink700),
     bodyMedium: AppType.body.copyWith(color: colors.ink600),
     bodySmall: AppType.meta.copyWith(color: colors.ink400),
     labelLarge: AppType.metaStrong.copyWith(color: colors.ink600),
@@ -74,14 +75,17 @@ ThemeData buildTheme(Brightness brightness) {
     hoverColor: colors.accent.withValues(alpha: 0.04),
     iconTheme: IconThemeData(color: colors.ink500, size: 22),
     dividerTheme: DividerThemeData(color: colors.line, thickness: 1, space: 1),
-    // 卡片：零阴影、不叠 surfaceTint，层次交给 1px line。
+    // 卡片：白底 + 1px line + 8px 圆角，零阴影、不叠 surfaceTint。
     cardTheme: CardThemeData(
-      color: colors.surfaceSubtle,
+      color: colors.surface,
       surfaceTintColor: Colors.transparent,
       shadowColor: Colors.transparent,
       elevation: 0,
       margin: EdgeInsets.zero,
-      shape: const RoundedRectangleBorder(borderRadius: AppRadius.mdAll),
+      shape: RoundedRectangleBorder(
+        borderRadius: AppRadius.lgAll,
+        side: BorderSide(color: colors.line),
+      ),
     ),
     appBarTheme: AppBarTheme(
       backgroundColor: colors.surface,
@@ -92,20 +96,23 @@ ThemeData buildTheme(Brightness brightness) {
       centerTitle: false,
       toolbarHeight: 56,
       titleSpacing: AppSpace.lg,
-      titleTextStyle: textTheme.titleLarge?.copyWith(fontFamily: 'Roboto'),
+      titleTextStyle: textTheme.titleLarge,
       iconTheme: IconThemeData(color: colors.ink700, size: 22),
       actionsIconTheme: IconThemeData(color: colors.ink700, size: 22),
     ),
     filledButtonTheme: FilledButtonThemeData(
       style: FilledButton.styleFrom(
-        backgroundColor: colors.brand,
-        foregroundColor: colors.onBrand,
+        backgroundColor: colors.buttonPrimary,
+        foregroundColor: colors.onButtonPrimary,
         disabledBackgroundColor: colors.lineStrong,
         disabledForegroundColor: colors.ink400,
+        side: colors.buttonPrimaryBorder != null
+            ? BorderSide(color: colors.buttonPrimaryBorder!)
+            : BorderSide.none,
         minimumSize: const Size(0, 44),
         padding: const EdgeInsets.symmetric(horizontal: AppSpace.lg),
         elevation: 0,
-        textStyle: AppType.bodyStrong.copyWith(fontFamily: 'Roboto', color: colors.onBrand),
+        textStyle: AppType.bodyStrong,
         shape: const RoundedRectangleBorder(borderRadius: AppRadius.mdAll),
       ),
     ),
@@ -114,17 +121,17 @@ ThemeData buildTheme(Brightness brightness) {
         foregroundColor: colors.ink700,
         minimumSize: const Size(0, 44),
         padding: const EdgeInsets.symmetric(horizontal: AppSpace.md),
-        textStyle: AppType.body.copyWith(fontFamily: 'Roboto'),
+        textStyle: AppType.body,
         shape: const RoundedRectangleBorder(borderRadius: AppRadius.smAll),
       ),
     ),
     outlinedButtonTheme: OutlinedButtonThemeData(
       style: OutlinedButton.styleFrom(
         foregroundColor: colors.ink950,
-        side: BorderSide(color: colors.lineStrong),
+        side: BorderSide(color: colors.line),
         minimumSize: const Size(0, 44),
         padding: const EdgeInsets.symmetric(horizontal: AppSpace.lg),
-        textStyle: AppType.body.copyWith(fontFamily: 'Roboto'),
+        textStyle: AppType.body,
         shape: const RoundedRectangleBorder(borderRadius: AppRadius.mdAll),
       ),
     ),
@@ -138,9 +145,10 @@ ThemeData buildTheme(Brightness brightness) {
       filled: false,
       isDense: true,
       contentPadding: const EdgeInsets.symmetric(horizontal: AppSpace.md, vertical: AppSpace.md),
-      hintStyle: AppType.body.copyWith(fontFamily: 'Roboto', color: colors.ink400),
-      labelStyle: AppType.meta.copyWith(fontFamily: 'Roboto', color: colors.ink500),
-      errorStyle: AppType.meta.copyWith(fontFamily: 'Roboto', color: colors.alert),
+      hintStyle: AppType.body.copyWith(color: colors.ink400),
+      labelStyle: AppType.body.copyWith(color: colors.ink500),
+      floatingLabelStyle: AppType.meta.copyWith(color: colors.accent),
+      errorStyle: AppType.meta.copyWith(color: colors.alertText),
       border: OutlineInputBorder(
         borderRadius: AppRadius.mdAll,
         borderSide: BorderSide(color: colors.lineStrong),
@@ -158,15 +166,18 @@ ThemeData buildTheme(Brightness brightness) {
         borderSide: BorderSide(color: colors.alert),
       ),
     ),
+    // Chip 兜底主题。注意 material_ui 1.13.0 里 FilterChip 直接构造 RawChip，
+    // RawChip 只读 labelStyle、从不读 secondaryLabelStyle；因此统一入口走
+    // AppChoiceChip（内部用 ChoiceChip 并显式传按 selected 解析好的 labelStyle）。
     chipTheme: ChipThemeData(
-      backgroundColor: colors.surfaceSubtle,
+      backgroundColor: colors.surface,
       selectedColor: colors.accentSoft,
       disabledColor: colors.surfaceSubtle,
-      side: BorderSide.none,
+      side: BorderSide(color: colors.line),
       shape: const RoundedRectangleBorder(borderRadius: AppRadius.smAll),
-      labelStyle: AppType.meta.copyWith(fontFamily: 'Roboto', color: colors.ink600),
-      secondaryLabelStyle: AppType.metaStrong.copyWith(fontFamily: 'Roboto', color: colors.accent),
-      padding: const EdgeInsets.symmetric(horizontal: AppSpace.sm, vertical: AppSpace.xs),
+      labelStyle: AppType.meta.copyWith(color: colors.ink600, fontWeight: FontWeight.w500),
+      secondaryLabelStyle: AppType.metaStrong.copyWith(color: colors.accent),
+      padding: const EdgeInsets.symmetric(horizontal: AppSpace.sm + 2, vertical: AppSpace.xs + 2),
       elevation: 0,
       pressElevation: 0,
       showCheckmark: false,
@@ -174,24 +185,34 @@ ThemeData buildTheme(Brightness brightness) {
     listTileTheme: ListTileThemeData(
       contentPadding: const EdgeInsets.symmetric(horizontal: AppSpace.lg),
       iconColor: colors.ink600,
-      titleTextStyle: AppType.rowLabel.copyWith(fontFamily: 'Roboto', color: colors.ink950),
-      subtitleTextStyle: AppType.meta.copyWith(fontFamily: 'Roboto', color: colors.ink500),
+      titleTextStyle: AppType.rowLabel.copyWith(color: colors.ink950),
+      subtitleTextStyle: AppType.meta.copyWith(color: colors.ink500),
     ),
     switchTheme: SwitchThemeData(
       thumbColor: WidgetStateProperty.resolveWith(
-        (states) => states.contains(WidgetState.selected) ? colors.onBrand : colors.ink400,
+        (states) => states.contains(WidgetState.selected)
+            ? (dark ? const Color(0xFF12151B) : const Color(0xFFFFFFFF))
+            : colors.ink500,
       ),
       trackColor: WidgetStateProperty.resolveWith(
-        (states) => states.contains(WidgetState.selected) ? colors.brand : colors.surfaceSubtle,
+        (states) => states.contains(WidgetState.selected) ? colors.accent : colors.surfaceSubtle,
       ),
       trackOutlineColor: WidgetStateProperty.resolveWith(
-        (states) => states.contains(WidgetState.selected) ? colors.brand : colors.lineStrong,
+        (states) => states.contains(WidgetState.selected) ? colors.accent : colors.lineStrong,
       ),
     ),
+    sliderTheme: SliderThemeData(
+      trackHeight: 3,
+      activeTrackColor: colors.accent,
+      inactiveTrackColor: colors.line,
+      thumbColor: colors.accent,
+      thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 8),
+      overlayColor: colors.accent.withValues(alpha: 0.12),
+    ),
     snackBarTheme: SnackBarThemeData(
-      backgroundColor: colors.ink950,
-      contentTextStyle: AppType.meta.copyWith(color: colors.onBrand),
-      actionTextColor: colors.onBrand,
+      backgroundColor: colors.snackbarBg,
+      contentTextStyle: AppType.body.copyWith(color: colors.onSnackbarBg),
+      actionTextColor: colors.snackbarAction,
       behavior: SnackBarBehavior.floating,
       elevation: 0,
       shape: const RoundedRectangleBorder(borderRadius: AppRadius.mdAll),
@@ -201,7 +222,7 @@ ThemeData buildTheme(Brightness brightness) {
       surfaceTintColor: Colors.transparent,
       elevation: 0,
       shape: const RoundedRectangleBorder(borderRadius: AppRadius.lgAll),
-      titleTextStyle: textTheme.titleLarge?.copyWith(fontFamily: 'Roboto'),
+      titleTextStyle: textTheme.titleLarge,
       contentTextStyle: AppType.body.copyWith(color: colors.ink600),
     ),
     bottomSheetTheme: BottomSheetThemeData(
@@ -221,8 +242,8 @@ ThemeData buildTheme(Brightness brightness) {
       circularTrackColor: Colors.transparent,
     ),
     tooltipTheme: TooltipThemeData(
-      decoration: BoxDecoration(color: colors.brand, borderRadius: AppRadius.smAll),
-      textStyle: AppType.micro.copyWith(color: colors.onBrand),
+      decoration: BoxDecoration(color: const Color(0xFF1B1E26), borderRadius: AppRadius.xsAll),
+      textStyle: AppType.micro.copyWith(color: const Color(0xFFF6F7F9)),
       waitDuration: const Duration(milliseconds: 500),
     ),
     textSelectionTheme: TextSelectionThemeData(
@@ -243,7 +264,6 @@ ThemeData buildTheme(Brightness brightness) {
     ),
   );
 }
-
 
 /// iOS 式页面转场：新页从右侧 8% 滑入并轻微淡入（0.85 → 1），返回对称；
 /// 被压在下面的旧页同时左移 4%，不改透明度（避免露底）。

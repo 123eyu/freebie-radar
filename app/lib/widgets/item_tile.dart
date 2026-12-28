@@ -279,7 +279,7 @@ class ItemTile extends StatelessWidget {
     // 文字锁单行：字号放大时让徽标变宽，绝不折行把列表行顶高。
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-      decoration: BoxDecoration(color: spec.background, borderRadius: AppRadius.smAll),
+      decoration: BoxDecoration(color: spec.background, borderRadius: AppRadius.xsAll),
       child: Text(
         spec.label,
         maxLines: 1,
