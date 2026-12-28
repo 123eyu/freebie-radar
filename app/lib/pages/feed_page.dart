@@ -53,6 +53,7 @@ class _FeedPageState extends State<FeedPage> with AutomaticKeepAliveClientMixin 
   bool _initialLoadDone = false;
   bool _lastLoggedIn = false;
   StreamSubscription<PushItem>? _pushNewSub;
+  StreamSubscription<String>? _catchUpSummarySub;
   /// 推送新增 / 撤销恢复的条目 id：这些行用淡入上移入场，其余行不参与动画。
   final Set<int> _freshIds = <int>{};
 
@@ -65,6 +66,11 @@ class _FeedPageState extends State<FeedPage> with AutomaticKeepAliveClientMixin 
     widget.presetRequest?.addListener(_onPresetRequest);
     _pushStateSub = _state.pushItemStateChanges.listen(_onPushItemStateChanged);
     _pushNewSub = _state.pushNewItems.listen(_onPushNewItem);
+    _catchUpSummarySub = _state.catchUpSummaries.listen((text) {
+      if (!mounted) return;
+      setState(() {});
+      unawaited(_controller.refresh());
+    });
     _controller = FeedController(
       api: _state.api,
       initialQuery: FeedQuery(preset: _initialPreset(), limit: 20),
@@ -104,6 +110,7 @@ class _FeedPageState extends State<FeedPage> with AutomaticKeepAliveClientMixin 
     _controller.removeListener(_onControllerChanged);
     _pushStateSub?.cancel();
     _pushNewSub?.cancel();
+    _catchUpSummarySub?.cancel();
     _debounce?.cancel();
     _scrollController.dispose();
     _channelScrollController.dispose();
@@ -358,6 +365,7 @@ class _FeedPageState extends State<FeedPage> with AutomaticKeepAliveClientMixin 
               _channelBar(colors, channels),
               _searchRow(colors),
               Divider(height: 1, thickness: 1, color: colors.line),
+              if (_state.catchUpBanner != null) _catchUpSummaryBar(colors, _state.catchUpBanner!),
               Expanded(child: _buildList(colors)),
             ],
           ),
@@ -517,6 +525,28 @@ class _FeedPageState extends State<FeedPage> with AutomaticKeepAliveClientMixin 
       ),
     );
   }
+  Widget _catchUpSummaryBar(AppColors colors, String text) {
+    return Material(
+      color: colors.surfaceSubtle,
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.only(left: AppSpace.lg),
+          child: Row(
+            children: [
+              Expanded(child: Text(text, style: AppType.meta.copyWith(color: colors.ink700))),
+              IconButton(
+                tooltip: '关闭提示',
+                icon: const Icon(Icons.close, size: 18),
+                onPressed: () => setState(_state.dismissCatchUpBanner),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
 
   Widget _searchField(AppColors colors) {
     return Container(

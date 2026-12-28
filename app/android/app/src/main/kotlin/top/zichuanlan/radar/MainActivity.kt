@@ -109,6 +109,35 @@ class MainActivity : FlutterActivity() {
                     PushActionReceiver.pendingActions(this@MainActivity).clear()
                     result.success(null)
                 }
+                "peekPendingNotificationAction" -> {
+                    val pending = PushActionReceiver.pendingActions(this@MainActivity).peek()
+                    result.success(
+                        pending?.let { mapOf("id" to it.itemId, "action" to it.action, "failures" to it.failures) },
+                    )
+                }
+                "snapshotPendingNotificationActions" -> {
+                    val list = PushActionReceiver.pendingActions(this@MainActivity).snapshot().map {
+                        mapOf("id" to it.itemId, "action" to it.action, "failures" to it.failures)
+                    }
+                    result.success(list)
+                }
+                "enqueuePendingNotificationAction" -> {
+                    val id = call.argument<Int>("id") ?: 0
+                    val action = call.argument<String>("action") ?: ""
+                    PushActionReceiver.pendingActions(this@MainActivity).add(id, action)
+                    result.success(null)
+                }
+                "ackPendingNotificationAction" -> {
+                    val id = call.argument<Int>("id") ?: 0
+                    val action = call.argument<String>("action") ?: ""
+                    result.success(PushActionReceiver.pendingActions(this@MainActivity).ack(id, action))
+                }
+                "failPendingNotificationAction" -> {
+                    val id = call.argument<Int>("id") ?: 0
+                    val action = call.argument<String>("action") ?: ""
+                    // 返回 true 表示仍保留待重试，false 表示已达失败上限被丢弃（或已不在队列）
+                    result.success(PushActionReceiver.pendingActions(this@MainActivity).recordFailure(id, action))
+                }
                 // 常驻通知上点过「关闭提醒」：App 不在前台时收不到回调，这里兜底
                 "takeDisabledByUser" -> {
                     val disabled = PushService.disabledByUser

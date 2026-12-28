@@ -132,6 +132,18 @@ class AppState extends ChangeNotifier {
   final StreamController<String> _pushNotices = StreamController<String>.broadcast();
   final StreamController<PushItemStateChanged> _pushItemStateChanges = StreamController<PushItemStateChanged>.broadcast();
   final StreamController<PushItem> _pushNewItems = StreamController<PushItem>.broadcast();
+  final StreamController<String> _sessionNotices = StreamController<String>.broadcast();
+  final StreamController<String> _catchUpSummaries = StreamController<String>.broadcast();
+  String? _catchUpBanner;
+  bool _disposed = false;
+  bool _apiInitialized = false;
+
+  bool _handlingSessionExpiry = false;
+  Future<void>? _sessionExpiryFuture;
+  int _sessionExpiredNoticeCount = 0;
+
+  int _pkceAttempt = 0;
+  Future<void> _pkceStorageQueue = Future<void>.value();
   int? _queuedPushItemId;
   final List<PushItemStateChanged> _queuedPushItemActions = <PushItemStateChanged>[];
 
@@ -277,31 +289,54 @@ class AppState extends ChangeNotifier {
     await _syncPushAlerts();
   }
 
-  /// 把原生侧冷启动留下的通知快捷动作按顺序执行。未登录时不抽干队列：
-  /// bootstrap 失败/会话过期时抽干会永久丢掉动作，等 reload / 登录成功后再 drain。
+  /// 把原生侧持久化队列里的通知快捷动作按 FIFO 顺序串行执行。
   ///
-  /// 顺序 await：多条动作按入队顺序执行，且不并发写接口；单条失败在
-  /// [_runNotificationAction] 内部吞掉，不阻断后续。
-  bool _drainingNotificationActions = false;
+  /// 远端 API 执行成功才 `ack` 出队；网络/接口失败记一次 `fail`（持久化计数，达上限丢弃）。
+  /// 每轮 drain 内同一个 `(itemId, action)` 最多尝试一次，失败项留给下次启动 / reload /
+  /// 登录成功 / 回前台恢复网络时再重试，避免单轮空转。未登录时保留队列不执行。
+  Future<void>? _drainFuture;
 
-  Future<void> _drainPendingNotificationActions() async {
-    if (!isLoggedIn) return;
-    if (_drainingNotificationActions) return;
-    _drainingNotificationActions = true;
+  /// 触发一轮 drain；若已有 drain 在跑则返回当前 drain 的 Future（不并发写接口）。
+  Future<void> drainPendingNotificationActions() {
+    if (!isLoggedIn || _disposed) return Future<void>.value();
+    return _drainFuture ??= _runNotificationDrainLoop();
+  }
+
+  Future<void> _runNotificationDrainLoop() async {
+    final attempted = <String>{};
     try {
-      while (true) {
-        final PendingNotificationAction? pending;
+      while (isLoggedIn && !_disposed) {
+        final List<PendingNotificationAction> batch;
         try {
-          pending = await _pushHost.takePendingNotificationAction();
+          batch = await _pushHost.snapshotPendingNotificationActions();
         } on Object {
-          // 取队列失败（平台异常）：结束本轮 drain，剩余动作留给下次触发
+          // 读队列失败（平台异常）：结束本轮 drain，剩余动作留给下次触发
           break;
         }
-        if (pending == null) break;
-        await _runNotificationAction(pending.itemId, pending.action);
+        PendingNotificationAction? next;
+        for (final item in batch) {
+          if (!attempted.contains('${item.itemId}:${item.action}')) {
+            next = item;
+            break;
+          }
+        }
+        if (next == null) break;
+        attempted.add('${next.itemId}:${next.action}');
+        if (next.itemId <= 0 || (next.action != 'star' && next.action != 'hide')) {
+          await _pushHost.ackPendingNotificationAction(next.itemId, next.action);
+          continue;
+        }
+        final ok = await _executeNotificationAction(next.itemId, next.action);
+        if (!ok) {
+          await _pushHost.failPendingNotificationAction(next.itemId, next.action);
+        }
+        if (!isLoggedIn) break;
+        if (ok) {
+          await _pushHost.ackPendingNotificationAction(next.itemId, next.action);
+        }
       }
     } finally {
-      _drainingNotificationActions = false;
+      _drainFuture = null;
     }
   }
 
@@ -326,7 +361,7 @@ class AppState extends ChangeNotifier {
       _openPushItem(pending);
     }
     // 不等 drain：队列里的动作要走网络（每条两次 15s 超时），不能卡住启动首屏
-    unawaited(_drainPendingNotificationActions());
+    unawaited(drainPendingNotificationActions());
     if (await _pushHost.takeDisabledByUser()) {
       _pushAlertsEnabled = false;
       await prefs.writePushAlertsEnabled(false);
@@ -354,6 +389,9 @@ class AppState extends ChangeNotifier {
     } on ApiFailure catch (error) {
       _bootstrap = null;
       _bootstrapError = error.message;
+    } catch (error) {
+      _bootstrap = null;
+      _bootstrapError = '$error';
     }
   }
 
@@ -364,6 +402,9 @@ class AppState extends ChangeNotifier {
     } on ApiFailure catch (error) {
       _taxonomy = null;
       _taxonomyError = error.message;
+    } catch (error) {
+      _taxonomy = null;
+      _taxonomyError = '$error';
     }
   }
 
@@ -386,7 +427,7 @@ class AppState extends ChangeNotifier {
     await _syncTaxonomy(force: true);
     _loading = false;
     notifyListeners();
-    unawaited(_drainPendingNotificationActions());
+    unawaited(drainPendingNotificationActions());
   }
 
   /// 登录成功后刷新身份（`isAdmin`、游客隐藏分类都在 bootstrap 里）。
@@ -403,7 +444,7 @@ class AppState extends ChangeNotifier {
     notifyListeners();
     await _syncPushAlerts();
     // 登录页 _submitting 等的是 login() 返回，不能被队列动作的网络耗时卡住
-    unawaited(_drainPendingNotificationActions());
+    unawaited(drainPendingNotificationActions());
   }
 
   /// 发起第三方登录：生成 PKCE 凭据、把 verifier 落盘，返回要交给系统浏览器的地址。
@@ -411,12 +452,42 @@ class AppState extends ChangeNotifier {
   /// verifier 必须落盘（secure storage）而不是只放内存：浏览器授权期间系统可能把 App 杀掉，
   /// 冷启动由 deep link 拉起来时还要拿它去兑换。
   ///
-  /// 注意这里**不是重入安全的**：两次并发调用会各写一个 verifier，后者覆盖前者。
-  /// 串行化由调用方负责（登录页在第一个 await 之前就置位「正在发起」，连点只会发一次）。
+  /// 防重入语义：**后一次 begin 作废旧 attempt**（生成新 verifier 覆盖旧的，旧 attempt token 失效）。
+  /// 写盘通过 [_serializeVerifier] 串行化：若写入期间又被 cancel 或新 begin 取代，
+  /// 旧调用抛 [ApiFailure] 而不再把已被覆盖的 challenge 交给调用方去开浏览器。
   Future<String> beginThirdPartyLogin(String provider) async {
+    final attempt = ++_pkceAttempt;
     final pair = createPkcePair();
-    await _verifiers.write(pair.verifier);
+    final written = await _serializeVerifier(() async {
+      if (attempt != _pkceAttempt) return false;
+      await _verifiers.write(pair.verifier);
+      return attempt == _pkceAttempt;
+    });
+    if (!written || attempt != _pkceAttempt) {
+      throw const ApiFailure('这次第三方登录已被取消或更新，请重新点击登录。');
+    }
     return buildThirdPartyLoginUrl(_baseUrl, provider, pair.challenge);
+  }
+
+  /// 取消进行中的第三方登录：作废 attempt token 并清掉安全存储里的 verifier，
+  /// 迟到的 deep link 拿不到 verifier 就不会发起兑换。
+  Future<void> cancelThirdPartyLogin() {
+    _pkceAttempt += 1;
+    return _serializeVerifier(() async {
+      await _verifiers.take();
+    });
+  }
+
+  Future<T> _serializeVerifier<T>(Future<T> Function() action) {
+    final completer = Completer<T>();
+    _pkceStorageQueue = _pkceStorageQueue.then((_) async {
+      try {
+        completer.complete(await action());
+      } on Object catch (error, stackTrace) {
+        completer.completeError(error, stackTrace);
+      }
+    });
+    return completer.future;
   }
 
   /// 第三方登录的最后一步：deep link 里的一次性交接码 + 本地 verifier 换会话。
@@ -424,7 +495,7 @@ class AppState extends ChangeNotifier {
   /// 换完必须重新拉 bootstrap：`isAdmin`、游客隐藏分类、登录墙状态都在那份回包里，
   /// 只把用户对象塞进内存会让「已登录但界面还按游客渲染」。
   Future<AppUser> completeThirdPartyLogin(String code) async {
-    final verifier = await _verifiers.take();
+    final verifier = await _serializeVerifier(() => _verifiers.take());
     if (verifier == null || verifier.isEmpty) {
       throw const ApiFailure('这次登录的 PKCE 凭据已丢失，请重新点一次登录。');
     }
@@ -475,6 +546,8 @@ class AppState extends ChangeNotifier {
     await _stopPushAlerts();
     await _pushHost.clearPendingNotificationActions();
     _queuedPushItemActions.clear();
+    _pkceAttempt += 1;
+    _catchUpBanner = null;
     _baseUrl = next;
     await prefs.writeBaseUrl(next);
     _rebuildApi();
@@ -489,11 +562,77 @@ class AppState extends ChangeNotifier {
   }
 
   void _rebuildApi() {
+    final previous = _apiInitialized ? _api : null;
     _session = _sessionFactory(siteKey);
     _verifiers = _verifierFactory(siteKey);
-    _api = _apiFactory(_baseUrl, _session);
+    final next = _apiFactory(_baseUrl, _session);
+    _api = next;
+    _apiInitialized = true;
+    if (previous is HttpRadarApi && !identical(previous, next)) previous.close();
+    if (next is HttpRadarApi) {
+      next.onUnauthorized = (failure) {
+        unawaited(handleSessionUnauthorized(path: failure.uri?.path));
+      };
+    }
   }
 
+  /* ------------------------------------------------------------------ *
+   * 401 会话失效全局收敛
+   * ------------------------------------------------------------------ */
+
+  /// 会话失效通知流（用于全局 SnackBar「登录已过期，请重新登录」）。
+  Stream<String> get sessionNotices => _sessionNotices.stream;
+
+  /// 累计发出的会话过期提示次数（单测断言并发 401 只提示一次用）。
+  int get sessionExpiredNoticeCount => _sessionExpiredNoticeCount;
+
+  /// 401 收敛：仅在确实已登录或持有会话凭据时执行一次；未登录游客与登录/兑换接口豁免。
+  Future<void> handleSessionUnauthorized({String? path}) {
+    if (path != null && _isAuthFlowPath(path)) return Future<void>.value();
+    if (_disposed) return Future<void>.value();
+    final running = _sessionExpiryFuture;
+    if (running != null) return running;
+    final future = _runSessionExpiry();
+    _sessionExpiryFuture = future;
+    return future.whenComplete(() {
+      if (identical(_sessionExpiryFuture, future)) _sessionExpiryFuture = null;
+    });
+  }
+
+  static bool _isAuthFlowPath(String path) =>
+      path.contains('/api/auth/password/login') ||
+      path.contains('/api/auth/app/exchange') ||
+      path.contains('/api/auth/logout');
+
+  Future<void> _runSessionExpiry() async {
+    if (_handlingSessionExpiry || _disposed) return;
+    final storedSession = await _session.read();
+    final api = _api;
+    final hasApiSession = api is HttpRadarApi && api.hasSession;
+    if (!isLoggedIn && (storedSession == null || storedSession.isEmpty) && !hasApiSession) {
+      return;
+    }
+    if (_disposed) {
+      return;
+    }
+    _handlingSessionExpiry = true;
+    try {
+      // 停推送 socket / 前台服务与自动重连，清掉本地会话凭据
+      await _stopPushAlerts();
+      await _session.write(null);
+      if (api is HttpRadarApi) await api.clearLocalSession();
+      if (_disposed) return;
+      // 以游客身份静默重载 bootstrap（不动 _loading，不整屏跳启动页/红屏）
+      await _loadBootstrap();
+      await _syncTaxonomy(force: false);
+      if (_disposed) return;
+      notifyListeners();
+      _sessionExpiredNoticeCount += 1;
+      if (!_sessionNotices.isClosed) _sessionNotices.add('登录已过期，请重新登录');
+    } finally {
+      _handlingSessionExpiry = false;
+    }
+  }
   /* ------------------------------------------------------------------ *
    * App 长连接推送（后台服务 + WebSocket + 通知点击）
    * ------------------------------------------------------------------ */
@@ -514,6 +653,7 @@ class AppState extends ChangeNotifier {
   /// 前台恢复时核对系统通知权限，并跳过退避立即重连（网络切换同理）。
   Future<void> resumePushConnection() async {
     await refreshPushPermission();
+    if (isLoggedIn && !_disposed) unawaited(drainPendingNotificationActions());
     if (!_pushAlertsEnabled || !isLoggedIn) return;
     await _pushSocket?.reconnectNow();
   }
@@ -546,6 +686,7 @@ class AppState extends ChangeNotifier {
     // notice 帧的回调挂在这里而不是工厂签名里：注入假连接的测试不用跟着改，
     // 而且「谁负责显示」只有一个答案（AppState 的 pushNotices 流）。
     socket.onNotice = _onPushNotice;
+    socket.onAuthRejected = () => unawaited(handleSessionUnauthorized());
     await socket.start();
     if (!_pushCatchUpRan) {
       _pushCatchUpRan = true;
@@ -593,27 +734,64 @@ class AppState extends ChangeNotifier {
     await prefs.writeLastSeenPushItemId(id);
   }
 
-  /// 启动兜底：拉一页最新条目，比上次通知过的 id 新就发一条汇总通知（点它打开最新那条）。
+  /// 启动兜底：分页拉最新条目（直到覆盖上次已见 id 或累计 100 条封顶），汇总漏掉的条目。
+  /// missed == 1 保持打开单条详情；missed > 1 写准确条数并在 Feed 顶部显示一次性汇总横幅。
+  String? get catchUpBanner => _catchUpBanner;
+
+  Stream<String> get catchUpSummaries => _catchUpSummaries.stream;
+
+  void dismissCatchUpBanner() {
+    if (_catchUpBanner == null) return;
+    _catchUpBanner = null;
+    if (!_disposed) notifyListeners();
+  }
+
   Future<void> _catchUpPushItems() async {
     if (!_pushAlertsEnabled || !isLoggedIn) return;
+    const pageSize = 20;
+    const maxCatchUp = 100;
+    final lastSeen = _lastSeenPushItemId;
     try {
-      final page = await _api.items(const FeedQuery(preset: 'all', limit: 20, sort: FeedSort.newest));
-      final fresh = page.items.where((item) => item.id > _lastSeenPushItemId).toList(growable: false);
+      final collected = <RadarItem>[];
+      final seenIds = <int>{};
+      var offset = 0;
+      while (offset < maxCatchUp) {
+        final page = await _api.items(FeedQuery(preset: 'all', limit: pageSize, offset: offset, sort: FeedSort.newest));
+        if (page.items.isEmpty) break;
+        var reachedSeen = false;
+        for (final item in page.items) {
+          if (lastSeen > 0 && item.id <= lastSeen) reachedSeen = true;
+          if (item.id > lastSeen && seenIds.add(item.id) && collected.length < maxCatchUp) {
+            collected.add(item);
+          }
+        }
+        offset += pageSize;
+        if (reachedSeen || collected.length >= maxCatchUp || offset >= page.total) break;
+      }
+      final fresh = collected;
       if (fresh.isEmpty) return;
+      final missed = fresh.length;
       final newest = fresh.first;
       await _pushHost.notify(PushNotification(
         itemId: newest.id,
-        title: '错过 ${fresh.length} 条更新',
+        title: '错过 $missed 条更新',
         body: newest.title,
       ));
-      var maxId = _lastSeenPushItemId;
+      var maxId = lastSeen;
       for (final item in fresh) {
         if (item.id > maxId) maxId = item.id;
       }
       _lastSeenPushItemId = maxId;
       await prefs.writeLastSeenPushItemId(maxId);
+      if (missed > 1 && !_disposed) {
+        _catchUpBanner = '离线期间还有 ${missed - 1} 条新福利，已为你刷新列表';
+        if (!_catchUpSummaries.isClosed) _catchUpSummaries.add(_catchUpBanner!);
+        notifyListeners();
+      }
     } on ApiFailure {
       // 启动兜底失败不阻塞首屏；下次回前台 / 下一次通知会补上
+    } catch (error) {
+      debugPrint('启动补漏拉取异常：$error');
     }
   }
 
@@ -629,14 +807,19 @@ class AppState extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     final socket = _pushSocket;
     _pushSocket = null;
     unawaited(socket?.stop() ?? Future<void>.value());
     unawaited(_pushHost.stop());
+    final api = _api;
+    if (api is HttpRadarApi) api.close();
     unawaited(_pushOpenItems.close());
     unawaited(_pushNotices.close());
     unawaited(_pushItemStateChanges.close());
     unawaited(_pushNewItems.close());
+    unawaited(_sessionNotices.close());
+    unawaited(_catchUpSummaries.close());
     super.dispose();
   }
 
@@ -651,6 +834,9 @@ class AppState extends ChangeNotifier {
     } on ApiFailure catch (error) {
       _sources = null;
       _sourcesError = error.message;
+    } catch (error) {
+      _sources = null;
+      _sourcesError = '$error';
     }
     notifyListeners();
   }
@@ -680,13 +866,18 @@ class AppState extends ChangeNotifier {
   }
 
   void _handleNotificationAction(int id, String action) {
-    unawaited(_runNotificationAction(id, action));
-  }
-
-  /// 通知快捷动作：按 id 取条目后执行收藏 / 关闭，成功后清通知；失败或未登录静默降级。
-  Future<void> _runNotificationAction(int id, String action) async {
     if (id <= 0 || !isLoggedIn) return;
     if (action != 'star' && action != 'hide') return;
+    // 先落持久化队列再统一走串行 drain：网络失败时动作留在队列里下次重试
+    unawaited(() async {
+      await _pushHost.enqueuePendingNotificationAction(id, action);
+      await drainPendingNotificationActions();
+    }());
+  }
+
+  /// 执行一条通知快捷动作：返回 true 表示远端 API 成功（调用方据此 ack 出队）。
+  Future<bool> _executeNotificationAction(int id, String action) async {
+    if (id <= 0 || !isLoggedIn) return false;
     try {
       final item = await _api.item(id);
       switch (action) {
@@ -696,7 +887,7 @@ class AppState extends ChangeNotifier {
           await setHidden(item, true);
       }
       await _cancelPush(id);
-      if (!_pushItemStateChanges.isClosed) {
+      if (!_disposed && !_pushItemStateChanges.isClosed) {
         final event = PushItemStateChanged(itemId: id, action: action);
         if (_pushItemStateChanges.hasListener) {
           _pushItemStateChanges.add(event);
@@ -705,8 +896,14 @@ class AppState extends ChangeNotifier {
           _queuedPushItemActions.add(event);
         }
       }
-    } on Object {
-      // 未登录 / 权限失效 / 网络或条目不存在：静默降级，不弹提示也不造登录引导
+      return true;
+    } catch (error) {
+      // 网络失败 / 条目不存在 / 401：不吞掉队列项（由 drain 记失败次数），也不清通知。
+      // HttpRadarApi 的 401 已由 onUnauthorized 触发收敛；测试用 Fake 抛 401 时也在这里兜底。
+      if (error is ApiFailure && error.status == 401) {
+        unawaited(handleSessionUnauthorized());
+      }
+      return false;
     }
   }
 

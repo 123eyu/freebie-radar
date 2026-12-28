@@ -72,6 +72,13 @@ class FeedController extends ChangeNotifier {
       _total = 0;
       _loading = false;
       _error = error.message;
+    } catch (error, stackTrace) {
+      if (generation != _generation || _disposed) return;
+      debugPrint('FeedController.load 非预期异常：$error\n$stackTrace');
+      _items = [];
+      _total = 0;
+      _loading = false;
+      _error = '$error';
     }
     _notify();
   }
@@ -93,6 +100,8 @@ class FeedController extends ChangeNotifier {
       _notify();
     } on ApiFailure {
       // 静默失败：保留现有列表，等下次刷新 / 切频道再取
+    } catch (error, stackTrace) {
+      debugPrint('FeedController.refreshSilently 非预期异常：$error\n$stackTrace');
     }
   }
 
@@ -115,6 +124,11 @@ class FeedController extends ChangeNotifier {
       if (generation != _generation || _disposed) return;
       _loadingMore = false;
       _error = error.message;
+    } catch (error, stackTrace) {
+      if (generation != _generation || _disposed) return;
+      debugPrint('FeedController.loadMore 非预期异常：$error\n$stackTrace');
+      _loadingMore = false;
+      _error = '$error';
     }
     _notify();
   }

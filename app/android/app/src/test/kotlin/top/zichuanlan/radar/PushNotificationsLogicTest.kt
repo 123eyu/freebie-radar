@@ -102,4 +102,26 @@ class PushNotificationsLogicTest {
         assertNull(sharePayload("标题", "  "))
         assertNull(sharePayload("标题", ""))
     }
+    @Test
+    fun `Receiver 非白名单 intentAction 一律忽略，白名单正常分发`() {
+        val queue = PendingActionQueue(MemoryActionStore())
+        val received = mutableListOf<Pair<Int, String>>()
+        val callback: (Int, String) -> Unit = { id, action -> received.add(id to action) }
+
+        // 其他应用伪造广播：intent.action 不在白名单，即使 extras 合法也不能触发
+        PushActionReceiver.receiveAction("android.intent.action.BOOT_COMPLETED", 42, PushActionReceiver.ACTION_STAR, callback, queue)
+        PushActionReceiver.receiveAction(PushService.ACTION_DISABLE, 42, PushActionReceiver.ACTION_STAR, callback, queue)
+        PushActionReceiver.receiveAction(null, 42, PushActionReceiver.ACTION_STAR, callback, queue)
+        assertTrue(received.isEmpty())
+        assertTrue(queue.snapshot().isEmpty())
+
+        PushActionReceiver.receiveAction(PushService.ACTION_ITEM_STAR, 42, PushActionReceiver.ACTION_STAR, callback, queue)
+        assertEquals(listOf(42 to "star"), received)
+
+        // 无回调冷启动分支同样先过白名单
+        PushActionReceiver.receiveAction("com.other.app.FAKE", 43, PushActionReceiver.ACTION_HIDE, null, queue)
+        assertTrue(queue.snapshot().isEmpty())
+        PushActionReceiver.receiveAction(PushService.ACTION_ITEM_HIDE, 43, PushActionReceiver.ACTION_HIDE, null, queue)
+        assertEquals(listOf(PendingNotificationAction(43, PushActionReceiver.ACTION_HIDE, 0)), queue.snapshot())
+    }
 }

@@ -489,7 +489,13 @@ void main() {
     expect(api.patches.map((p) => p.id).toList(), [11, 12, 13]);
     // 12 的 PATCH 失败：通知保留（不清），后续 13 仍执行并清掉自己的通知。
     expect(host.cancelledIds, [11, 13]);
+    expect(host.pendingActions.map((a) => a.itemId), [12], reason: '失败的 12 留在队列待重试，成功的 11/13 已确认出队');
+    expect(host.pendingActions.single.failures, 1);
+    api.patchFailIds = {};
+    await state.drainPendingNotificationActions();
     expect(host.pendingActions, isEmpty);
+    expect(host.cancelledIds, [11, 13, 12]);
+    expect(api.patches.map((p) => p.id).toList(), [11, 12, 13, 12]);
   });
 
   test('drain 重入：并发调用第二次直接返回，不会重复取队列', () async {

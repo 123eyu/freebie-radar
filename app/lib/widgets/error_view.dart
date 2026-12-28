@@ -99,12 +99,13 @@ class BaseUrlDialog extends StatefulWidget {
 
 class _BaseUrlDialogState extends State<BaseUrlDialog> {
   late final TextEditingController _controller;
+  String? _error;
 
   @override
   void initState() {
-    _controller.addListener(_onTextChanged);
     super.initState();
     _controller = TextEditingController(text: widget.initialValue);
+    _controller.addListener(_onTextChanged);
   }
 
   @override
@@ -113,9 +114,21 @@ class _BaseUrlDialogState extends State<BaseUrlDialog> {
     _controller.dispose();
     super.dispose();
   }
-  void _onTextChanged() => setState(() {});
 
-  void _submit() => Navigator.of(context).pop(_controller.text);
+  void _onTextChanged() {
+    if (_error != null) _error = null;
+    setState(() {});
+  }
+
+  void _submit() {
+    final text = AppConfig.normalize(_controller.text);
+    final uri = Uri.tryParse(text);
+    if (text.isEmpty || uri == null || (uri.scheme != 'http' && uri.scheme != 'https') || uri.host.isEmpty) {
+      setState(() => _error = '请输入合法的接口地址：需以 http:// 或 https:// 开头，并包含域名或 IP。');
+      return;
+    }
+    Navigator.of(context).pop(text);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -142,6 +155,10 @@ class _BaseUrlDialogState extends State<BaseUrlDialog> {
             '模拟器用 10.0.2.2 访问宿主机的 127.0.0.1；真机填局域网 IP。\n换地址会退出当前登录（不同站点的会话不通用）。',
             style: AppType.body.copyWith(color: colors.ink500),
           ),
+          if (_error != null) ...[
+            const SizedBox(height: AppSpace.sm),
+            Text(_error!, style: AppType.meta.copyWith(color: colors.alert)),
+          ],
           if (AppConfig.isPublicCleartextUrl(_controller.text)) ...[
             const SizedBox(height: AppSpace.sm),
             Text(

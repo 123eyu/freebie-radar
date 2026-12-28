@@ -76,6 +76,13 @@ class _SearchPageState extends State<SearchPage> with AutomaticKeepAliveClientMi
         _providersError = error.message;
         _providersLoading = false;
       });
+    } catch (error, stackTrace) {
+      debugPrint('检索源加载非预期异常：$error\n$stackTrace');
+      if (!mounted) return;
+      setState(() {
+        _providersError = '$error';
+        _providersLoading = false;
+      });
     }
   }
 
@@ -112,6 +119,13 @@ class _SearchPageState extends State<SearchPage> with AutomaticKeepAliveClientMi
       if (!mounted) return;
       setState(() {
         _searchError = error.message;
+        _searching = false;
+      });
+    } catch (error, stackTrace) {
+      debugPrint('外部检索非预期异常：$error\n$stackTrace');
+      if (!mounted) return;
+      setState(() {
+        _searchError = '$error';
         _searching = false;
       });
     }

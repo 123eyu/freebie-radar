@@ -71,6 +71,13 @@ class _CuratedPageState extends State<CuratedPage> with AutomaticKeepAliveClient
         _hotError = error.message;
         _hotLoading = false;
       });
+    } catch (error, stackTrace) {
+      debugPrint('今日热点加载非预期异常：$error\n$stackTrace');
+      if (!mounted) return;
+      setState(() {
+        _hotError = '$error';
+        _hotLoading = false;
+      });
     }
   }
 
@@ -91,6 +98,13 @@ class _CuratedPageState extends State<CuratedPage> with AutomaticKeepAliveClient
       if (!mounted) return;
       setState(() {
         _digestsError = error.message;
+        _digestsLoading = false;
+      });
+    } catch (error, stackTrace) {
+      debugPrint('日报周报加载非预期异常：$error\n$stackTrace');
+      if (!mounted) return;
+      setState(() {
+        _digestsError = '$error';
         _digestsLoading = false;
       });
     }

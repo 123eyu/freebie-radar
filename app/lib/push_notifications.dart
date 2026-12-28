@@ -16,10 +16,11 @@ class PushNotification {
 
 /// 冷启动或后台动作留下的待处理通知快捷动作。
 class PendingNotificationAction {
-  const PendingNotificationAction({required this.itemId, required this.action});
+  const PendingNotificationAction({required this.itemId, required this.action, this.failures = 0});
 
   final int itemId;
   final String action;
+  final int failures;
 }
 /// Android 系统通知权限状态。
 enum PushPermissionStatus { granted, denied, unknown }
@@ -59,6 +60,21 @@ abstract class PushNotificationHost {
 
   /// 冷启动：通知快捷动作留下的 item id + action（取一次就清）。
   Future<PendingNotificationAction?> takePendingNotificationAction();
+
+  /// 非消费式查看队首（配合 ack / fail 实现「远端成功才出队」）。
+  Future<PendingNotificationAction?> peekPendingNotificationAction();
+
+  /// 当前队列的 FIFO 快照（不移除）；用于每轮 drain 跳过本轮已失败项继续后续项。
+  Future<List<PendingNotificationAction>> snapshotPendingNotificationActions();
+
+  /// 远端执行成功后确认移除该动作。
+  Future<bool> ackPendingNotificationAction(int itemId, String action);
+
+  /// 记录一次执行失败（持久化计数）；返回 true 表示仍保留待重试，false 表示已达上限丢弃。
+  Future<bool> failPendingNotificationAction(int itemId, String action);
+
+  /// 把一条待执行动作放入持久化队列（去重 + 上限），用于存活期点击失败后补入队列。
+  Future<void> enqueuePendingNotificationAction(int itemId, String action);
 
   /// 清空原生侧待处理的快捷动作队列（换接口地址时用：旧站点的动作不能在新站点执行）。
   Future<void> clearPendingNotificationActions();
@@ -227,6 +243,80 @@ class AndroidPushNotificationHost implements PushNotificationHost {
   }
 
   @override
+  Future<PendingNotificationAction?> peekPendingNotificationAction() async {
+    final snapshot = await snapshotPendingNotificationActions();
+    return snapshot.isEmpty ? null : snapshot.first;
+  }
+
+  @override
+  Future<List<PendingNotificationAction>> snapshotPendingNotificationActions() async {
+    if (!_supported) return const [];
+    final result = <PendingNotificationAction>[];
+    try {
+      final raw = await _channel.invokeListMethod<dynamic>('snapshotPendingNotificationActions') ?? const [];
+      for (final entry in raw.whereType<Map>()) {
+        final id = (entry['id'] as num?)?.toInt();
+        final action = entry['action'] as String?;
+        if (id == null || id <= 0 || action == null || action.isEmpty) continue;
+        final failures = (entry['failures'] as num?)?.toInt() ?? 0;
+        result.add(PendingNotificationAction(itemId: id, action: action, failures: failures));
+      }
+    } on PlatformException {
+      return const [];
+    } on MissingPluginException {
+      return const [];
+    }
+    return result;
+  }
+
+  @override
+  Future<bool> ackPendingNotificationAction(int itemId, String action) async {
+    if (!_supported) return false;
+    try {
+      return await _channel.invokeMethod<bool>('ackPendingNotificationAction', {
+            'id': itemId,
+            'action': action,
+          }) ??
+          false;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> failPendingNotificationAction(int itemId, String action) async {
+    if (!_supported) return false;
+    try {
+      return await _channel.invokeMethod<bool>('failPendingNotificationAction', {
+            'id': itemId,
+            'action': action,
+          }) ??
+          false;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  @override
+  Future<void> enqueuePendingNotificationAction(int itemId, String action) async {
+    if (!_supported) return;
+    try {
+      await _channel.invokeMethod<void>('enqueuePendingNotificationAction', {
+        'id': itemId,
+        'action': action,
+      });
+    } on PlatformException {
+      /* 入队失败不影响其他流程 */
+    } on MissingPluginException {
+      /* 测试 / 非 Android */
+    }
+  }
+
+  @override
   Future<void> clearPendingNotificationActions() async {
     if (!_supported) return;
     try {
@@ -337,6 +427,49 @@ class NoopPushNotificationHost implements PushNotificationHost {
     if (takePendingActionError != null) throw takePendingActionError!;
     if (pendingActions.isNotEmpty) return pendingActions.removeAt(0);
     return null;
+  }
+
+  @override
+  Future<PendingNotificationAction?> peekPendingNotificationAction() async {
+    final snapshot = await snapshotPendingNotificationActions();
+    return snapshot.isEmpty ? null : snapshot.first;
+  }
+
+  @override
+  Future<List<PendingNotificationAction>> snapshotPendingNotificationActions() async {
+    if (takePendingActionError != null) throw takePendingActionError!;
+    return List<PendingNotificationAction>.of(pendingActions);
+  }
+
+  @override
+  Future<bool> ackPendingNotificationAction(int itemId, String action) async {
+    final before = pendingActions.length;
+    pendingActions.removeWhere((item) => item.itemId == itemId && item.action == action);
+    return pendingActions.length != before;
+  }
+
+  @override
+  Future<bool> failPendingNotificationAction(int itemId, String action) async {
+    final index = pendingActions.indexWhere((item) => item.itemId == itemId && item.action == action);
+    if (index < 0) return false;
+    final current = pendingActions[index];
+    final next = current.failures + 1;
+    if (next >= 5) {
+      pendingActions.removeAt(index);
+      return false;
+    }
+    pendingActions[index] = PendingNotificationAction(itemId: itemId, action: action, failures: next);
+    return true;
+  }
+
+  @override
+  Future<void> enqueuePendingNotificationAction(int itemId, String action) async {
+    if (itemId <= 0 || (action != 'star' && action != 'hide')) return;
+    if (pendingActions.any((item) => item.itemId == itemId && item.action == action)) return;
+    while (pendingActions.length >= 100) {
+      pendingActions.removeAt(0);
+    }
+    pendingActions.add(PendingNotificationAction(itemId: itemId, action: action));
   }
 
   @override

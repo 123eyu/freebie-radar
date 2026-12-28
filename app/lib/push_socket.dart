@@ -132,6 +132,16 @@ Duration defaultPushBackoff(int attempt, [Random? random]) {
   return Duration(milliseconds: max(250, (base * 1000 * jitter).round()));
 }
 
+/// 判断握手失败是否是 401 / 403（覆盖 `WebSocketException: ... HTTP status code: 401` 等常见格式）。
+bool isWebSocketAuthError(Object error) {
+  final text = error.toString();
+  if (error is! WebSocketException &&
+      !RegExp(r'websocket|upgrade|handshake|status', caseSensitive: false).hasMatch(text)) {
+    return false;
+  }
+  return RegExp(r'\b(401|403)\b').hasMatch(text);
+}
+
 /// 长连接客户端：负责握手、心跳回复、断线退避与「立即重连」。
 ///
 /// 不负责通知与落库：收到条目只回调 [onItem]，通知由 Android 前台服务发。
@@ -144,9 +154,11 @@ class PushSocketClient {
     this.onStateChanged,
     PushSocketOpener? opener,
     PushBackoff? backoff,
+    this.handshakeTimeout = const Duration(seconds: 12),
     this._sessionCookieName = 'radar_session',
   })  : _opener = opener ?? openIoPushSocket,
         _backoff = backoff ?? defaultPushBackoff;
+
 
   static const path = '/api/push/ws';
 
@@ -159,6 +171,11 @@ class PushSocketClient {
   /// 它**不是条目**、没有 id，绝不能走 [onItem]，更不能跳详情。可后置赋值：`AppState`
   /// 用可注入的工厂建连接，建好之后再把回调挂上来（测试注入的工厂也不用跟着改签名）。
   void Function(String text)? onNotice;
+
+  /// 握手被服务端以 401 / 403 拒绝：停止退避重连，由 AppState 做会话失效收敛。
+  void Function()? onAuthRejected;
+
+  final Duration handshakeTimeout;
 
   /// 连接状态变化（true=收到服务端 hello）。UI 只用它显示提示，不参与重连决策。
   final void Function(bool connected)? onStateChanged;
@@ -219,7 +236,8 @@ class PushSocketClient {
         _scheduleRetry();
         return;
       }
-      final socket = await _opener(_socketUri(), {HttpHeaders.cookieHeader: '$_sessionCookieName=$sessionId'});
+      final socket = await _opener(_socketUri(), {HttpHeaders.cookieHeader: '$_sessionCookieName=$sessionId'})
+          .timeout(handshakeTimeout);
       if (!_started) {
         await socket.close();
         return;
@@ -230,7 +248,15 @@ class PushSocketClient {
       await previous?.close();
       _frames = socket.frames.listen(_handleFrame, onDone: () => _onSocketDown(socket), onError: (Object _) => _onSocketDown(socket));
       unawaited(socket.closed.then((_) => _onSocketDown(socket)));
-    } catch (_) {
+    } catch (error) {
+      if (isWebSocketAuthError(error)) {
+        // 401/403 不会靠退避自愈：停止重连，交给 AppState 清会话并收敛到游客态。
+        _started = false;
+        _retry?.cancel();
+        _retry = null;
+        onAuthRejected?.call();
+        return;
+      }
       _scheduleRetry();
     } finally {
       _connecting = false;

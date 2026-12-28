@@ -7,6 +7,8 @@ import '../api.dart';
 import '../app_state.dart';
 import '../auth_links.dart';
 import '../design/tokens.dart';
+import '../widgets/error_view.dart';
+import '../widgets/password_field.dart';
 
 /// 登录页：LINUX DO / GitHub 两个第三方入口 + 本站账号密码。
 ///
@@ -38,23 +40,31 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
   final _username = TextEditingController();
   final _password = TextEditingController();
   bool _submitting = false;
+
+  /// 真正的登录失败（显示红色「登录失败：」）。
   String? _error;
+
+  /// 中性状态提示（用户取消 / 超时等，不套红色失败框）。
+  String? _info;
 
   /// 正在等哪个渠道的回调；为空表示没有进行中的第三方登录。
   String? _awaiting;
   Timer? _timeout;
   bool _polling = false;
+  late final AppState _appState;
 
   AuthLinkSource get _links => widget.links ?? const PlatformAuthLinkSource();
 
   @override
   void initState() {
     super.initState();
+    _appState = AppScope.read(context);
     WidgetsBinding.instance.addObserver(this);
   }
 
   @override
   void dispose() {
+    if (_awaiting != null) unawaited(_appState.cancelThirdPartyLogin());
     WidgetsBinding.instance.removeObserver(this);
     _timeout?.cancel();
     _username.dispose();
@@ -73,21 +83,27 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
     final username = _username.text.trim();
     final password = _password.text;
     if (username.isEmpty || password.isEmpty) {
-      setState(() => _error = '请输入用户名与密码');
+      setState(() {
+        _info = null;
+        _error = '请输入用户名与密码';
+      });
       return;
     }
-    final state = AppScope.read(context);
     setState(() {
       _submitting = true;
       _error = null;
+      _info = null;
     });
     try {
-      await state.login(username, password);
+      await _appState.login(username, password);
       if (!mounted) return;
       Navigator.of(context).pop(true);
     } on ApiFailure catch (error) {
       if (!mounted) return;
       setState(() => _error = error.message);
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _error = '$error');
     } finally {
       if (mounted) setState(() => _submitting = false);
     }
@@ -97,40 +113,41 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
 
   Future<void> _startThirdParty(String provider) async {
     if (_submitting || _awaiting != null) return;
-    final state = AppScope.read(context);
     final opener = widget.openUrl ?? _openInBrowser;
 
-    // 「正在发起授权」必须在**第一个 await 之前**同步置位：
-    // 连点两个入口时，第二次点击要在这里就被挡住。否则两次各自生成 verifier 落盘，
-    // 存储里只剩最后一个，先回来的那条授权会因为 verifier 对不上被服务端拒掉，
-    // 用户看到的是莫名其妙的「登录失败」。
+    // 「正在发起授权」必须在**第一个 await 之前**同步置位：连点两个入口时第二次点击在这里被挡住。
     setState(() {
       _error = null;
+      _info = null;
       _awaiting = provider;
     });
 
-    // PKCE：先让 AppState 生成 verifier 并落盘，再拿它算出的 challenge 去开浏览器
     final String url;
     try {
-      url = await state.beginThirdPartyLogin(provider);
-    } on ApiFailure catch (error) {
+      url = await _appState.beginThirdPartyLogin(provider);
+    } catch (error) {
       if (!mounted) return;
-      // 凭据没存成 / 地址没拼出来：把状态放回去，让用户能重试
+      // 等落盘期间用户已取消：cancelThirdPartyLogin 已设好中性提示，这里别把失败盖成红框
+      if (_awaiting != provider) return;
       setState(() {
         _awaiting = null;
-        _error = error.message;
+        _error = error is ApiFailure ? error.message : '$error';
       });
       return;
     }
-    // 等落盘期间用户点了「取消」：凭据已经写好，但不要再把浏览器拉起来
-    if (!mounted || _awaiting != provider) return;
+    if (!mounted || _awaiting != provider) {
+      unawaited(_appState.cancelThirdPartyLogin());
+      return;
+    }
 
     _timeout?.cancel();
     _timeout = Timer(_callbackTimeout, () {
       if (!mounted || _awaiting == null) return;
+      unawaited(_appState.cancelThirdPartyLogin());
       setState(() {
         _awaiting = null;
-        _error = '授权超时：3 分钟内没有收到回调，请重新登录。';
+        _error = null;
+        _info = '授权超时：3 分钟内没有收到回调，请重新登录。';
       });
     });
 
@@ -138,6 +155,7 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
     if (!mounted || _awaiting == null) return;
     if (!opened) {
       _timeout?.cancel();
+      unawaited(_appState.cancelThirdPartyLogin());
       setState(() {
         _awaiting = null;
         _error = '打不开浏览器：请检查系统里是否装了浏览器，或改用账号密码登录。';
@@ -162,12 +180,15 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
       }
       if (!mounted || _awaiting == null) return;
       _timeout?.cancel();
+      unawaited(_appState.cancelThirdPartyLogin());
       setState(() {
         _awaiting = null;
-        _error = '已取消第三方登录：没有收到授权结果。';
+        _error = null;
+        _info = '已取消第三方登录：没有收到授权结果。';
       });
     } on ApiFailure catch (error) {
       _timeout?.cancel();
+      unawaited(_appState.cancelThirdPartyLogin());
       if (!mounted) return;
       setState(() {
         _awaiting = null;
@@ -185,10 +206,21 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
 
     if (!callback.hasCode) {
       _timeout?.cancel();
+      unawaited(_appState.cancelThirdPartyLogin());
       if (!mounted) return;
+      final code = callback.error ?? 'login-failed';
+      // 浏览器里取消授权 / 未完成跳转属于中性取消态，不显示红色「登录失败」
+      final cancelled = code == 'login-failed' || code == 'access_denied';
+      final text = describeAuthError(code, minTrustLevel: state.minTrustLevel);
       setState(() {
         _awaiting = null;
-        _error = describeAuthError(callback.error ?? 'login-failed', minTrustLevel: state.minTrustLevel);
+        if (cancelled) {
+          _error = null;
+          _info = text;
+        } else {
+          _info = null;
+          _error = text;
+        }
       });
       return;
     }
@@ -205,15 +237,41 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
         _awaiting = null;
         _error = error.message;
       });
+    } catch (error) {
+      _timeout?.cancel();
+      if (!mounted) return;
+      setState(() {
+        _awaiting = null;
+        _error = '$error';
+      });
     }
   }
 
   void _cancelPending() {
     _timeout?.cancel();
+    _timeout = null;
+    unawaited(_appState.cancelThirdPartyLogin());
     setState(() {
       _awaiting = null;
-      _error = '已取消第三方登录。';
+      _error = null;
+      _info = '已取消第三方登录。';
     });
+  }
+
+  Future<void> _editBaseUrl(AppState state) async {
+    final value = await BaseUrlDialog.show(context, state.baseUrl);
+    if (value == null || !mounted) return;
+    try {
+      await state.changeBaseUrl(value);
+      if (!mounted) return;
+      setState(() {
+        _error = null;
+        _info = null;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _error = '切换接口地址失败：$error');
+    }
   }
 
   @override
@@ -293,18 +351,17 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
               controller: _username,
               autocorrect: false,
               enableSuggestions: false,
+              autofillHints: const [AutofillHints.username],
               textInputAction: TextInputAction.next,
               decoration: const InputDecoration(labelText: '用户名', border: OutlineInputBorder()),
             ),
             const SizedBox(height: 14),
-            TextField(
+            PasswordField(
               controller: _password,
-              obscureText: true,
-              autocorrect: false,
-              enableSuggestions: false,
+              labelText: '密码',
+              autofillHint: AutofillHints.password,
               textInputAction: TextInputAction.done,
               onSubmitted: (_) => _submit(),
-              decoration: const InputDecoration(labelText: '密码', border: OutlineInputBorder()),
             ),
             const SizedBox(height: 20),
             FilledButton(
@@ -353,10 +410,47 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
               ),
             ),
           ],
-          const SizedBox(height: 24),
-          Text(
-            '接口地址：${state.baseUrl}',
-            style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+          if (_info != null) ...[
+            const SizedBox(height: 16),
+            Text(
+              _info!,
+              style: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+            ),
+          ],
+          const SizedBox(height: 16),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Semantics(
+              button: true,
+              label: '修改接口地址',
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 44),
+                child: TextButton(
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(0, 44),
+                    padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+                    tapTargetSize: MaterialTapTargetSize.padded,
+                  ),
+                  onPressed: () => _editBaseUrl(state),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(Icons.edit_outlined, size: 16),
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: Text(
+                          '接口地址：${state.baseUrl}',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: theme.colorScheme.onSurfaceVariant,
+                            decoration: TextDecoration.underline,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
           ),
         ],
       ),

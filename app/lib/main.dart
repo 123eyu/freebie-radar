@@ -35,10 +35,13 @@ class RadarApp extends StatefulWidget {
   State<RadarApp> createState() => _RadarAppState();
 }
 
+final GlobalKey<ScaffoldMessengerState> _radarMessengerKey = GlobalKey<ScaffoldMessengerState>();
+
 class _RadarAppState extends State<RadarApp> with WidgetsBindingObserver {
   final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
   AppState? _state;
   StreamSubscription<int>? _pushItems;
+  StreamSubscription<String>? _sessionNotices;
 
   @override
   void initState() {
@@ -59,6 +62,7 @@ class _RadarAppState extends State<RadarApp> with WidgetsBindingObserver {
     if (injected != null) {
       setState(() => _state = injected);
       _listenPushItems(injected);
+      _listenSessionNotices(injected);
       await injected.start();
       await _consumeAuthLink(injected);
       return;
@@ -70,6 +74,7 @@ class _RadarAppState extends State<RadarApp> with WidgetsBindingObserver {
     final state = AppState(prefs: LocalPrefs(PrefsKeyValueStore()), baseUrl: AppConfig.defaultBaseUrl);
     setState(() => _state = state);
     _listenPushItems(state);
+    _listenSessionNotices(state);
     // 本地存过别的接口地址再切过去；没存过就是默认值，不额外发请求
     await state.applyStoredBaseUrl();
     await state.start();
@@ -95,6 +100,7 @@ class _RadarAppState extends State<RadarApp> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _pushItems?.cancel();
+    _sessionNotices?.cancel();
     if (widget.state == null) _state?.dispose();
     super.dispose();
   }
@@ -105,6 +111,15 @@ class _RadarAppState extends State<RadarApp> with WidgetsBindingObserver {
     _pushItems = state.pushOpenItems.listen((id) => unawaited(_openItemById(id)));
     final queued = state.takeQueuedPushItem();
     if (queued != null) unawaited(_openItemById(queued));
+  }
+
+  void _listenSessionNotices(AppState state) {
+    _sessionNotices?.cancel();
+    _sessionNotices = state.sessionNotices.listen((message) {
+      _radarMessengerKey.currentState?.showSnackBar(
+        SnackBar(content: Text(message), duration: const Duration(seconds: 4)),
+      );
+    });
   }
 
   Future<void> _openItemById(int id) async {
@@ -137,6 +152,7 @@ class _RadarAppState extends State<RadarApp> with WidgetsBindingObserver {
     final state = _state;
     Widget buildApp(ThemeMode mode) => MaterialApp(
           navigatorKey: _navigatorKey,
+          scaffoldMessengerKey: _radarMessengerKey,
           title: '资源雷达',
           debugShowCheckedModeBanner: false,
           theme: buildTheme(Brightness.light),

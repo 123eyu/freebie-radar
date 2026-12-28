@@ -6,6 +6,7 @@ import '../api.dart';
 import '../app_state.dart';
 import '../design/tokens.dart';
 import '../feedback.dart';
+import '../widgets/password_field.dart';
 
 /// 设置 / 修改账号密码（`POST /api/auth/password/set`）。
 class ChangePasswordPage extends StatefulWidget {
@@ -93,23 +94,28 @@ class _ChangePasswordPageState extends State<ChangePasswordPage> {
                   style: AppType.meta.copyWith(color: colors.ink500),
                 ),
                 const SizedBox(height: AppSpace.lg),
-                TextField(
+                PasswordField(
                   controller: _currentController,
-                  obscureText: true,
-                  decoration: const InputDecoration(labelText: '当前密码（首次设置可留空）'),
+                  labelText: '当前密码（首次设置可留空）',
+                  autofillHint: AutofillHints.password,
+                  textInputAction: TextInputAction.next,
+                  border: const UnderlineInputBorder(),
                 ),
                 const SizedBox(height: AppSpace.md),
-                TextField(
+                PasswordField(
                   controller: _newController,
-                  obscureText: true,
-                  decoration: const InputDecoration(labelText: '新密码'),
+                  labelText: '新密码',
+                  autofillHint: AutofillHints.newPassword,
+                  textInputAction: TextInputAction.next,
+                  border: const UnderlineInputBorder(),
                 ),
                 const SizedBox(height: AppSpace.md),
-                TextField(
+                PasswordField(
                   controller: _confirmController,
-                  obscureText: true,
+                  labelText: '确认新密码',
+                  autofillHint: AutofillHints.newPassword,
+                  border: const UnderlineInputBorder(),
                   onSubmitted: (_) => unawaited(_submit()),
-                  decoration: const InputDecoration(labelText: '确认新密码'),
                 ),
                 if (_error != null) ...[
                   const SizedBox(height: AppSpace.md),

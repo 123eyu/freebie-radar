@@ -174,7 +174,28 @@ class HttpRadarApi implements RadarApi {
   final String _baseUrl;
   String? _sessionId;
   bool _sessionLoaded = false;
+  HttpClient? _client;
 
+  /// 已登录请求收到 401 时回调（登录/兑换/登出接口除外，由 AppState 挂接全局会话失效收敛）。
+  void Function(ApiFailure failure)? onUnauthorized;
+
+  bool get hasSession => _sessionId != null && _sessionId!.isNotEmpty;
+
+  HttpClient _ensureClient() {
+    return _client ??= HttpClient()
+      ..connectionTimeout = const Duration(seconds: 10)
+      ..idleTimeout = const Duration(seconds: 30);
+  }
+
+  /// 关闭复用的 HttpClient（换接口地址 / 销毁 AppState 时调用）。
+  void close() {
+    final client = _client;
+    _client = null;
+    client?.close(force: true);
+  }
+
+  /// 会话过期时清掉内存与持久化 Cookie，后续请求不再携带旧会话。
+  Future<void> clearLocalSession() => _applySession(null);
   @override
   String get baseUrl => _baseUrl;
 
@@ -337,7 +358,7 @@ class HttpRadarApi implements RadarApi {
     };
     final uri = Uri.parse('$base/api/external/search').replace(queryParameters: params);
     _lastUri = uri;
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+    final client = _ensureClient();
     final results = <ExternalProviderResult>[];
     var totalHits = 0;
     var existingCount = 0;
@@ -353,13 +374,15 @@ class HttpRadarApi implements RadarApi {
       await _captureSession(response);
       if (response.statusCode < 200 || response.statusCode >= 300) {
         final text = await response.transform(utf8.decoder).join();
-        throw ApiFailure(
+        final failure = ApiFailure(
           _describeFailure(response.statusCode, response.reasonPhrase, uri, text),
           status: response.statusCode,
           needLogin: response.statusCode == 401 || _bodySaysNeedLogin(text),
           code: _errorCode(text),
           uri: uri,
         );
+        if (response.statusCode == 401) onUnauthorized?.call(failure);
+        throw failure;
       }
       var currentEvent = '';
       final buffer = StringBuffer();
@@ -417,8 +440,6 @@ class HttpRadarApi implements RadarApi {
       throw ApiFailure('外部检索超时：$uri', uri: uri);
     } on HandshakeException catch (error) {
       throw ApiFailure('TLS 握手失败：$uri\n$error', uri: uri);
-    } finally {
-      client.close(force: true);
     }
   }
 
@@ -512,61 +533,80 @@ class HttpRadarApi implements RadarApi {
       queryParameters: query == null || query.isEmpty ? null : query,
     );
     _lastUri = uri;
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
 
-    try {
-      final sessionId = await _loadSessionId();
-      final request = await client.openUrl(method, uri);
-      // 不跟跳转：接口返回 302 通常是被反代或登录墙改写到了别的页面，
-      // 跟过去只会把 HTML 当 JSON 解析，错误信息全丢。让它以 3xx 原样报出来。
-      request.followRedirects = false;
-      request.headers.set(HttpHeaders.acceptHeader, 'application/json');
-      if (sessionId != null) {
-        request.headers.set(HttpHeaders.cookieHeader, '$sessionCookieName=$sessionId');
-      }
-      if (body != null) {
-        request.headers.contentType = ContentType.json;
-        request.add(utf8.encode(jsonEncode(body)));
-      }
-
-      final response = await request.close().timeout(timeout);
-      await _captureSession(response);
-
-      final text = await response.transform(utf8.decoder).join();
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        throw ApiFailure(
-          _describeFailure(response.statusCode, response.reasonPhrase, uri, text),
-          status: response.statusCode,
-          needLogin: response.statusCode == 401 || _bodySaysNeedLogin(text),
-          code: _errorCode(text),
-          uri: uri,
-        );
-      }
-      if (text.trim().isEmpty) return const <String, dynamic>{};
-
-      final Object? decoded;
+    // 只有幂等 GET 在网络断开 / 超时时重试 1 次；写接口（POST/PATCH/DELETE）绝不自动重试。
+    final maxAttempts = method == 'GET' ? 2 : 1;
+    for (var attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
-        decoded = jsonDecode(text);
-      } on FormatException catch (error) {
-        throw ApiFailure('响应不是合法 JSON\n$uri\n\n${error.message}\n\n${snippet(text)}', uri: uri);
+        return await _jsonOnce(method, uri, body: body);
+      } on HandshakeException catch (error) {
+        throw ApiFailure('TLS 握手失败：$uri\n$error', uri: uri);
+      } on TimeoutException {
+        if (attempt >= maxAttempts) throw ApiFailure('请求超时：$uri');
+      } on SocketException catch (error) {
+        if (attempt >= maxAttempts) {
+          final reason = error.osError == null ? error.message : '${error.message}（${error.osError!.message}）';
+          throw ApiFailure('连不上 $uri\n$reason', uri: uri);
+        }
+      } on HttpException catch (error) {
+        // 对端提前断开（例如复用的空闲 keep-alive 连接被服务端关闭）：GET 重试一次即可恢复
+        if (attempt >= maxAttempts) throw ApiFailure('连接失败：$uri\n$error', uri: uri);
       }
-      if (decoded is! Map<String, dynamic>) {
-        throw ApiFailure('响应不是 JSON 对象\n$uri\n\n${snippet(text)}', uri: uri);
-      }
-      return decoded;
-    } on ApiFailure {
-      rethrow;
-    } on SocketException catch (error) {
-      final reason = error.osError == null ? error.message : '${error.message}（${error.osError!.message}）';
-      throw ApiFailure('连不上 $uri\n$reason', uri: uri);
-    } on TimeoutException {
-      throw ApiFailure('请求超时：$uri', uri: uri);
-    } on HandshakeException catch (error) {
-      throw ApiFailure('TLS 握手失败：$uri\n$error', uri: uri);
-    } finally {
-      client.close(force: true);
     }
+    throw ApiFailure('请求失败：$uri', uri: uri);
   }
+
+  Future<Map<String, dynamic>> _jsonOnce(String method, Uri uri, {Object? body}) async {
+    final client = _ensureClient();
+    final sessionId = await _loadSessionId();
+    final request = await client.openUrl(method, uri);
+    // 不跟跳转：接口返回 302 通常是被反代或登录墙改写到了别的页面，
+    // 跟过去只会把 HTML 当 JSON 解析，错误信息全丢。让它以 3xx 原样报出来。
+    request.followRedirects = false;
+    request.headers.set(HttpHeaders.acceptHeader, 'application/json');
+    if (sessionId != null) {
+      request.headers.set(HttpHeaders.cookieHeader, '$sessionCookieName=$sessionId');
+    }
+    if (body != null) {
+      request.headers.contentType = ContentType.json;
+      request.add(utf8.encode(jsonEncode(body)));
+    }
+
+    final response = await request.close().timeout(timeout);
+    await _captureSession(response);
+
+    final text = await response.transform(utf8.decoder).join();
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      final failure = ApiFailure(
+        _describeFailure(response.statusCode, response.reasonPhrase, uri, text),
+        status: response.statusCode,
+        needLogin: response.statusCode == 401 || _bodySaysNeedLogin(text),
+        code: _errorCode(text),
+        uri: uri,
+      );
+      if (response.statusCode == 401 && !_isAuthFlowPath(uri.path)) {
+        onUnauthorized?.call(failure);
+      }
+      throw failure;
+    }
+    if (text.trim().isEmpty) return const <String, dynamic>{};
+
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(text);
+    } on FormatException catch (error) {
+      throw ApiFailure('响应不是合法 JSON\n$uri\n\n${error.message}\n\n${snippet(text)}', uri: uri);
+    }
+    if (decoded is! Map<String, dynamic>) {
+      throw ApiFailure('响应不是 JSON 对象\n$uri\n\n${snippet(text)}', uri: uri);
+    }
+    return decoded;
+  }
+
+  static bool _isAuthFlowPath(String path) =>
+      path == '/api/auth/password/login' ||
+      path == '/api/auth/app/exchange' ||
+      path == '/api/auth/logout';
 
   /// 服务端的错误体是 `{error: "...", needLogin?: true}`，把 `error` 原文贴出来。
   String _describeFailure(int status, String? reason, Uri uri, String body) {
