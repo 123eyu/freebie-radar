@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:radar/api.dart';
@@ -5,6 +7,7 @@ import 'package:radar/app_state.dart';
 import 'package:radar/models.dart';
 import 'package:radar/pages/profile_page.dart';
 import 'package:radar/push_notifications.dart';
+import 'package:radar/push_socket.dart';
 import 'package:radar/storage.dart';
 
 import 'support/fake_api.dart';
@@ -21,8 +24,25 @@ class _FailingSwitchApi extends FakeRadarApi {
   }
 }
 
+class _TestPushSocket implements PushSocket {
+  final StreamController<String> _frames = StreamController<String>.broadcast();
+  final Completer<void> _closed = Completer<void>();
+
+  @override
+  Stream<String> get frames => _frames.stream;
+  @override
+  Future<void> get closed => _closed.future;
+  @override
+  void send(String data) {}
+  @override
+  Future<void> close() async {
+    if (!_closed.isCompleted) _closed.complete();
+    if (!_frames.isClosed) await _frames.close();
+  }
+}
+
 void main() {
-  Future<(AppState, NoopPushNotificationHost)> pumpProfile(
+  Future<(AppState, NoopPushNotificationHost, Future<void> Function())> pumpProfile(
     WidgetTester tester,
     FakeRadarApi api,
   ) async {
@@ -37,7 +57,27 @@ void main() {
       apiFactory: (_, _) => api,
       sessionFactory: (_) => MemorySessionCookieStore('session-1'),
       pushHost: host,
+      // 测试不连真实 ws://radar.test：用内存假 socket，避免真实握手超时计时器在 CI 上残留
+      pushSocketFactory: ({
+        required String baseUrl,
+        required SessionCookieStore session,
+        required void Function(PushItem item) onItem,
+      }) =>
+          PushSocketClient(
+        baseUrl: baseUrl,
+        session: session,
+        onItem: onItem,
+        opener: (uri, headers) async => _TestPushSocket(),
+        backoff: (_) => const Duration(milliseconds: 20),
+      ),
     );
+    var closed = false;
+    Future<void> closeState() async {
+      if (closed) return;
+      closed = true;
+      state.dispose();
+    }
+    addTearDown(closeState);
     await state.start();
     await tester.pumpWidget(
       AppScope(
@@ -46,7 +86,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    return (state, host);
+    return (state, host, closeState);
   }
 
   testWidgets('我的页 Telegram 用户开启 App 推送：弹确认，确认后走 关→切→开 并置真本地开关', (tester) async {
@@ -61,7 +101,7 @@ void main() {
         deliverVia: 'telegram',
         enabled: true,
       );
-    final (state, host) = await pumpProfile(tester, api);
+    final (state, host, closeState) = await pumpProfile(tester, api);
 
     expect(tester.widget<Switch>(find.byType(Switch)).value, isFalse);
     await tester.tap(find.byType(Switch));
@@ -92,7 +132,10 @@ void main() {
     await tester.pumpAndSettle();
     expect(state.pushAlertsEnabled, isFalse);
     expect(tester.widget<Switch>(find.byType(Switch)).value, isFalse);
-    state.dispose();
+    await tester.runAsync(() async {
+      await closeState();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
   });
 
   testWidgets('我的页取消确认：一个 PATCH 都不发，开关保持关闭', (tester) async {
@@ -107,7 +150,7 @@ void main() {
         deliverVia: 'telegram',
         enabled: true,
       );
-    final (state, _) = await pumpProfile(tester, api);
+    final (state, _, closeState) = await pumpProfile(tester, api);
 
     await tester.tap(find.byType(Switch));
     await tester.pumpAndSettle();
@@ -117,7 +160,10 @@ void main() {
     expect(api.pushPatches, isEmpty);
     expect(state.pushAlertsEnabled, isFalse);
     expect(tester.widget<Switch>(find.byType(Switch)).value, isFalse);
-    state.dispose();
+    await tester.runAsync(() async {
+      await closeState();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
   });
 
   testWidgets('我的页开启接口失败：开关回弹为 false 并提示错误，不假绿', (tester) async {
@@ -133,7 +179,7 @@ void main() {
         deliverVia: 'telegram',
         enabled: false,
       );
-    final (state, host) = await pumpProfile(tester, api);
+    final (state, host, closeState) = await pumpProfile(tester, api);
 
     await tester.tap(find.byType(Switch));
     await tester.pumpAndSettle();
@@ -145,6 +191,9 @@ void main() {
     expect(state.pushAlertsEnabled, isFalse);
     expect(host.running, isFalse);
     expect(tester.widget<Switch>(find.byType(Switch)).value, isFalse);
-    state.dispose();
+    await tester.runAsync(() async {
+      await closeState();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
   });
 }
