@@ -171,6 +171,20 @@ export const CATALOG: CatalogEntry[] = [
     },
   },
   {
+    id: "keenable",
+    name: "Keenable · 网页搜索",
+    category: "web",
+    description: "面向 AI 的独立索引网页搜索，不用自建。免 key，按 IP 限流；查询会发给 Keenable 并被记录。",
+    config: {
+      url: "https://api.keenable.ai/v1/search/public?query={{query}}&max_results=20",
+      method: "GET",
+      headers: { "x-keenable-title": "freebie-radar" },
+      listPath: "results",
+      fieldMap: { title: "title", url: "url", summary: "snippet", publishedAt: "published_at" },
+      limit: 20,
+    },
+  },
+  {
     id: "itunes",
     name: "iTunes / App Store",
     category: "media",
