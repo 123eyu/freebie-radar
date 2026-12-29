@@ -2,7 +2,7 @@ import { Bot, Code, Globe2, ShieldBan, Wrench, Zap } from "lucide-react";
 import { t } from "./i18n.ts";
 import type { Tab } from "./navigation.ts";
 
-export const REPO_URL = "https://github.com/ZiChuanLan/freebie-radar";
+export const REPO_URL = "https://github.com/ZiChuanLan/Resource-radar";
 // 侧栏与移动端顶栏图标按钮统一尺寸（移动端在 CSS 中放宽到 44px 触控热区）
 export const ICON_BTN =
   "inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-transparent bg-transparent text-ink-600 transition-colors hover:bg-canvas-subtle hover:text-ink-950";

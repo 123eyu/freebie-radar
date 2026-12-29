@@ -39,7 +39,7 @@ class ProfilePage extends StatefulWidget {
 
   /// 构建时由 `--dart-define=APP_VERSION` 注入（见 app-release.yml）；没注入时退回 1.0.0。
   static const version = String.fromEnvironment('APP_VERSION', defaultValue: '1.0.0');
-  static const homepage = 'https://github.com/ZiChuanLan/freebie-radar';
+  static const homepage = 'https://github.com/ZiChuanLan/Resource-radar';
 
   @override
   State<ProfilePage> createState() => _ProfilePageState();

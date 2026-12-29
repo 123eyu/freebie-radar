@@ -19,7 +19,7 @@ export default defineConfig({
       { text: "数据源", link: "/data-sources" },
       { text: "推送系统", link: "/push" },
       { text: "在线演示", link: "https://radar.zichuanlan.top" },
-      { text: "GitHub", link: "https://github.com/ZiChuanLan/freebie-radar" },
+      { text: "GitHub", link: "https://github.com/ZiChuanLan/Resource-radar" },
     ],
     sidebar: [
       {
@@ -82,13 +82,13 @@ export default defineConfig({
         ],
       },
     ],
-    socialLinks: [{ icon: "github", link: "https://github.com/ZiChuanLan/freebie-radar" }],
+    socialLinks: [{ icon: "github", link: "https://github.com/ZiChuanLan/Resource-radar" }],
     outline: { label: "本页目录", level: [2, 3] },
     docFooter: { prev: "上一篇", next: "下一篇" },
     lastUpdated: { text: "最后更新" },
     search: { provider: "local" },
     editLink: {
-      pattern: "https://github.com/ZiChuanLan/freebie-radar/edit/main/docs/:path",
+      pattern: "https://github.com/ZiChuanLan/Resource-radar/edit/main/docs/:path",
       text: "在 GitHub 上编辑此页",
     },
     footer: {

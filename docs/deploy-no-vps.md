@@ -35,7 +35,7 @@ curl -sS "$RADAR_URL/api/bot/items?limit=3&sort=score&personal=1" \
 本仓库内置的 `.github/workflows/static-radar.yml` 默认严格处于关闭状态：
 
 - 默认只有 `on: workflow_dispatch`（手动触发），`schedule` 定时块默认注释掉。
-- Job 级带有双重保护条件：`vars.ENABLE_STATIC_RADAR == 'true' && github.repository != 'ZiChuanLan/freebie-radar'`。
+- Job 级带有双重保护条件：`vars.ENABLE_STATIC_RADAR == 'true' && github.repository != 'ZiChuanLan/Resource-radar'`。
 - 因此合入主仓库后**不会**在主仓库自动定时运行、**不会**往主仓库提交数据、也**不会**擅自部署 Pages。
 
 ### 三步上手（Fork 仓库）

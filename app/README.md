@@ -172,7 +172,7 @@ flutter run            # 需要先起模拟器
 - 仓库根 `.gitignore` 里有 `/.app-keys/`，`app/android/.gitignore` 里有 `key.properties`、`**/*.jks`、`**/*.keystore`，
   双保险挡住误提交；路径本身在 git 仓库外不等于安全，别只靠路径。
 - CI 用的口令存在仓库 secrets：`ANDROID_KEYSTORE_BASE64`（jks 的 base64 单行）、`ANDROID_KEYSTORE_PASSWORD`、
-  `ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`。要改这四个值用 `gh secret set <名字> -R ZiChuanLan/freebie-radar`
+  `ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`。要改这四个值用 `gh secret set <名字> -R ZiChuanLan/Resource-radar`
   （值走 stdin，别在命令行回显）。
 
 ### 这个 key 丢了会怎样

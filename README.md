@@ -13,7 +13,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/ZiChuanLan/freebie-radar/releases"><img src="https://img.shields.io/github/v/tag/ZiChuanLan/freebie-radar?label=release&color=2563eb" alt="Release" /></a>
+    <a href="https://github.com/ZiChuanLan/Resource-radar/releases"><img src="https://img.shields.io/github/v/tag/ZiChuanLan/Resource-radar?label=release&color=2563eb" alt="Release" /></a>
     <a href="https://hub.docker.com/r/zichuanlan/freebie-radar"><img src="https://img.shields.io/docker/pulls/zichuanlan/freebie-radar?logo=docker&logoColor=white" alt="Docker Pulls" /></a>
     <a href="https://hub.docker.com/r/zichuanlan/freebie-radar"><img src="https://img.shields.io/docker/image-size/zichuanlan/freebie-radar/latest?logo=docker&logoColor=white&label=image" alt="Image Size" /></a>
     <img src="https://img.shields.io/badge/Node.js-%E2%89%A522.5-339933?logo=nodedotjs&logoColor=white" alt="Node.js" />
@@ -91,7 +91,7 @@ docker run -d --name radar --restart unless-stopped \
 用 compose 更省事（可固定版本、可带 FlareSolverr）：
 
 ```bash
-git clone https://github.com/ZiChuanLan/freebie-radar.git && cd freebie-radar
+git clone https://github.com/ZiChuanLan/Resource-radar.git && cd freebie-radar
 cp .env.example .env      # 填 ADMIN_TOKEN / 代理 / Telegram
 docker compose pull && docker compose up -d
 ```

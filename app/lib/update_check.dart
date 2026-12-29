@@ -10,9 +10,9 @@ import 'dart:io';
 ///
 /// GitHub API 要求带 `User-Agent`，否则直接 403，所以请求里显式设了一个。
 const String releasesListApi =
-    'https://api.github.com/repos/ZiChuanLan/freebie-radar/releases?per_page=20';
+    'https://api.github.com/repos/ZiChuanLan/Resource-radar/releases?per_page=20';
 const String releasesPageUrl =
-    'https://github.com/ZiChuanLan/freebie-radar/releases';
+    'https://github.com/ZiChuanLan/Resource-radar/releases';
 const Duration releaseCheckTimeout = Duration(seconds: 8);
 
 /// 一次 Release 里 App 关心的三样东西。

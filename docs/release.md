@@ -57,7 +57,7 @@ git push origin main --tags
 
 `zichuanlan/freebie-radar:v1.5.0`
 
-**Full Changelog**: https://github.com/ZiChuanLan/freebie-radar/compare/v1.4.0...v1.5.0
+**Full Changelog**: https://github.com/ZiChuanLan/Resource-radar/compare/v1.4.0...v1.5.0
 ```
 
 - CHANGELOG 版本标题也接受旧格式 `## 2026-12-07 · v1.5.0`。版本缺失或没有 `###` 小节时停止发版。

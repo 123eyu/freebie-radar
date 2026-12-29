@@ -17,7 +17,7 @@ outline: deep
 
 1) 环境检查：确认 docker 与 docker compose v2 可用、内存 ≥ 1GB、磁盘剩余 ≥ 2GB、8788 端口未被占用。
    缺 docker 就用官方脚本安装；装完 `docker compose version` 必须能打印版本。
-2) 取代码：git clone https://github.com/ZiChuanLan/freebie-radar.git /opt/freebie-radar
+2) 取代码：git clone https://github.com/ZiChuanLan/Resource-radar.git /opt/freebie-radar
    cd /opt/freebie-radar
 3) 配置：cp .env.example .env，然后只改这几项，其余保持默认——
    - ADMIN_TOKEN=<生成一个 24 位随机串，告诉我结果>
@@ -50,7 +50,7 @@ Goal: the service listens on 127.0.0.1:8788 and `curl http://127.0.0.1:8788/heal
 
 1) Preflight: check docker + docker compose v2, ≥ 1GB RAM, ≥ 2GB free disk, and that port 8788 is free.
    Install docker if missing; `docker compose version` must print a version afterwards.
-2) Get the code: git clone https://github.com/ZiChuanLan/freebie-radar.git /opt/freebie-radar
+2) Get the code: git clone https://github.com/ZiChuanLan/Resource-radar.git /opt/freebie-radar
    cd /opt/freebie-radar
 3) Configure: cp .env.example .env, then change only these (leave everything else at defaults) —
    - ADMIN_TOKEN=<generate a 24-char random string and report it>
@@ -112,4 +112,4 @@ AI 很容易在「容器起来了」就宣布完成，而实际上数据库迁�
 - 升级：`git pull && docker compose up -d --build`（SQLite 迁移自动完成，`./data` 不动）
 - 备份：整目录拷 `./data`（单文件 SQLite，WAL 模式，建议 `sqlite3 data/radar.db '.backup data/backup.db'` 做热备）
 - 反向代理要记得转发 `Host` 与 `X-Forwarded-For`，并在 `.env` 里把 `TRUST_PROXY=true` 打开（仅当反代会覆盖该头时）
-- 完整变量清单见 [`.env.example`](https://github.com/ZiChuanLan/freebie-radar/blob/main/.env.example)，公网安全边界见 [公网部署与安全边界](./security.md)
+- 完整变量清单见 [`.env.example`](https://github.com/ZiChuanLan/Resource-radar/blob/main/.env.example)，公网安全边界见 [公网部署与安全边界](./security.md)

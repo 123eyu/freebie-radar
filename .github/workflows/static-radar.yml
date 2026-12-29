@@ -44,7 +44,7 @@ jobs:
     # 双重开关：必须显式开启仓库变量，且禁止在主仓库自动消耗 Actions 配额或写出数据
     if: >-
       vars.ENABLE_STATIC_RADAR == 'true' &&
-      github.repository != 'ZiChuanLan/freebie-radar'
+      github.repository != 'ZiChuanLan/Resource-radar'
     runs-on: ubuntu-latest
     outputs:
       feed_count: ${{ steps.run.outputs.feed_count }}
@@ -118,7 +118,7 @@ jobs:
         # 默认不启用；Fork 开启 ENABLE_STATIC_RADAR_PAGES=true 且授予 contents: write 后才会推送 gh-pages
         if: >-
           vars.ENABLE_STATIC_RADAR_PAGES == 'true' &&
-          github.repository != 'ZiChuanLan/freebie-radar' &&
+          github.repository != 'ZiChuanLan/Resource-radar' &&
           inputs.dry_run != true
         run: |
           git config user.name "github-actions[bot]"

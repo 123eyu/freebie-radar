@@ -209,6 +209,6 @@ test("static-radar.yml: 默认仅手动触发且包含主仓库禁用守卫", ()
   );
   assert.ok(activeLines.some((line) => /^\s*workflow_dispatch\s*:/.test(line)));
   assert.ok(raw.includes("vars.ENABLE_STATIC_RADAR == 'true'"));
-  assert.ok(raw.includes("github.repository != 'ZiChuanLan/freebie-radar'"));
+  assert.ok(raw.includes("github.repository != 'ZiChuanLan/Resource-radar'"));
   assert.ok(raw.includes("vars.ENABLE_STATIC_RADAR_PAGES == 'true'"));
 });

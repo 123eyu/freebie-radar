@@ -9,7 +9,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/ZiChuanLan/freebie-radar/releases"><img src="https://img.shields.io/github/v/tag/ZiChuanLan/freebie-radar?label=release&color=2563eb" alt="Release" /></a>
+    <a href="https://github.com/ZiChuanLan/Resource-radar/releases"><img src="https://img.shields.io/github/v/tag/ZiChuanLan/Resource-radar?label=release&color=2563eb" alt="Release" /></a>
     <img src="https://img.shields.io/badge/Node.js-%E2%89%A522.5-339933?logo=nodedotjs&logoColor=white" alt="Node.js" />
     <a href="https://hub.docker.com/r/zichuanlan/freebie-radar"><img src="https://img.shields.io/docker/pulls/zichuanlan/freebie-radar?logo=docker&logoColor=white" alt="Docker Pulls" /></a>
     <a href="https://hub.docker.com/r/zichuanlan/freebie-radar"><img src="https://img.shields.io/docker/image-size/zichuanlan/freebie-radar/latest?logo=docker&logoColor=white&label=image" alt="Image Size" /></a>
@@ -123,7 +123,7 @@ docker run -d --name radar --restart unless-stopped \
 `.env` の `RADAR_IMAGE` でバージョンを固定すれば（`latest` / `v1.1.4` / git 短縮 SHA）、Compose はビルドせず pull します：
 
 ```bash
-git clone https://github.com/ZiChuanLan/freebie-radar.git
+git clone https://github.com/ZiChuanLan/Resource-radar.git
 cd freebie-radar
 
 # 任意：環境変数をコピーして編集（ADMIN_TOKEN 管理パスワード、Telegram プッシュ通知、AI など）
@@ -172,7 +172,7 @@ docker compose logs -f --tail 50
 ### 方法 2：ソースから実行（Node.js ≥ 22.5 + pnpm 10）
 
 ```bash
-git clone https://github.com/ZiChuanLan/freebie-radar.git
+git clone https://github.com/ZiChuanLan/Resource-radar.git
 cd freebie-radar
 
 pnpm install
@@ -200,7 +200,7 @@ pnpm dev:web    # フロントエンド Vite :5173（/api を 8788 へ自動プ�
 目標：サービスが 127.0.0.1:8788 で動作し、curl http://127.0.0.1:8788/health が {"ok":true,...} を返すこと。
 
 1) 環境チェック：docker と docker compose v2 が利用可能、メモリ ≥ 1GB、ディスク ≥ 2GB、8788 ポートが空いていること。docker が無ければインストールする。
-2) git clone https://github.com/ZiChuanLan/freebie-radar.git /opt/freebie-radar && cd /opt/freebie-radar
+2) git clone https://github.com/ZiChuanLan/Resource-radar.git /opt/freebie-radar && cd /opt/freebie-radar
 3) cp .env.example .env を実行し、次の 3 項目だけを変更する：ADMIN_TOKEN=<24 桁のランダム文字列を生成して報告>、TZ=Asia/Shanghai、BIND_ADDRESS=127.0.0.1
    （linux.do のような Cloudflare サイトを収集する場合はさらに：docker compose --profile cf up -d --build を実行し、
      .env に FLARESOLVERR_URL=http://flaresolverr:8191 を設定する）

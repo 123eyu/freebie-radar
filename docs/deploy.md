@@ -23,7 +23,7 @@ docker run -d --name radar --restart unless-stopped \
 用 compose 管理则把镜像版本写进 `.env`，`docker compose pull` 只拉取、不构建：
 
 ```bash
-git clone https://github.com/ZiChuanLan/freebie-radar.git
+git clone https://github.com/ZiChuanLan/Resource-radar.git
 cd freebie-radar
 cp .env.example .env
 # 可选：固定版本而非 latest（默认 zichuanlan/freebie-radar:latest）
@@ -37,7 +37,7 @@ docker compose up -d
 ### 从源码构建
 
 ```bash
-git clone https://github.com/ZiChuanLan/freebie-radar.git
+git clone https://github.com/ZiChuanLan/Resource-radar.git
 cd freebie-radar
 
 # 可选：复制并编辑环境变量（配置 ADMIN_TOKEN / Telegram 推送 / 代理等）

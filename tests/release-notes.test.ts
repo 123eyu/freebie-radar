@@ -15,7 +15,7 @@ const changes = [
   "修复：", "", "- 修复回调", "", "迁移：备份数据。", "",
 ].join("\n");
 const header = "## v1.6.0 — 2026-12-08";
-const repo = "https://github.com/ZiChuanLan/freebie-radar";
+const repo = "https://github.com/ZiChuanLan/Resource-radar";
 const addCommit = `* feat(auth): 登录选项 · [1234567](${repo}/commit/1234567)`;
 const fixCommit = `* fix(auth): 修复回调 · [abcdef0](${repo}/commit/abcdef0)`;
 const changelog = changelogSection(`${header}\n\n${changes}`, tag);

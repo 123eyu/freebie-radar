@@ -24,7 +24,7 @@ concurrency:
 jobs:
   check:
     if: >-
-      github.repository == 'ZiChuanLan/freebie-radar' &&
+      github.repository == 'ZiChuanLan/Resource-radar' &&
       (github.event_name == 'workflow_dispatch' ||
        (github.event.workflow_run.conclusion == 'success' &&
         github.event.workflow_run.event == 'push' &&
@@ -75,7 +75,7 @@ jobs:
   apk:
     needs: check
     if: >-
-      github.repository == 'ZiChuanLan/freebie-radar' &&
+      github.repository == 'ZiChuanLan/Resource-radar' &&
       (github.event_name == 'workflow_dispatch' ||
        (github.event.workflow_run.conclusion == 'success' &&
         github.event.workflow_run.event == 'push' &&

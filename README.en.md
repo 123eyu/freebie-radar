@@ -100,7 +100,7 @@ docker run -d --name radar --restart unless-stopped \
 Or pin a version through `RADAR_IMAGE` in `.env` (`latest` / `v1.1.4` / a git short SHA) so Compose pulls instead of building:
 
 ```bash
-git clone https://github.com/ZiChuanLan/freebie-radar.git
+git clone https://github.com/ZiChuanLan/Resource-radar.git
 cd freebie-radar
 
 # Optional: customize ADMIN_TOKEN, Telegram bot, proxy, AI, etc.
@@ -148,7 +148,7 @@ Data persists in `./data/radar.db` (mounted at `/data/radar.db`). Upgrades: `doc
 ### From Source (Node.js ≥ 22.5 + pnpm 10)
 
 ```bash
-git clone https://github.com/ZiChuanLan/freebie-radar.git
+git clone https://github.com/ZiChuanLan/Resource-radar.git
 cd freebie-radar
 
 pnpm install
@@ -176,7 +176,7 @@ Deploy freebie-radar (a self-hosted resource radar) on this server, following th
 Goal: the service listens on 127.0.0.1:8788 and curl http://127.0.0.1:8788/health returns {"ok":true,...}.
 
 1) Preflight: docker + docker compose v2 available, >= 1GB RAM, >= 2GB free disk, port 8788 free; install docker if missing.
-2) git clone https://github.com/ZiChuanLan/freebie-radar.git /opt/freebie-radar && cd /opt/freebie-radar
+2) git clone https://github.com/ZiChuanLan/Resource-radar.git /opt/freebie-radar && cd /opt/freebie-radar
 3) cp .env.example .env and change only: ADMIN_TOKEN=<generate a 24-char random string and report it>, TZ=Asia/Shanghai, BIND_ADDRESS=127.0.0.1
    (to collect Cloudflare sources like linux.do add: docker compose --profile cf up -d --build
     and set FLARESOLVERR_URL=http://flaresolverr:8191 in .env)
