@@ -1,5 +1,5 @@
 import { Suspense, useEffect, useRef } from "react";
-import { ChevronRight, Compass, Github, LayoutGrid, Loader2, RefreshCw, Settings2 } from "lucide-react";
+import { ChevronRight, Compass, Github, LayoutGrid, Loader2, RefreshCw } from "lucide-react";
 import { AdminGate, AdminStatusBar } from "./components/AdminGate.tsx";
 import { AppShell } from "./components/AppShell.tsx";
 import { FeedWorkspace } from "./components/FeedWorkspace.tsx";
@@ -145,15 +145,6 @@ export function App() {
                   <Compass size={14} aria-hidden="true" /> {t("主题阅读")}
                 </button>
               </div>
-            {tab === "topics" && (
-              <button
-                type="button"
-                onClick={() => window.dispatchEvent(new Event("radar:open-topic-manager"))}
-                className="inline-flex min-h-[36px] items-center gap-1 text-[12px] font-medium text-ink-500 hover:text-accent"
-              >
-                <Settings2 size={13} aria-hidden="true" /> {t("主题管理")}
-              </button>
-            )}
             </div>
           )}
           {/* 懒加载的面板首次进入时给一个轻量占位，避免整页闪白 */}

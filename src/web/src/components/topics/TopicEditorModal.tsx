@@ -51,7 +51,7 @@ function KeywordChips({ label, value, onChange, placeholder }: { label: string; 
           }}
           onBlur={() => { if (input.trim()) add(input); }}
           placeholder={placeholder}
-          className="min-w-[120px] flex-1 bg-transparent text-[12px] text-ink-900 outline-none placeholder:text-ink-400"
+          className="min-w-[200px] flex-1 bg-transparent text-[12px] text-ink-900 outline-none placeholder:text-ink-400"
         />
       </div>
     </div>

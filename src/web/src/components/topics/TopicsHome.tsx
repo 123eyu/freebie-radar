@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowUpRight, Compass, LayoutList, Loader2, Plus, Settings2, Sparkles } from "lucide-react";
 import { DEFAULT_TOPICS_CONFIG, type DefaultHome, type TopicDef, type TopicsConfig } from "../../../../shared/topics.ts";
 import { adminAuthHeaders } from "../../lib/auth.ts";
-import { categoryLabel, timeAgo } from "../../lib/sources.ts";
+import { categoryLabelForPreset, timeAgo } from "../../lib/sources.ts";
 import { sourceName } from "../../lib/sourceNames.ts";
 import { cleanDisplaySummary } from "../../lib/displaySummary.ts";
 import { t } from "../../lib/i18n.ts";
@@ -314,7 +314,7 @@ export function TopicsHome({ sources, adminReady, onOpenItem, onRequireAuth, not
         <div className="space-y-4">
           {items.map((item) => {
             const summary = cleanDisplaySummary(item.summary, item.title);
-            const cat = item.category ? categoryLabel(item.category) : "";
+            const cat = item.category ? categoryLabelForPreset(item.category, "info") : "";
             const related = relatedMap[item.id];
             return (
               <article key={item.id} className="rounded-lg border border-ink-200 bg-surface p-5 transition-colors hover:border-ink-300 sm:p-6">
