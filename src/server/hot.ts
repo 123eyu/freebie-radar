@@ -1,4 +1,4 @@
-import { all, get, dbRevision } from "./db.ts";
+import { all, get } from "./db.ts";
 import { TitleDeduper } from "./enrich/dedup.ts";
 
 /** 通用虚词 + 福利域里的「无信息量」词：这类词每条标题都有，进词云只会淹没真正的热点 */
@@ -12,7 +12,7 @@ const CJK_STOP = new Set(
     "建议 推荐 官方 活动 时间 问题 内容 东西 进行 通过 东西 真的 非常 特别 完全 一直 还是 也是 都有 " +
     "没用 有用 有人 有点 一点 很多 不少 几个 两个 三个 一次 两次 免费获取 免费下载 免费试用 " +
     "剩余 剩余名额 价值 哪些 一台 到底 名额 现车 入口 直达 秒 元 月 年 个 张 只 份 次 天 小时 分钟 " +
-    "真的 心里 心碎 为何 是不是 有没有 能不能 要不要 怎么样 什么样 一句话 全程 全新 全新上线"
+    "真的 心里 心碎 为何 是不是 有没有 能不能 要不要 怎么样 什么样 一句话 全程 全新 全新上线 表示 记者 编辑"
   ).split(/\s+/),
 );
 
@@ -59,7 +59,7 @@ export function tokenize(title: string): string[] {
 }
 
 export type HotScope = "all" | "deals" | "news" | "info";
-export type HotWord = { w: string; n: number; prev: number; delta: number };
+export type HotWord = { w: string; n: number; prev: number; delta: number; rank: number };
 export type HotBucket = { key: string; n: number; prev: number; delta: number };
 
 export type HotTopItem = {
@@ -128,7 +128,7 @@ function bump(map: Map<string, HotBucket>, key: string, inCurrent: boolean) {
 function bumpWord(map: Map<string, HotWord>, w: string, inCurrent: boolean) {
   let row = map.get(w);
   if (!row) {
-    row = { w, n: 0, prev: 0, delta: 0 };
+    row = { w, n: 0, prev: 0, delta: 0, rank: 0 };
     map.set(w, row);
   }
   if (inCurrent) row.n += 1;
@@ -164,23 +164,32 @@ function clusterDedupe(rows: Row[]): Array<{ row: Row; count: number }> {
   return [...groups.values()];
 }
 
-const cache = new Map<string, HotReport>();
+const CACHE_TTL_MS = 5 * 60 * 1000;
+const MAX_CACHE = 32;
+const cache = new Map<string, { at: number; report: HotReport }>();
+
+/** 测试钩子：改库后需要立刻重算报告时清缓存。 */
+export function clearHotCache(): void {
+  cache.clear();
+}
 
 /**
  * `hiddenCategories` 是**调用方**的可见性口径（公开站未登录访客 = `GUEST_HIDDEN_CATEGORIES`）。
- * 报告有 10 分钟缓存，所以隐藏口径必须进 bucket key：否则游客的过滤结果会发给登录用户，
- * 或者反过来把已过滤的「空热点」缓存给所有人。
+ * 纯 TTL 缓存（默认 5 分钟），key 不再绑定 dbRevision()：采集进程持续写库时也能稳定命中，
+ * 不再每次同步跑多轮 TitleDeduper 卡住事件循环。
  */
 export function buildHotReport(windowHours = 24, rawScope?: string, hiddenCategories: string[] = []): HotReport {
   const hours = Math.min(Math.max(Math.round(windowHours), 1), 168);
   const scope = normalizeScope(rawScope);
   const hidden = [...new Set(hiddenCategories)].sort();
   const now = new Date();
-  const bucket = `${hours}:${scope}:${Math.floor(now.getTime() / 600_000)}:${dbRevision()}:${hidden.join(",")}`;
-  const hit = cache.get(bucket);
-  if (hit) return hit;
-  if (cache.size > 8) cache.clear();
-
+  const bucket = `${hours}|${scope}|${hidden.join(",")}`;
+  const entry = cache.get(bucket);
+  if (entry && now.getTime() - entry.at < CACHE_TTL_MS) return entry.report;
+  if (cache.size >= MAX_CACHE) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
   const to = now.toISOString();
   const from = new Date(now.getTime() - hours * 3_600_000).toISOString();
 
@@ -190,6 +199,7 @@ export function buildHotReport(windowHours = 24, rawScope?: string, hiddenCatego
             COALESCE(published_at, first_seen_at) AS publishedAt
        FROM items
       WHERE status = 'active'
+        AND deleted_at IS NULL
         AND (ai_keep = 1 OR ai_keep IS NULL)
         AND (kind IS NULL OR kind != 'noise')
         AND COALESCE(published_at, first_seen_at) >= ?` +
@@ -234,7 +244,7 @@ export function buildHotReport(windowHours = 24, rawScope?: string, hiddenCatego
     .filter((w) => w.n >= 1 && (w.n >= 2 || w.prev >= 2))
     .sort((a, b) => rank(b) - rank(a) || a.w.localeCompare(b.w))
     .slice(0, TOP_WORDS)
-    .map((w) => ({ w: w.w, n: w.n, prev: w.prev, delta: w.n - w.prev }));
+    .map((w) => ({ w: w.w, n: w.n, prev: w.prev, delta: w.n - w.prev, rank: rank(w) }));
 
   const bucketList = (m: Map<string, HotBucket>) =>
     [...m.entries()]
@@ -272,8 +282,12 @@ export function buildHotReport(windowHours = 24, rawScope?: string, hiddenCatego
     }));
 
   // 「热点新闻与行业资讯」：重要新闻、经济股票、科技前沿与开源项目（同样跨源去重）
+const NEWS_CATEGORY_SET = new Set(["finance", "tech", "stock", "news", "ai", "dev", "hardware", "security", "opensource", "software"]);
+const TOP_NEWS_EXCLUDED_SOURCES = new Set(["rss-smzdm"]);
+
   const newsCandidates = rawCurrent.filter((r) => {
     const k = r.kind ?? "freebie";
+    if (TOP_NEWS_EXCLUDED_SOURCES.has(r.source_id) || !r.category || !NEWS_CATEGORY_SET.has(r.category)) return false;
     if (scope === "news") return k === "news";
     if (scope === "info") return k === "info" || k === "opensource";
     return k === "news" || k === "info" || k === "opensource";
@@ -314,7 +328,7 @@ export function buildHotReport(windowHours = 24, rawScope?: string, hiddenCatego
     top,
     topNews,
   };
-  cache.set(bucket, report);
+  cache.set(bucket, { at: now.getTime(), report });
   return report;
 }
 
@@ -366,6 +380,7 @@ export function sourceQuality(sinceDays = 7): {
        LEFT JOIN items i
          ON i.source_id = s.id
         AND i.status = 'active'
+        AND i.deleted_at IS NULL
         AND COALESCE(i.published_at, i.first_seen_at) >= ?
       GROUP BY s.id
       ORDER BY s.id`,

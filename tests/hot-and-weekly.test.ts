@@ -10,7 +10,7 @@ process.env.ADMIN_TOKEN = "";
 const { migrate, run, get, closeDb } = await import("../src/server/db.ts");
 const { ensureSources } = await import("../src/server/collectors/index.ts");
 const { registerApi } = await import("../src/server/routes.ts");
-const { buildHotReport, sourceQuality } = await import("../src/server/hot.ts");
+const { buildHotReport, clearHotCache, sourceQuality } = await import("../src/server/hot.ts");
 const { lastDigests, pickDaily, runWeekly, weekKey } = await import("../src/server/digest.ts");
 
 const app = new Hono();
@@ -212,13 +212,14 @@ test("aiStats & /api/ai/live：屏蔽词跳过单列计数，最近样本按 ai_
 
 test("buildHotReport：最值得抢严格排除新闻/资讯/二手，对同事件去重并单独输出 topNews", async () => {
   run("DELETE FROM items");
+  clearHotCache();
   const now = new Date().toISOString();
   insertItem({ sourceId: "linuxdo-welfare", title: "天翼云免费领 4核8G 云电脑", category: "cloud", kind: "freebie", score: 95, aiQuality: 5, publishedAt: now });
   insertItem({ sourceId: "rss-nodeseek", title: "DediRock 黑五特价 $10/年 VPS", category: "vps", kind: "deal", score: 86, aiQuality: 4, publishedAt: now });
   insertItem({ sourceId: "rss-nodeseek", title: "出 懒猫家宽 1折账号转让", category: "trade", kind: "deal", score: 88, aiQuality: 5, publishedAt: now });
   insertItem({ sourceId: "rss-ithome", title: "2026 商保创新药目录扩容，百万元 CAR-T 抗癌药入选，患者自付下降", category: "news", kind: "news", score: 68, aiQuality: 5, publishedAt: now });
-  insertItem({ sourceId: "rss-smzdm", title: "129万一针的CAR-T首次进医保，降至30万？", category: "news", kind: "news", score: 63, aiQuality: 5, publishedAt: now });
-  insertItem({ sourceId: "rss-smzdm", title: "首款CAR-T进医保，其他CAR-T患者怎么办", category: "news", kind: "news", score: 63, aiQuality: 5, publishedAt: now });
+  insertItem({ sourceId: "rss-chinanews-world", title: "129万一针的CAR-T首次进医保，降至30万？", category: "news", kind: "news", score: 63, aiQuality: 5, publishedAt: now });
+  insertItem({ sourceId: "rss-ithome", title: "首款CAR-T进医保，其他CAR-T患者怎么办", category: "news", kind: "news", score: 63, aiQuality: 5, publishedAt: now });
   insertItem({ sourceId: "rss-wallstreetcn", title: "Anthropic 冲刺 IPO 估值超万亿美元", category: "stock", kind: "info", score: 70, aiQuality: 4, publishedAt: now });
 
   const allReport = buildHotReport(24, "all");
@@ -243,4 +244,27 @@ test("buildHotReport：最值得抢严格排除新闻/资讯/二手，对同事�
   const relRes = await app.request(`/api/items/${itemsJson.items[0]!.id}/related`);
   const relJson = (await relRes.json()) as { items: { id: number }[] };
   assert.equal(relJson.items.length, 2);
+
+  // A-2：topNews 排除导购源与非资讯分类；科技 info 允许进入；words 带 rank；deleted_at 不入报告
+  assert.ok(allReport.words.every((w) => w.rank === w.n * 2 + Math.max(0, w.n - w.prev)));
+  const smzdmNews = insertItem({ sourceId: "rss-smzdm", title: "CAR-T 医保选购攻略与优惠券推荐", category: "news", kind: "news", score: 99, aiQuality: 5, publishedAt: now });
+  const vpsNews = insertItem({ sourceId: "rss-ithome", title: "某 VPS 商家黑五促销", category: "vps", kind: "info", score: 99, aiQuality: 5, publishedAt: now });
+  const techInfo = insertItem({ sourceId: "rss-ithome", title: "国产大模型发布重大技术突破", category: "tech", kind: "info", score: 90, aiQuality: 5, publishedAt: now });
+  const deletedNews = insertItem({ sourceId: "rss-ithome", title: "已软删的科技要闻", category: "tech", kind: "news", score: 99, aiQuality: 5, publishedAt: now });
+  run("UPDATE items SET deleted_at=? WHERE id=?", now, deletedNews);
+  clearHotCache();
+  const filtered = buildHotReport(24, "all");
+  const newsIds = filtered.topNews.map((t) => t.id);
+  assert.ok(!newsIds.includes(smzdmNews), "rss-smzdm 不进 topNews");
+  assert.ok(!newsIds.includes(vpsNews), "非资讯白名单分类不进 topNews");
+  assert.ok(!newsIds.includes(deletedNews), "软删条目不进热点报告");
+  assert.ok(newsIds.includes(techInfo), "白名单分类的科技 info 可进 topNews");
+  assert.ok(filtered.words.every((w) => w.rank === w.n * 2 + Math.max(0, w.n - w.prev)));
+
+  // 纯 TTL 缓存：写库后 5 分钟内仍命中旧报告；清缓存后重算
+  insertItem({ sourceId: "rss-ithome", title: "新写入的芯片要闻", category: "tech", kind: "news", score: 99, aiQuality: 5, publishedAt: now });
+  const cached = buildHotReport(24, "all");
+  assert.equal(cached.scanned, filtered.scanned, "采集写库不得击穿 5 分钟 TTL 缓存");
+  clearHotCache();
+  assert.ok(buildHotReport(24, "all").scanned > cached.scanned);
 });

@@ -16,6 +16,7 @@ process.env.TELEGRAM_PROXY = "";
 process.env.PUBLIC_BASE_URL = "http://localhost";
 
 const { migrate, run, get, closeDb } = await import("../src/server/db.ts");
+const { clearHotCache } = await import("../src/server/hot.ts");
 const { registerApi } = await import("../src/server/routes.ts");
 const { ensureSources } = await import("../src/server/collectors/index.ts");
 const { WindowLimiter, registerSecurity } = await import("../src/server/security.ts");
@@ -353,6 +354,7 @@ test("游客可见性：RSS / 日报 / 详情 / 导出都不会绕过隐藏分�
     "2026-01-01", JSON.stringify([201, 202, 203, 204]), JSON.stringify({ text: digestText }), guestStamp,
   );
 
+  clearHotCache();
   // 1) 列表：既有口径（一直是对的，作为对照）
   const list = (await (await app.request("/api/items?merge=0&limit=200")).json()) as { items: { id: number }[] };
   const listIds = list.items.map((item) => item.id);
@@ -415,7 +417,7 @@ test("游客可见性：RSS / 日报 / 详情 / 导出都不会绕过隐藏分�
   assert.equal(guestHot.categories.some((row) => row.key === "pan" || row.key === "course"), false);
   // 对话的另一侧：同一时刻、同一窗口，登录用户仍能看到（缓存不能把游客的过滤结果发给他）
   const accountHot = (await (await app.request("/api/hot?hours=24", { headers: { cookie: cookies[0]! } })).json()) as HotBody;
-  assert.ok(JSON.stringify([accountHot.top, accountHot.topNews]).includes("网盘资源：全套公开课视频"));
+  assert.ok(accountHot.categories.some((row) => row.key === "pan" || row.key === "course"), "登录用户仍能看到隐藏分类的统计（topNews 已排除非资讯分类）");
 });
 
 /**
