@@ -139,6 +139,7 @@ export function FeedWorkspace({ controller }: { controller: FeedController }) {
                 onView={updateViewMode}
                 showSummary={showRowSummary}
                 canToggleSummary={viewMode === "compact"}
+                summaryToggleEditorial={preset === "news" || preset === "info" || preset === "opensource"}
                 onToggleSummary={toggleRowSummary}
                 canMarkRead={personalStateReady && visible.some((item) => !item.read)}
                 onMarkRead={() => void markVisibleRead()}

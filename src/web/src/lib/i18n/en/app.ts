@@ -196,6 +196,7 @@ export const EN_APP: Record<string, string> = {
   "未读": "Unread",
   "展开或收起每条资源的 AI 摘要，不影响筛选结果": "Expand or collapse the AI summary for each item; filters are unaffected",
   "显示摘要": "Show summary",
+  "隐藏摘要": "Hide summary",
   "个性化排序（实验）": "Personalized ranking (experimental)",
   "按你的收藏、点赞与打开记录微调顺序": "Fine-tune the order from your stars, likes and opened items",
   "个性化排序只在「高分」排序下生效，切到「高分」后可开启": "Personalized ranking only applies to the Score sort; switch to Score to enable it",

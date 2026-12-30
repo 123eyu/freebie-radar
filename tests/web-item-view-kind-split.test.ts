@@ -113,6 +113,20 @@ test("CompactRow 存量 info（目标2028或2029）：不渲染 1096 天后截�
   assert.ok(html.includes("分阶段建设目标"));
 });
 
+
+test("FeedToolbar 开关文案按频道区分：福利叫显示/隐藏摘要，资讯叫显示/隐藏 AI 判词", async () => {
+  const { FeedToolbar } = (await tsImport("../src/web/src/components/FeedToolbar.tsx", import.meta.url)) as typeof import("../src/web/src/components/FeedToolbar.tsx");
+  const renderToolbar = (editorial: boolean, showSummary: boolean) => renderToStaticMarkup(createElement(FeedToolbar, {
+    policyLabels: [], loading: false, total: 0, view: "compact", onView: noop,
+    showSummary, canToggleSummary: true, summaryToggleEditorial: editorial, onToggleSummary: noop,
+    canMarkRead: false, onMarkRead: noop, personal: false, canPersonalize: false,
+    personalAvailable: false, onTogglePersonal: noop,
+  }));
+  assert.ok(renderToolbar(false, false).includes("显示摘要") && !renderToolbar(false, false).includes("AI 判词"));
+  assert.ok(renderToolbar(false, true).includes("隐藏摘要"));
+  assert.ok(renderToolbar(true, false).includes("显示 AI 判词"));
+  assert.ok(renderToolbar(true, true).includes("隐藏 AI 判词"));
+});
 test("CompactRow 开关：摘要为空才回退 AI 判词，福利行仍保留倒计时与来源数", () => {
   const emptySummaryNews = makeItem({ summary: null });
   assert.ok(!compactHtml(emptySummaryNews).includes("白宫官员称该消息属时政报道"), "未开开关不显示 ai.reason");

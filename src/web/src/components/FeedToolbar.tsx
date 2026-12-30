@@ -4,7 +4,7 @@ import type { FeedPersonalMeta } from "../types.ts";
 import { t } from "../lib/i18n.ts";
 
 /** One calm row: what this channel enforces, how many items, how to view them, and the rare actions. */
-export function FeedToolbar({ policyLabels, loading, total, view, onView, showSummary, canToggleSummary, onToggleSummary, canMarkRead, onMarkRead, personal, canPersonalize, personalAvailable, personalSuspended = false, onTogglePersonal, personalMeta, onOpenPreferences }: {
+export function FeedToolbar({ policyLabels, loading, total, view, onView, showSummary, canToggleSummary, summaryToggleEditorial = false, onToggleSummary, canMarkRead, onMarkRead, personal, canPersonalize, personalAvailable, personalSuspended = false, onTogglePersonal, personalMeta, onOpenPreferences }: {
   policyLabels: string[];
   loading: boolean;
   total: number;
@@ -12,6 +12,7 @@ export function FeedToolbar({ policyLabels, loading, total, view, onView, showSu
   onView: (view: FeedView) => void;
   showSummary: boolean;
   canToggleSummary: boolean;
+  summaryToggleEditorial?: boolean;
   onToggleSummary: () => void;
   canMarkRead: boolean;
   onMarkRead: () => void;
@@ -70,7 +71,7 @@ export function FeedToolbar({ policyLabels, loading, total, view, onView, showSu
       <details className="feed-more">
         <summary aria-label={t("更多操作")} title={t("更多操作")}><MoreHorizontal size={16} aria-hidden="true" /></summary>
         <div className="feed-more-menu">
-          {canToggleSummary && <button type="button" aria-pressed={showSummary} onClick={onToggleSummary}>{t(showSummary ? "隐藏 AI 判词" : "显示 AI 判词")}</button>}
+          {canToggleSummary && <button type="button" aria-pressed={showSummary} onClick={onToggleSummary}>{t(summaryToggleEditorial ? (showSummary ? "隐藏 AI 判词" : "显示 AI 判词") : (showSummary ? "隐藏摘要" : "显示摘要"))}</button>}
           {canPersonalize && <button type="button" aria-pressed={personal} disabled={!personalAvailable} onClick={onTogglePersonal} title={personalSuspended ? t("站点已暂停个人功能") : personalAvailable ? t("按你的收藏、点赞与打开记录微调顺序") : t("个性化排序只在「高分」排序下生效，切到「高分」后可开启")}>{t("个性化排序（实验）")}</button>}
           {canPersonalize && onOpenPreferences && <button type="button" onClick={onOpenPreferences}>{t("偏好画像与权重微调")}</button>}
           <button type="button" disabled={!canMarkRead} onClick={onMarkRead}>{t("标已读")}</button>
