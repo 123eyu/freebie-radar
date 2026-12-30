@@ -16,7 +16,7 @@ const { saveAiSettings } = await import("../src/server/enrich/ai-settings.ts");
 const { saveClassificationSettings } = await import("../src/server/classification-settings.ts");
 const { rssCollector } = await import("../src/server/collectors/rss.ts");
 const { applyChannelQuery } = await import("../src/shared/channel-query.ts");
-const { buildHotReport } = await import("../src/server/hot.ts");
+const { buildHotReport, clearHotCache } = await import("../src/server/hot.ts");
 const app = new Hono();
 const now = new Date().toISOString();
 const flight = "全美航班停飞4小时，普通旅客当天实际遇到了什么";
@@ -29,12 +29,14 @@ const seed = (sourceId: string, externalId: string, title: string, category = "o
   return get<{ id: number }>("SELECT id FROM items WHERE source_id=? AND external_id=?", sourceId, externalId)!.id;
 };
 
-test("新闻无促销证据：导购源、用途提示、错误 AI news/deal 都不能强制变成好价", () => {
+test("新闻无促销证据：导购/促销不进 news，非权威编辑型报道按新口径保留 news", () => {
+  const promo = "RTX 5090 显卡史低促销，优惠券立减 200 元";
   for (const sourceId of ["rss-smzdm", "rss-lowendtalk", "rss-ithome", "linuxdo-welfare"]) {
-    assert.equal(guessKind({ title: flight, sourceId, kindHint: "deal" }), "info");
-    assert.equal(resolveKind("news", true, { title: flight, sourceId }), "info");
-    assert.equal(resolveKind("deal", true, { title: flight, sourceId, obtain: "paid", price: 500 }), "info");
+    assert.equal(guessKind({ title: promo, sourceId, kindHint: "deal" }), "deal");
+    assert.equal(resolveKind("news", true, { title: promo, sourceId }), "info", promo);
+    assert.equal(resolveKind("deal", true, { title: flight, sourceId, obtain: "paid", price: 500 }), "news");
   }
+  assert.equal(resolveKind("news", true, { title: flight, sourceId: "rss-ithome" }), "news");
   assert.equal(resolveKind("deal", true, { title: flight, sourceId: "rss-chinanews-world" }), "news");
   assert.equal(guessKind({ title: "某公司财报收入 $500 亿", sourceId: "rss-smzdm", price: 500 }), "info");
   assert.equal(resolveKind("freebie", true, { title: "AI 额度到底够不够", sourceId: "rss-ithome" }), "info");
@@ -84,7 +86,7 @@ test("固定分类可在管理端解除，新条目恢复自动识别，不被�
   assert.equal(bad.status, 400);
 });
 
-test("固定分类在重采与 AI 审核后仍生效，AI 原判新闻也按证据纠正", async () => {
+test("固定分类在重采与 AI 审核后仍生效，AI 原判新闻按证据保留 news", async () => {
   run("UPDATE sources SET config=? WHERE id='linuxdo-resource'", '{"categoryId":14,"fixedCategory":"pan"}');
   ingestItems("linuxdo-resource", [{ externalId: "new-share", url: "https://example.com/new-share", title: "领取 AI 课程软件资料", publishedAt: now }]);
   const shareId = get<{ id: number }>("SELECT id FROM items WHERE external_id='new-share'")!.id;
@@ -101,7 +103,7 @@ test("固定分类在重采与 AI 审核后仍生效，AI 原判新闻也按证�
   try {
     await reviewFreshNow([{ itemId: shareId, sourceId: "linuxdo-resource", title: "领取 AI 课程软件资料", summary: "", url: "https://example.com/new-share" }, { itemId: flightId, sourceId: "rss-smzdm", title: flight, summary: "", url: "https://example.com/flight-ai" }]);
     assert.equal(get<{ category: string }>("SELECT category FROM items WHERE id=?", shareId)!.category, "pan");
-    assert.equal(get<{ kind: string }>("SELECT kind FROM items WHERE id=?", flightId)!.kind, "info");
+    assert.equal(get<{ kind: string }>("SELECT kind FROM items WHERE id=?", flightId)!.kind, "news", "编辑型突发报道不再被非权威白名单强压成 info");
     assert.ok(prompts.every((prompt) => prompt.includes("全美航班停飞") && prompt.includes("必须有可参与")));
   } finally { saveAiSettings({ enabled: false }); globalThis.fetch = originalFetch; }
   ingestItems("linuxdo-resource", [{ externalId: "new-share", url: "https://example.com/new-share", title: "领取 软件授权与 AI 资料", publishedAt: now }]);
@@ -145,17 +147,17 @@ test("分类检查 dry-run 不写库，管理端可试算/开关/修复误分且
   const id = seed("rss-smzdm", "flight-legacy", flight, "news", "deal");
   run("UPDATE items SET ai=? WHERE id=?", JSON.stringify({ kind: "deal", category: "news", keep: true }), id);
   const audit = reclassifyStoredItems("all", { dryRun: true, sourceId: "rss-smzdm" });
-  assert.ok(audit.samples.some((s) => s.id === id && s.toKind === "info"));
+  assert.ok(audit.samples.some((s) => s.id === id && s.toKind === "news"));
   assert.equal(get<{ kind: string }>("SELECT kind FROM items WHERE id=?", id)!.kind, "deal");
   const preview = await app.request("/api/admin/classification/preview", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ title: flight, sourceId: "rss-smzdm", aiKind: "deal" }) });
   assert.equal(preview.status, 200);
-  assert.equal(((await preview.json()) as { finalKind: string }).finalKind, "info");
+  assert.equal(((await preview.json()) as { finalKind: string }).finalKind, "news");
   const setting = await app.request("/api/admin/classification", { method: "PATCH", headers: { "content-type": "application/json" }, body: '{"guardEnabled":false}' });
   assert.equal(setting.status, 200); assert.equal(getSourceHints("rss-smzdm").guardEnabled, false);
   saveClassificationSettings(true);
   const repair = await app.request("/api/admin/classification/reclassify", { method: "POST", headers: { "content-type": "application/json" }, body: '{"sourceId":"rss-smzdm"}' });
   assert.equal(repair.status, 200);
-  assert.equal(get<{ kind: string }>("SELECT kind FROM items WHERE id=?", id)!.kind, "info");
+  assert.equal(get<{ kind: string }>("SELECT kind FROM items WHERE id=?", id)!.kind, "news");
   assert.equal(JSON.parse(get<{ ai: string }>("SELECT ai FROM items WHERE id=?", id)!.ai).classificationCorrection.previousKind, "deal");
 });
 
@@ -229,14 +231,19 @@ test("人工分类在 AI 重审时保持，恢复自动能使用最新 AI 结论
   assert.equal(get<{ ai_keep: number }>("SELECT ai_keep FROM items WHERE id=?", id)!.ai_keep, 0);
 });
 
-test("人工移动后热点缓存与 RSS ETag 立即更新", async () => {
+test("人工移动后 RSS ETag 立即更新；热点缓存为纯 TTL 5 分钟，清缓存后重算", async () => {
+  clearHotCache();
   const id = seed("linuxdo-welfare", "manual-cache", "免费领取缓存测试许可证", "software", "freebie");
   const before = buildHotReport(24);
   const feed = await app.request("/rss.xml?source=linuxdo-welfare");
   const etag = feed.headers.get("etag");
   await app.request(`/api/admin/items/${id}/classification`, { method: "PATCH", headers: { "content-type": "application/json" }, body: '{"category":"course","kind":"info"}' });
+  // 写库不再击穿热点 TTL 缓存（采集进程持续入库时 /api/hot 才能稳定命中）
+  const cached = buildHotReport(24);
+  assert.equal(cached.scanned, before.scanned);
+  assert.ok(cached.top.some((item) => item.id === id), "TTL 内仍命中移动前的热点报告");
+  clearHotCache();
   const after = buildHotReport(24);
-  assert.notEqual(before, after);
   assert.ok(!after.top.some((item) => item.id === id));
   const updated = await app.request("/rss.xml?source=linuxdo-welfare", { headers: { "if-none-match": etag! } });
   assert.equal(updated.status, 200);
@@ -280,4 +287,22 @@ test("修复/重分类走同一道白嫖证据闸：已入库的测评文能被�
   reclassifyStoredItems("all", { sourceId: "rss-smzdm" });
   // kind 必须离开 freebie（真福利频道只收 kind=freebie，obtain 单独存在不会漏进来）
   assert.equal(get<{ kind: string }>("SELECT kind FROM items WHERE id=?", id)!.kind, "info");
+});
+
+test("A-2 解开 news 时政锁：科技重大发布保留 news，导购/促销与免费领取不受影响", () => {
+  const techRelease = "华为发布昇腾新一代 AI 芯片，发布会披露重大技术突破";
+  assert.equal(resolveKind("news", true, { title: techRelease, sourceId: "rss-ithome", category: "hardware", kindHint: "info" }), "news");
+  const modelRelease = "OpenAI 发布会公布新一代大模型，重大安全漏洞与数据泄露引发关注";
+  assert.equal(resolveKind("news", true, { title: modelRelease, sourceId: "rss-qbitai", category: "ai", kindHint: "info" }), "news");
+  // 导购/促销标题在 rss-smzdm 上不会成为 news
+  for (const title of ["RTX 5090 史低促销，优惠券到手价 3999", "黑五显卡优惠码立减，限时特惠"]) {
+    assert.notEqual(resolveKind("news", true, { title, sourceId: "rss-smzdm" }), "news", title);
+  }
+  // 文章流 host 上限仍然拦住 post.smzdm.com 的编辑型标题
+  assert.equal(resolveKind("news", true, { title: flight, sourceId: "rss-smzdm", url: "https://post.smzdm.com/p/a123/" }), "info");
+  // 免费领取判定不变
+  assert.equal(resolveKind("freebie", true, { title: "免费领取软件永久授权", sourceId: "rss-ithome" }), "freebie");
+  assert.equal(resolveKind("freebie", true, { title: "GitHub 学生认证免费领开发者礼包", sourceId: "linuxdo-welfare" }), "freebie");
+  // 规则兜底仍不随便猜 news：只有 AI 明确判 news 才放行
+  assert.equal(guessKind({ title: techRelease, sourceId: "rss-ithome", category: "hardware", kindHint: "info" }), "info");
 });
