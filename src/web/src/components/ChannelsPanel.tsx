@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, Check, ChevronDown, LayoutGrid, Loader2, Plus, RotateCcw, Save, Trash2 } from "lucide-react";
-import { CATEGORY_GROUPS, CATEGORY_LABEL, KIND_LABEL, channelEditingAllowed, channelQueryDefaults, parseExcludeSourceIds, serializeExcludeSourceIds, type ChannelConfig, type ChannelLoadStatus } from "../lib/sources.ts";
+import { CATEGORY_GROUPS, CATEGORY_LABEL, KIND_LABEL, channelEditingAllowed, channelQueryDefaults, type ChannelConfig, type ChannelLoadStatus } from "../lib/sources.ts";
 import { feedPolicyLabels } from "../lib/feedQuery.ts";
 import { t } from "../lib/i18n.ts";
+import { SourceMultiSelect } from "./topics/SourceMultiSelect.tsx";
 
 const MAX_CHANNELS = 12;
 
@@ -57,6 +58,7 @@ export function ChannelsPanel({
   guestHidden,
   onSaved,
   onNotify,
+  sources = [],
 }: {
   channels: ChannelConfig[];
   /** 配置加载状态：只有 ready 才允许编辑（加载中 / 加载失败一律只读，否则保存会覆盖服务端配置） */
@@ -75,6 +77,7 @@ export function ChannelsPanel({
   guestHidden: string[];
   onSaved: (channels: ChannelConfig[], version: number) => void;
   onNotify: (message: string) => void;
+  sources?: { id: string; name: string }[];
 }) {
   const [draft, setDraft] = useState<ChannelConfig[]>(() => clone(channels));
   const [openKey, setOpenKey] = useState<string | null>(null);
@@ -464,20 +467,14 @@ export function ChannelsPanel({
                     </div>
                   </div>
                   <div>
-                    <label htmlFor={`exclude-sources-${ch.key}`} className="mb-1 block text-[11px] font-medium text-ink-700">
-                      {t("排除数据源（源 ID）")}
+                    <label className="mb-1 block text-[11px] font-medium text-ink-700">
+                      {t("排除数据源")}
                     </label>
-                    <textarea
-                      id={`exclude-sources-${ch.key}`}
-                      value={serializeExcludeSourceIds(ch.excludeSourceIds)}
-                      onChange={(event) => patch(index, { excludeSourceIds: parseExcludeSourceIds(event.target.value) })}
-                      disabled={locked}
-                      rows={2}
-                      placeholder="rss-smzdm"
-                      className="w-full resize-y rounded-md border border-ink-200 bg-surface px-2 py-1.5 text-[12px] text-ink-900 outline-none focus:border-accent disabled:opacity-60"
-                    />
+                    <div className={locked ? "pointer-events-none opacity-60" : ""}>
+                      <SourceMultiSelect sources={sources} value={ch.excludeSourceIds ?? []} onChange={(ids) => patch(index, { excludeSourceIds: ids })} />
+                    </div>
                     <p className="mt-1 text-[11px] leading-snug text-ink-400">
-                      {t("填入源 ID（如 rss-smzdm），多个用逗号分隔；只是不在本频道显示，不会停止该源采集。")}
+                      {t("只是不在本频道显示，不会停止该源采集。")}
                     </p>
                   </div>
                   <label className="flex items-center gap-1.5 text-[11px] text-ink-600">

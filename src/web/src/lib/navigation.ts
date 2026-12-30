@@ -1,4 +1,4 @@
-export const TABS = ["feed", "hot", "digest", "search", "me", "rules", "push", "ai", "ops", "site", "bot", "admin"] as const;
+export const TABS = ["feed", "topics", "hot", "digest", "search", "me", "rules", "push", "ai", "ops", "site", "bot", "admin"] as const;
 export type Tab = typeof TABS[number];
 export type WorkspaceScope = "personal" | "site";
 

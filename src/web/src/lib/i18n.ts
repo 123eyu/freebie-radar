@@ -25,6 +25,7 @@ import { EN_BOTACCESS } from "./i18n/en/botaccess.ts";
 import { EN_PREFS } from "./i18n/en/prefs.ts";
 import { EN_EXTERNAL } from "./i18n/en/external.ts";
 import { EN_CHANNELS } from "./i18n/en/channels.ts";
+import { EN_TOPICS } from "./i18n/en/topics.ts";
 import { EN_TOUR } from "./i18n/en/tour.ts";
 import { EN_ADMIN } from "./i18n/en/admin.ts";
 import { EN_MISC } from "./i18n/en/misc.ts";
@@ -53,6 +54,7 @@ const EN: Record<string, string> = {
   ...EN_PREFS,
   ...EN_EXTERNAL,
   ...EN_CHANNELS,
+  ...EN_TOPICS,
   ...EN_TOUR,
 };
 

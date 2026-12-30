@@ -1,10 +1,10 @@
-import { Suspense } from "react";
-import { ChevronRight, Github, LayoutGrid, Loader2, RefreshCw } from "lucide-react";
+import { Suspense, useEffect, useRef } from "react";
+import { ChevronRight, Compass, Github, LayoutGrid, Loader2, RefreshCw, Settings2 } from "lucide-react";
 import { AdminGate, AdminStatusBar } from "./components/AdminGate.tsx";
 import { AppShell } from "./components/AppShell.tsx";
 import { FeedWorkspace } from "./components/FeedWorkspace.tsx";
 import { PanelHost } from "./components/PanelHost.tsx";
-import { AdminOverview } from "./components/lazyPanels.ts";
+import { AdminOverview, TopicsHome } from "./components/lazyPanels.ts";
 import { ModalHost } from "./components/ModalHost.tsx";
 import { GlassEffects } from "./components/GlassEffects.tsx";
 import { LoginWall } from "./components/LoginWall.tsx";
@@ -13,6 +13,8 @@ import { formatBreadcrumb, isHighlightTab } from "./lib/navigation.ts";
 import { ADMIN_ENTRIES, ADMIN_TABS, REPO_URL } from "./lib/shellConstants.ts";
 import { useFeedController } from "./hooks/useFeedController.ts";
 
+import { readLastHome, resolveInitialHome, writeLastHome } from "./lib/topics.ts";
+import type { DefaultHome } from "../../shared/topics.ts";
 /**
  * 应用装配层：只保留登录墙短路、主画布骨架与面板挂载。
  * 状态与副作用在 hooks/useFeedController.ts；侧栏、资源流、面板、模态层分别在
@@ -21,12 +23,39 @@ import { useFeedController } from "./hooks/useFeedController.ts";
 export function App() {
   const controller = useFeedController();
   const {
-    tab, meSection, bootData, wallScreen, authHash, handleTab, refreshAll, items, stats,
+    tab, meSection, bootData, wallScreen, authHash, refreshAll, items, stats,
     isPublicSite, adminReady, protectedMode, setAdminAuthed,
     adminEntryAllowed, authChecked, configurationError, configurationLoading, canConfigure,
     subs, sources, blockRules, push, setWorkspaceScope, tabs,
+    handleTab, setDetail, setAuthOpen, notify,
   } = controller;
 
+  const initialHomeApplied = useRef(false);
+  useEffect(() => {
+    if (initialHomeApplied.current || !authChecked || wallScreen) return;
+    initialHomeApplied.current = true;
+    const hash = typeof location === "undefined" ? "" : location.hash;
+    const search = typeof location === "undefined" ? "" : location.search;
+    const slug = hash.replace(/^#/, "").replace(/^\//, "").split("?")[0] ?? "";
+    if (slug || new URLSearchParams(search).has("preset")) return;
+    void fetch("/api/topics")
+      .then((res) => res.ok ? res.json() : null)
+      .then((cfg: { defaultHome?: DefaultHome } | null) => {
+        const home = resolveInitialHome({ hash: location.hash, search: location.search, lastHome: readLastHome(), serverDefaultHome: cfg?.defaultHome });
+        if (home !== "topics") return;
+        const url = location.pathname + location.search + "#topics";
+        if (url !== location.pathname + location.search + location.hash) history.replaceState(history.state, "", url);
+        writeLastHome("topics");
+        handleTab("topics");
+      })
+      .catch(() => undefined);
+  }, [authChecked, wallScreen, handleTab]);
+
+  const switchHome = (home: DefaultHome) => {
+    writeLastHome(home);
+    setDetail(null);
+    handleTab(home);
+  };
   // 登录墙：未登录访客只看得到登录页，工作台一个节点都不渲染（首屏就是登录）
   if (wallScreen && bootData) return <LoginWall boot={bootData} initialHash={authHash} onAdmin={() => handleTab("admin")} />;
   const isAdminArea = ADMIN_TABS.has(tab) || tab === "admin";
@@ -38,7 +67,7 @@ export function App() {
       {/* 右侧纯白主工作区 */}
       <div className="glass-main flex min-w-0 flex-1 flex-col bg-surface">
         {/* 桌面 48px 顶栏（仅非 feed 页显示，feed 页已并入频道栏以消除双重 sticky 叠加） */}
-        {tab !== "feed" && (
+        {tab !== "feed" && tab !== "topics" && (
         <header className="sticky top-0 z-20 hidden h-12 items-center justify-between gap-4 border-b border-ink-200 bg-surface px-6 lg:flex">
           <div className="flex min-w-0 items-center gap-2 text-[13px]">
             {(() => {
@@ -93,7 +122,40 @@ export function App() {
         )}
 
         {/* 主内容区 */}
-        <main className={tab === "feed" ? "workspace-content min-w-0 flex-1" : "workspace-content min-w-0 flex-1 px-3.5 py-3.5 sm:px-6 sm:py-5"}>
+        <main className={tab === "feed" || tab === "topics" ? "workspace-content min-w-0 flex-1" : "workspace-content min-w-0 flex-1 px-3.5 py-3.5 sm:px-6 sm:py-5"}>
+          {(tab === "feed" || tab === "topics") && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 pt-3 sm:px-6">
+              <div className="inline-flex items-center gap-1 rounded-lg border border-ink-200 bg-surface-muted p-1" role="tablist" aria-label={t("主页模式")}>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === "feed"}
+                  onClick={() => switchHome("feed")}
+                  className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-md px-3.5 text-[13px] font-medium transition-colors ${tab === "feed" ? "bg-surface text-ink-950 shadow-sm" : "text-ink-500 hover:text-ink-900"}`}
+                >
+                  <LayoutGrid size={14} aria-hidden="true" /> {t("福利工作台")}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === "topics"}
+                  onClick={() => switchHome("topics")}
+                  className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-md px-3.5 text-[13px] font-medium transition-colors ${tab === "topics" ? "bg-surface text-ink-950 shadow-sm" : "text-ink-500 hover:text-ink-900"}`}
+                >
+                  <Compass size={14} aria-hidden="true" /> {t("主题阅读")}
+                </button>
+              </div>
+            {tab === "topics" && (
+              <button
+                type="button"
+                onClick={() => window.dispatchEvent(new Event("radar:open-topic-manager"))}
+                className="inline-flex min-h-[36px] items-center gap-1 text-[12px] font-medium text-ink-500 hover:text-accent"
+              >
+                <Settings2 size={13} aria-hidden="true" /> {t("主题管理")}
+              </button>
+            )}
+            </div>
+          )}
           {/* 懒加载的面板首次进入时给一个轻量占位，避免整页闪白 */}
           {(ADMIN_TABS.has(tab) || tab === "admin") && protectedMode && adminReady && (
             <AdminStatusBar onLogout={() => setAdminAuthed(false)} />
@@ -151,7 +213,17 @@ export function App() {
               />
             </AdminGate>
           )}
-          <FeedWorkspace controller={controller} />
+          {tab === "topics" ? (
+            <TopicsHome
+              sources={(sources.data?.sources ?? []).map((s) => ({ id: s.id, name: s.name }))}
+              adminReady={adminReady}
+              onOpenItem={(item) => setDetail(item)}
+              onRequireAuth={() => setAuthOpen(true)}
+              notify={notify}
+            />
+          ) : (
+            <FeedWorkspace controller={controller} />
+          )}
           <PanelHost controller={controller} />
           </Suspense>
         </main>

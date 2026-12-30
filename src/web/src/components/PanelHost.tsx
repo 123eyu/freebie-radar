@@ -298,6 +298,7 @@ export function PanelHost({ controller }: { controller: FeedController }) {
                   onReload={reloadChannels}
                   onSaved={handleChannelsSaved}
                   onNotify={notify}
+                  sources={sources.data?.sources ?? []}
                 />
               }
             />
