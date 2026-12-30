@@ -51,11 +51,6 @@ export function App() {
       .catch(() => undefined);
   }, [authChecked, wallScreen, handleTab]);
 
-  const switchHome = (home: DefaultHome) => {
-    writeLastHome(home);
-    setDetail(null);
-    handleTab(home);
-  };
   // 登录墙：未登录访客只看得到登录页，工作台一个节点都不渲染（首屏就是登录）
   if (wallScreen && bootData) return <LoginWall boot={bootData} initialHash={authHash} onAdmin={() => handleTab("admin")} />;
   const isAdminArea = ADMIN_TABS.has(tab) || tab === "admin";
@@ -123,30 +118,6 @@ export function App() {
 
         {/* 主内容区 */}
         <main className={tab === "feed" || tab === "topics" ? "workspace-content min-w-0 flex-1" : "workspace-content min-w-0 flex-1 px-3.5 py-3.5 sm:px-6 sm:py-5"}>
-          {(tab === "feed" || tab === "topics") && (
-            <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 pt-3 sm:px-6">
-              <div className="inline-flex items-center gap-1 rounded-lg border border-ink-200 bg-surface-muted p-1" role="tablist" aria-label={t("主页模式")}>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={tab === "feed"}
-                  onClick={() => switchHome("feed")}
-                  className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-md px-3.5 text-[13px] font-medium transition-colors ${tab === "feed" ? "bg-surface text-ink-950 shadow-sm" : "text-ink-500 hover:text-ink-900"}`}
-                >
-                  <LayoutGrid size={14} aria-hidden="true" /> {t("福利工作台")}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={tab === "topics"}
-                  onClick={() => switchHome("topics")}
-                  className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-md px-3.5 text-[13px] font-medium transition-colors ${tab === "topics" ? "bg-surface text-ink-950 shadow-sm" : "text-ink-500 hover:text-ink-900"}`}
-                >
-                  <Compass size={14} aria-hidden="true" /> {t("主题阅读")}
-                </button>
-              </div>
-            </div>
-          )}
           {/* 懒加载的面板首次进入时给一个轻量占位，避免整页闪白 */}
           {(ADMIN_TABS.has(tab) || tab === "admin") && protectedMode && adminReady && (
             <AdminStatusBar onLogout={() => setAdminAuthed(false)} />

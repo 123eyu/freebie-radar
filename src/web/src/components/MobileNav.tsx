@@ -1,6 +1,8 @@
-import { type ReactNode } from "react";
+import { Fragment, type ReactNode } from "react";
+import { Compass } from "lucide-react";
 import { t } from "../lib/i18n.ts";
 import type { FeedController } from "../hooks/useFeedController.ts";
+import { writeLastHome } from "../lib/topics.ts";
 
 /** 导航行：仅保留 3 个一级入口（资源流 / 热点·精选 / 外部检索），手机横向可滚，桌面纵列无边框。 */
 export function MobileNav({ controller, accountNode }: { controller: FeedController; accountNode: ReactNode }) {
@@ -11,35 +13,56 @@ export function MobileNav({ controller, accountNode }: { controller: FeedControl
         {primaryTabs.map((item) => {
           const active = item.match ? item.match(tab) : tab === item.key;
           return (
-            <button
-              key={item.key}
-              type="button"
-              data-tab={item.key}
-              aria-label={item.label}
-              aria-current={active ? "page" : undefined}
-              onClick={() => handleTab(item.key)}
-              className={
-                "flex shrink-0 items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-[13px] font-medium whitespace-nowrap transition-colors lg:w-full " +
-                (active
-                  ? "bg-brand-subtle font-semibold text-accent lg:bg-canvas-subtle lg:text-ink-950"
-                  : "text-ink-600 hover:bg-canvas-subtle/70 hover:text-ink-950")
-              }
-            >
-              <span className="flex items-center gap-2">
-                <item.icon size={14} className={active ? "lg:text-accent" : "text-ink-400"} />
-                {item.label}
-              </span>
-              {item.key === "feed" && (stats.data?.totals.unread ?? 0) > 0 && (
-                <span
+            <Fragment key={item.key}>
+              <button
+                type="button"
+                data-tab={item.key}
+                aria-label={item.label}
+                aria-current={active ? "page" : undefined}
+                onClick={() => handleTab(item.key)}
+                className={
+                  "flex shrink-0 items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-[13px] font-medium whitespace-nowrap transition-colors lg:w-full " +
+                  (active
+                    ? "bg-brand-subtle font-semibold text-accent lg:bg-canvas-subtle lg:text-ink-950"
+                    : "text-ink-600 hover:bg-canvas-subtle/70 hover:text-ink-950")
+                }
+              >
+                <span className="flex items-center gap-2">
+                  <item.icon size={14} className={active ? "lg:text-accent" : "text-ink-400"} />
+                  {item.label}
+                </span>
+                {item.key === "feed" && (stats.data?.totals.unread ?? 0) > 0 && (
+                  <span
+                    className={
+                      "hidden font-mono text-[11px] tabular-nums lg:inline " +
+                      (active ? "text-ink-600" : "text-ink-400")
+                    }
+                  >
+                    {stats.data?.totals.unread}
+                  </span>
+                )}
+              </button>
+              {item.key === "feed" && (
+                <button
+                  type="button"
+                  data-tab="topics"
+                  aria-label={t("主题阅读")}
+                  aria-current={tab === "topics" ? "page" : undefined}
+                  onClick={() => { writeLastHome("topics"); handleTab("topics"); }}
                   className={
-                    "hidden font-mono text-[11px] tabular-nums lg:inline " +
-                    (active ? "text-ink-600" : "text-ink-400")
+                    "hidden shrink-0 items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-[13px] font-medium whitespace-nowrap transition-colors lg:flex lg:w-full " +
+                    (tab === "topics"
+                      ? "bg-brand-subtle font-semibold text-accent lg:bg-canvas-subtle lg:text-ink-950"
+                      : "text-ink-600 hover:bg-canvas-subtle/70 hover:text-ink-950")
                   }
                 >
-                  {stats.data?.totals.unread}
-                </span>
+                  <span className="flex items-center gap-2">
+                    <Compass size={14} className={tab === "topics" ? "lg:text-accent" : "text-ink-400"} />
+                    {t("主题阅读")}
+                  </span>
+                </button>
               )}
-            </button>
+            </Fragment>
           );
         })}
       </nav>

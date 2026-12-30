@@ -1,5 +1,6 @@
 import { useState } from "react";
 import {
+  Compass,
   BookOpen,
   CircleHelp,
   Download,
@@ -16,6 +17,7 @@ import {
   X,
 } from "lucide-react";
 import { t } from "../lib/i18n.ts";
+import { writeLastHome } from "../lib/topics.ts";
 import { ADMIN_TABS, ICON_BTN, REPO_URL } from "../lib/shellConstants.ts";
 import { SECONDARY_VIEWS } from "../lib/channels.ts";
 import { importGuestToAccount } from "../lib/session.ts";
@@ -142,6 +144,16 @@ export function AppShell({ controller }: { controller: FeedController }) {
             {stats.data?.totals.aiKept ?? "—"} {t("精选")}
           </span>
           <div className="mobile-toolbar flex items-center gap-0.5 lg:hidden">
+            <button
+              type="button"
+              onClick={() => { const next = tab === "topics" ? "feed" : "topics"; writeLastHome(next); handleTab(next); }}
+            aria-label={tab === "topics" ? t("切换回福利工作台") : t("切换到主题阅读")}
+            title={tab === "topics" ? t("切换回福利工作台") : t("切换到主题阅读")}
+            aria-pressed={tab === "topics"}
+            className={ICON_BTN + (tab === "topics" ? " text-accent bg-brand-subtle" : "")}
+          >
+            <Compass size={14} aria-hidden="true" />
+          </button>
             <button
               type="button"
               onClick={() => {

@@ -241,9 +241,10 @@ export function TopicsHome({ sources, adminReady, onOpenItem, onRequireAuth, not
   };
 
   return (
-    <div className="mx-auto w-full max-w-[880px] px-3.5 py-4 sm:px-6 sm:py-6">
+    <div className="w-full">
       {/* 主题栏 */}
-      <div className="mb-4 flex flex-wrap items-center gap-2">
+      {/* 主题栏：与工作台频道栏同处首行通栏，切换时骨架不动 */}
+      <div className="flex items-center gap-2 border-b border-ink-200 bg-surface px-3.5 py-2.5 sm:px-6">
         <div className="no-scrollbar flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto">
           {allTopics.map(({ topic, local }) => (
             <button
@@ -251,10 +252,10 @@ export function TopicsHome({ sources, adminReady, onOpenItem, onRequireAuth, not
               type="button"
               aria-current={topic.id === activeId ? "page" : undefined}
               onClick={() => selectTopic(topic.id)}
-              className={`inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-full border px-3.5 text-[13px] transition-colors ${topic.id === activeId ? "border-accent bg-accent font-medium text-white" : "border-ink-200 bg-surface text-ink-600 hover:border-accent/50 hover:text-ink-900"}`}
+              className={`inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-full border px-3.5 text-[13px] transition-colors ${topic.id === activeId ? "border-brand-border bg-brand-subtle font-medium text-accent" : "border-ink-200 bg-surface text-ink-600 hover:border-ink-300 hover:text-ink-900"}`}
             >
               <span>{topic.name}</span>
-              {local && <span className={`rounded px-1 text-[10px] ${topic.id === activeId ? "bg-white/20" : "bg-canvas-subtle text-accent"}`}>{t("个人")}</span>}
+              {local && <span className={`rounded px-1 text-[10px] ${topic.id === activeId ? "bg-white/70 text-accent" : "bg-canvas-subtle text-accent"}`}>{t("个人")}</span>}
             </button>
           ))}
           <button
@@ -275,9 +276,10 @@ export function TopicsHome({ sources, adminReady, onOpenItem, onRequireAuth, not
           <Settings2 size={13} aria-hidden="true" /> {t("主题管理")}
         </button>
       </div>
+      <div className="mx-auto w-full max-w-[880px] px-3.5 pt-4 sm:px-6 sm:pt-5">
 
       {/* 排序与视图 */}
-      <div className="mb-5 flex flex-wrap items-center justify-between gap-2 border-b border-ink-200 pb-3 text-[12px]">
+      <div className="mb-5 flex flex-wrap items-center justify-between gap-2 text-[12px]">
         <div className="flex items-center gap-2">
           <span className="text-ink-400">{t("排序")}</span>
           <div className="inline-flex rounded-md border border-ink-200 bg-surface p-0.5">
@@ -412,6 +414,7 @@ export function TopicsHome({ sources, adminReady, onOpenItem, onRequireAuth, not
         onDefaultHome={(home) => { if (serverConfig) void saveServerConfig(serverConfig, { defaultHome: home }); }}
         adminReady={adminReady}
       />
+      </div>
     </div>
   );
 }

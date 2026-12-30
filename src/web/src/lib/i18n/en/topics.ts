@@ -10,6 +10,8 @@ export const EN_TOPICS: Record<string, string> = {
   "请至少选择一个来源或添加一个关键词": "Select at least one source or add a keyword",
   "编辑主题": "Edit topic",
   "主题管理": "Manage topics",
+  "切换到主题阅读": "Switch to topic reading",
+  "切换回福利工作台": "Back to resource workbench",
   "新建主题": "New topic",
   "全站主题对所有访客生效；个人主题只保存在当前浏览器。": "Site topics apply to all visitors; personal topics are stored only in this browser.",
   "个人": "Personal",
