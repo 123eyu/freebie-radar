@@ -16,6 +16,8 @@ export const NO_CATEGORY_MATCH = "__none__";
 export function applyChannelQuery(
   input: Record<string, string | undefined>,
   channels: ChannelConfig[] = DEFAULT_CHANNELS,
+  /** client=构建干净 URL；server=服务端推导默认分类白名单与频道排除源（不进入地址栏）。 */
+  mode: "client" | "server" = "client",
 ): Record<string, string | undefined> {
   const q = { ...input };
   // 空/纯空白的 category= 按「没传」处理：否则它会以「已定义」的身份挡住频道默认分类
@@ -37,6 +39,22 @@ export function applyChannelQuery(
     const kept = [...new Set(q.category.split(",").map((s) => s.trim()).filter((key) => allowed.has(key)))];
     q.category = kept.length ? kept.join(",") : NO_CATEGORY_MATCH;
   }
+
+  if (mode === "server") {
+    // 出厂 info 的生效分类白名单只在服务端默认查询补：URL 不拼 17 个 category，
+    // 用户显式传 category（含旧链接）仍维持出厂频道「显式筛选可越界」的兼容行为。
+    if (channel?.key === "info" && isFactoryChannel(channel) && q.category === undefined) {
+      const allowed = categoriesForPreset(preset, channels);
+      if (allowed.length) q.category = allowed.join(",");
+    }
+    // 频道排除源与 URL 显式 excludeSource 取并集，内部键不进前端地址栏。
+    const excludedSources = [...new Set([
+      ...(channel?.excludeSourceIds ?? []),
+      ...(q.excludeSource ?? "").split(",").map((s) => s.trim()).filter(Boolean),
+    ])];
+    if (excludedSources.length) q.excludeSource = excludedSources.join(",");
+  }
+
   if (excluded.length) q.excludeCategory = excluded.join(",");
   return q;
 }

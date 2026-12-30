@@ -36,6 +36,9 @@ export {
   channelEditingAllowed,
   channelExcluded,
   channelQueryDefaults,
+  DEFAULT_INFO_EXCLUDE_SOURCE_IDS,
+  parseExcludeSourceIds,
+  serializeExcludeSourceIds,
   categoryLabelForPreset,
   visibleChannels,
 } from "../../../shared/channels.ts";

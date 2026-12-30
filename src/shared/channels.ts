@@ -24,6 +24,8 @@ export type ChannelConfig = {
   visible: boolean;
   order: number;
   labelStyle: ChannelLabelStyle;
+  /** 排除的数据源 ID；undefined=未配置（info 走默认排除），[]=显式不排除 */
+  excludeSourceIds?: string[];
 };
 
 /** 频道配置的加载状态：error 时前台与面板都必须停在只读/重试态，不能拿出厂频道冒充运行时配置。 */
@@ -70,6 +72,9 @@ export const CHANNEL_DEFAULT_QUERY: Record<string, Record<string, string>> = {
 export const FREEBIE_CATEGORY_KEYS: Category[] = [
   "ai", "software", "game", "cloud", "vps", "domain", "media", "design", "dev", "edu", "goods", "bankcard", "lottery", "invite", "opensource", "security", "hardware", "other",
 ];
+/** info 频道默认的排除数据源：导购站文章不进「行业资讯」。undefined=未配置走此默认，[]=显式不排除。 */
+export const DEFAULT_INFO_EXCLUDE_SOURCE_IDS: string[] = ["rss-smzdm"];
+
 
 /**
  * 出厂频道（8 条）。没有写入过 settings('channels') 时行为与改动前完全一致：
@@ -87,20 +92,26 @@ export const DEFAULT_CHANNELS: ChannelConfig[] = [
   // 所以「套用频道」按钮上的名字会跟着变，这是刻意对齐，不是回归。
   { key: "opensource", label: "开源项目", categories: ["ai", "dev", "opensource", "security", "cloud", "vps", "software", "tech", "design", "hardware", "edu", "other"], exclude: ["pan", "course"], visible: true, order: 4, labelStyle: "category" },
   { key: "deal", label: "黑五/好价", categories: ["vps", "carpool", "trade", "game", "software", "cloud", "domain", "ai", "media", "hardware", "goods", "bankcard", "design", "dev", "security", "edu", "other"], exclude: ["pan", "course"], visible: true, order: 5, labelStyle: "category" },
-  { key: "info", label: "行业资讯", categories: ["finance", "stock", "tech", "ai", "dev", "hardware", "security", "cloud", "software", "game", "opensource", "design", "edu", "news", "goods", "bankcard", "other"], exclude: ["pan", "course"], visible: true, order: 6, labelStyle: "news" },
+  // excludeSourceIds 三态：undefined=未配置走默认（服务端对 info 补 ["rss-smzdm"]），[]=显式不排除。
+  { key: "info", label: "行业资讯", categories: ["finance", "stock", "tech", "ai", "dev", "hardware", "security", "cloud", "software", "game", "opensource", "design", "edu", "news", "goods", "bankcard", "other"], exclude: ["pan", "course"], visible: true, order: 6, labelStyle: "news", excludeSourceIds: [...DEFAULT_INFO_EXCLUDE_SOURCE_IDS] },
   { key: "pan", label: "网盘/网课", categories: ["pan", "course"], exclude: [], visible: true, order: 7, labelStyle: "category" },
 ];
 
 const CHANNEL_KEY_PATTERN = /^[a-z0-9][a-z0-9-]{0,23}$/;
 const MAX_CHANNELS = 12;
 const MAX_LABEL_LENGTH = 16;
-const CHANNEL_FIELDS = new Set(["key", "label", "categories", "exclude", "visible", "order", "labelStyle"]);
+const CHANNEL_FIELDS = new Set(["key", "label", "categories", "exclude", "visible", "order", "labelStyle", "excludeSourceIds"]);
 
 const CATEGORY_KEY_SET: ReadonlySet<string> = new Set<string>(CATEGORY_KEYS);
 const FIXED_VIEW_KEY_SET: ReadonlySet<string> = new Set<string>(FIXED_VIEW_KEYS);
 
 export function cloneChannels(channels: ChannelConfig[]): ChannelConfig[] {
-  return channels.map((ch) => ({ ...ch, categories: [...ch.categories], exclude: [...ch.exclude] }));
+  return channels.map((ch) => ({
+    ...ch,
+    categories: [...ch.categories],
+    exclude: [...ch.exclude],
+    ...(ch.excludeSourceIds ? { excludeSourceIds: [...ch.excludeSourceIds] } : {}),
+  }));
 }
 
 /** 可见频道，按 order 排序（order 由服务端按数组下标归一化写入）。 */
@@ -141,10 +152,16 @@ function sameSet(a: readonly string[], b: readonly string[]): boolean {
 /**
  * 出厂频道且分类/排除都没被改过：查询口径与改动前逐字节一致，显式 category 也沿用旧行为。
  * 自建频道或改过分类的频道不算（见 `applyChannelQuery` 的收窄规则）。
+ * 存量 settings 里缺 excludeSourceIds 的旧配置按「未配置 = 继承出厂默认排除列表」归一化，
+ * 不会被误判为非出厂；显式 [] 表示站长主动改过排除源，按自定义频道处理。
  */
 export function isFactoryChannel(ch: ChannelConfig): boolean {
   const factory = DEFAULT_CHANNELS.find((c) => c.key === ch.key);
-  return factory !== undefined && sameSet(factory.categories, ch.categories) && sameSet(factory.exclude, ch.exclude);
+  if (!factory) return false;
+  return factory.categories.length === ch.categories.length
+    && sameSet(factory.categories, ch.categories)
+    && sameSet(factory.exclude, ch.exclude)
+    && sameSet(factory.excludeSourceIds ?? [], ch.excludeSourceIds === undefined ? (factory.excludeSourceIds ?? []) : ch.excludeSourceIds);
 }
 
 /**
@@ -185,6 +202,40 @@ function readCategoryList(value: unknown, index: number, label: string): { ok: t
   }
   return { ok: true, categories: out };
 }
+const MAX_EXCLUDE_SOURCE_IDS = 50;
+const MAX_SOURCE_ID_LENGTH = 64;
+
+function readExcludeSourceIds(value: unknown, index: number): { ok: true; ids?: string[] } | { ok: false; error: string } {
+  if (value === undefined) return { ok: true };
+  if (!Array.isArray(value)) return { ok: false, error: `第 ${index} 个频道：排除数据源必须是字符串数组` };
+  if (value.length > MAX_EXCLUDE_SOURCE_IDS) return { ok: false, error: `第 ${index} 个频道：排除数据源最多 ${MAX_EXCLUDE_SOURCE_IDS} 个` };
+  const ids: string[] = [];
+  for (const item of value) {
+    // 与 readCategoryList 同样先判 typeof，绝不对任意对象拼 String()（{toString:null} 会抛 TypeError 变 500）
+    if (typeof item !== "string") return { ok: false, error: `第 ${index} 个频道：排除数据源必须是字符串数组` };
+    const trimmed = item.trim();
+    if (!trimmed || trimmed.length > MAX_SOURCE_ID_LENGTH) {
+      return { ok: false, error: `第 ${index} 个频道：排除数据源 ID 不能为空且最多 ${MAX_SOURCE_ID_LENGTH} 个字符` };
+    }
+    if (!ids.includes(trimmed)) ids.push(trimmed);
+  }
+  return { ok: true, ids };
+}
+
+/** 后台输入框 ↔ excludeSourceIds：逗号/空格/换行分隔；空文本解析成 [] 表示「显式不排除」。 */
+export function parseExcludeSourceIds(text: string): string[] {
+  const ids: string[] = [];
+  for (const part of text.split(/[,，\s]+/)) {
+    const trimmed = part.trim();
+    if (trimmed && !ids.includes(trimmed)) ids.push(trimmed);
+  }
+  return ids;
+}
+
+export function serializeExcludeSourceIds(ids?: readonly string[]): string {
+  return ids?.join(", ") ?? "";
+}
+
 
 /**
  * 校验并归一化整份频道配置。整份拒绝，绝不部分写入：
@@ -237,6 +288,8 @@ export function validateChannels(input: unknown): { ok: true; channels: ChannelC
       return { ok: false, error: `第 ${n} 个频道：labelStyle 只能是 category 或 news` };
     }
 
+    const excludeSourceIds = readExcludeSourceIds(channel.excludeSourceIds, n);
+    if (!excludeSourceIds.ok) return excludeSourceIds;
     channels.push({
       key,
       label,
@@ -245,6 +298,7 @@ export function validateChannels(input: unknown): { ok: true; channels: ChannelC
       visible: channel.visible !== false,
       order: index,
       labelStyle,
+      ...(excludeSourceIds.ids ? { excludeSourceIds: excludeSourceIds.ids } : {}),
     });
   }
 

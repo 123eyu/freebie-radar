@@ -1,5 +1,5 @@
 import { get, run } from "./db.ts";
-import { DEFAULT_CHANNELS, cloneChannels, validateChannels, type ChannelConfig } from "../shared/channels.ts";
+import { DEFAULT_CHANNELS, DEFAULT_INFO_EXCLUDE_SOURCE_IDS, cloneChannels, validateChannels, type ChannelConfig } from "../shared/channels.ts";
 
 /**
  * 频道配置的读写：存 settings 表单行（key = 'channels'），没有记录就用出厂频道。
@@ -37,6 +37,18 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
+/**
+ * 运行时补默认：存量 settings('channels') 里的 info 没有 excludeSourceIds 字段时补 ["rss-smzdm"]。
+ * 三态语义：undefined=未配置走默认，[]=站长显式不排除，非空数组=自定义排除。
+ * 只补返回给前台/查询层的结果，不改写存储，未来改出厂默认仍能跟随「未配置」的站点。
+ */
+function applyRuntimeChannelDefaults(channels: ChannelConfig[]): ChannelConfig[] {
+  return channels.map((ch) =>
+    ch.key === "info" && ch.excludeSourceIds === undefined
+      ? { ...ch, excludeSourceIds: [...DEFAULT_INFO_EXCLUDE_SOURCE_IDS] }
+      : ch,
+  );
+}
 /** 读存储里的版本号：无 rev 字段的旧记录算第 1 版（上一版格式只有 channels）。 */
 function storedVersion(value: unknown): number {
   const rev = isRecord(value) ? value.rev : undefined;
@@ -67,7 +79,7 @@ export function getChannelsSnapshot(): ChannelsSnapshot {
 
   const version = storedVersion(parsed);
   const result = validateChannels(isRecord(parsed) ? parsed.channels : parsed);
-  if (result.ok) return { channels: result.channels, version };
+  if (result.ok) return { channels: applyRuntimeChannelDefaults(result.channels), version };
   warnOnce(`频道配置校验失败（${result.error}）`);
   return { channels: cloneChannels(DEFAULT_CHANNELS), version, error: `频道配置校验失败：${result.error}（已回退出厂频道）` };
 }
@@ -111,7 +123,7 @@ export function saveChannels(input: unknown): SaveChannelsResult {
     new Date().toISOString(),
   );
   warnedBroken = false;
-  return { ok: true, channels: result.channels, version };
+  return { ok: true, channels: applyRuntimeChannelDefaults(result.channels), version };
 }
 
 /**

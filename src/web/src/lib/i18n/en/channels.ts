@@ -20,6 +20,9 @@ export const EN_CHANNELS: Record<string, string> = {
   "收录 {n} 类": "{n} categories",
   "包含分类（至少 1 个）": "Included categories (at least one)",
   "排除分类（排除优先于包含）": "Excluded categories (exclusions win)",
+  "排除数据源（源 ID）": "Excluded sources (source IDs)",
+  "填入源 ID（如 rss-smzdm），多个用逗号分隔；只是不在本频道显示，不会停止该源采集。":
+    "Enter source IDs (e.g. rss-smzdm), separated by commas. They are only hidden from this channel; collection continues.",
   "栏目名按资讯口径（新闻/资讯类频道用资讯栏目名）": "Use news-style category names (for news and industry channels)",
   "已同时勾选，排除优先": "Selected in both lists — exclusion wins",
   "这个频道对未登录访客是空的（分类被站点访问策略隐藏）":

@@ -1411,7 +1411,7 @@ export function buildItemsQuery(
   includeBlocked: boolean,
   scope: QueryScope = { userId: null, publicMode: false },
 ) {
-  const q = applyChannelQuery(input, getChannels());
+  const q = applyChannelQuery(input, getChannels(), "server");
   const where: string[] = [];
   const params: SqlValue[] = [];
 
@@ -1458,6 +1458,14 @@ export function buildItemsQuery(
   if (q.source) {
     where.push("source_id = ?");
     params.push(q.source);
+  }
+  // 频道排除数据源（含 URL 显式 excludeSource）：与 source_id 同样参数绑定，绝不拼字符串
+  if (q.excludeSource) {
+    const excludedSources = [...new Set(q.excludeSource.split(",").map((s) => s.trim()).filter(Boolean))];
+    if (excludedSources.length) {
+      where.push(`source_id NOT IN (${excludedSources.map(() => "?").join(",")})`);
+      params.push(...excludedSources);
+    }
   }
   // 正向分类用 `category = ?` / `category IN (...)`，不要写成 COALESCE(category, 'other')：
   // NULL 不等于 other，把 NULL 并进来会让「选了 other」多出一批未分类条目（旧行为里没有）。

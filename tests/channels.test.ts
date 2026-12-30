@@ -3,9 +3,14 @@ import assert from "node:assert/strict";
 import { Hono } from "hono";
 import {
   DEFAULT_CHANNELS,
+  DEFAULT_INFO_EXCLUDE_SOURCE_IDS,
   channelEditingAllowed,
   categoriesForPreset,
   channelQueryDefaults,
+  cloneChannels,
+  isFactoryChannel,
+  parseExcludeSourceIds,
+  serializeExcludeSourceIds,
   validateChannels,
   visibleChannels,
   type ChannelConfig,
@@ -827,6 +832,127 @@ test("B10：配置损坏时 taxonomy 带具体错误（仅管理员可见），�
     assert.equal(healthy.channelsVersion, 4);
   } finally {
     mutable.adminToken = originalToken;
+    db.run("DELETE FROM settings WHERE key = 'channels'");
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * A-2：可配置 excludeSourceIds + 出厂 info 分类白名单
+ * ------------------------------------------------------------------ */
+
+test("excludeSourceIds 校验：非法值报中文错误、不抛 TypeError，空数组与缺省保留三态", () => {
+  const invalid: [string, unknown, string][] = [
+    ["非数组", "rss-smzdm", "第 1 个频道：排除数据源必须是字符串数组"],
+    ["非字符串项", [7], "第 1 个频道：排除数据源必须是字符串数组"],
+    ["toString 被破坏的对象", [{ toString: null }], "第 1 个频道：排除数据源必须是字符串数组"],
+    ["空白项", ["  "], "第 1 个频道：排除数据源 ID 不能为空且最多 64 个字符"],
+    ["超长源 ID", ["x".repeat(65)], "第 1 个频道：排除数据源 ID 不能为空且最多 64 个字符"],
+    ["超过 50 个", Array.from({ length: 51 }, (_, i) => `src-${i}`), "第 1 个频道：排除数据源最多 50 个"],
+  ];
+  for (const [name, value, error] of invalid) {
+    const result = validateChannels([okChannel({ excludeSourceIds: value })]);
+    assert.equal(result.ok, false, name);
+    assert.equal(result.ok === false ? result.error : "", error, name);
+  }
+  const normalized = validateChannels([okChannel({ excludeSourceIds: [" rss-smzdm ", "rss-ithome", "rss-smzdm"] })]);
+  assert.equal(normalized.ok, true);
+  assert.deepEqual(normalized.ok ? normalized.channels[0]?.excludeSourceIds : null, ["rss-smzdm", "rss-ithome"]);
+  const unset = validateChannels([okChannel()]);
+  assert.equal(unset.ok, true);
+  assert.equal("excludeSourceIds" in (unset.ok ? unset.channels[0]! : {}), false, "undefined 不落字段，交给服务端补默认");
+  const explicitEmpty = validateChannels([okChannel({ excludeSourceIds: [] })]);
+  assert.equal(explicitEmpty.ok, true);
+  assert.deepEqual(explicitEmpty.ok ? explicitEmpty.channels[0]?.excludeSourceIds : null, [], "[] 表示显式不排除");
+
+  assert.deepEqual(parseExcludeSourceIds("rss-smzdm, rss-ithome\nrss-smzdm  rss-qbitai"), ["rss-smzdm", "rss-ithome", "rss-qbitai"]);
+  assert.deepEqual(parseExcludeSourceIds(" , \n "), []);
+  assert.equal(serializeExcludeSourceIds(["rss-smzdm", "rss-ithome"]), "rss-smzdm, rss-ithome");
+  assert.equal(serializeExcludeSourceIds(undefined), "");
+});
+
+test("cloneChannels 深拷贝 excludeSourceIds；存量无字段配置仍判为出厂频道", () => {
+  const src = cloneChannels(DEFAULT_CHANNELS);
+  const copy = cloneChannels(src);
+  const info = copy.find((ch) => ch.key === "info")!;
+  assert.deepEqual(info.excludeSourceIds, DEFAULT_INFO_EXCLUDE_SOURCE_IDS);
+  info.excludeSourceIds!.push("mutated");
+  assert.deepEqual(src.find((ch) => ch.key === "info")?.excludeSourceIds, ["rss-smzdm"]);
+
+  // 线上已保存的旧 8 频道 JSON 没有 excludeSourceIds：归一化为空集，不得退化成非出厂口径
+  const legacy = DEFAULT_CHANNELS.map(({ excludeSourceIds: _ignored, ...ch }) => ch);
+  assert.equal(isFactoryChannel(legacy.find((ch) => ch.key === "info")!), true);
+  const explicitEmpty = legacy.map((ch) => (ch.key === "info" ? { ...ch, excludeSourceIds: [] } : ch));
+  assert.equal(isFactoryChannel(explicitEmpty.find((ch) => ch.key === "info")!), false, "显式 [] 是主动改过排除源，与旧配置缺字段不同");
+});
+
+test("存量 settings('channels') 无 excludeSourceIds 的 info 补默认排除；显式 [] 不补", async () => {
+  const db = await import("../src/server/db.ts");
+  const { getChannelsSnapshot } = await import("../src/server/channels.ts");
+  const legacy = DEFAULT_CHANNELS.map(({ excludeSourceIds: _ignored, ...ch }) => ch);
+  try {
+    db.run("INSERT OR REPLACE INTO settings(key,value,updated_at) VALUES('channels',?,?)", JSON.stringify({ channels: legacy, rev: 7 }), new Date().toISOString());
+    const patched = getChannelsSnapshot();
+    assert.equal(patched.version, 7);
+    assert.deepEqual(patched.channels.find((ch) => ch.key === "info")?.excludeSourceIds, ["rss-smzdm"]);
+    assert.equal(isFactoryChannel(patched.channels.find((ch) => ch.key === "info")!), true);
+
+    const explicit = legacy.map((ch) => (ch.key === "info" ? { ...ch, excludeSourceIds: [] } : ch));
+    db.run("INSERT OR REPLACE INTO settings(key,value,updated_at) VALUES('channels',?,?)", JSON.stringify({ channels: explicit, rev: 8 }), new Date().toISOString());
+    assert.deepEqual(getChannelsSnapshot().channels.find((ch) => ch.key === "info")?.excludeSourceIds, []);
+  } finally {
+    db.run("DELETE FROM settings WHERE key = 'channels'");
+  }
+});
+
+test("applyChannelQuery 服务端模式补出厂 info 分类白名单与排除源；客户端 URL 保持干净", () => {
+  const server = applyChannelQuery({ preset: "info" }, DEFAULT_CHANNELS, "server");
+  const cats = (server.category ?? "").split(",");
+  assert.deepEqual(cats, categoriesForPreset("info", DEFAULT_CHANNELS));
+  for (const out of ["vps", "carpool", "trade", "pan", "course", "offline", "lottery"]) assert.ok(!cats.includes(out), out);
+  assert.equal(server.excludeSource, "rss-smzdm");
+
+  // 显式 category / excludeSource 兼容旧链接：显式分类可越界，显式排除源取并集
+  assert.equal(applyChannelQuery({ preset: "info", category: "vps" }, DEFAULT_CHANNELS, "server").category, "vps");
+  const union = applyChannelQuery({ preset: "info", excludeSource: "rss-ithome, rss-smzdm" }, DEFAULT_CHANNELS, "server");
+  assert.deepEqual((union.excludeSource ?? "").split(",").sort(), ["rss-ithome", "rss-smzdm"]);
+
+  const url = new URLSearchParams(buildFeedQuery(state({ preset: "info" }), now));
+  assert.equal(url.has("excludeSource"), false, "内部排除源参数不得进入前端地址栏");
+  assert.equal(url.has("category"), false, "前端 URL 不得拼 17 个分类");
+  assert.deepEqual(Object.fromEntries(url), applyChannelQuery({ preset: "info", sort: "newest", limit: "100" }));
+});
+
+test("GET /api/items?preset=info 默认不收 rss-smzdm 与白名单外分类；显式筛选与 verified 不受影响", async () => {
+  const db = await import("../src/server/db.ts");
+  const { buildItemsQuery } = await import("../src/server/routes/shared.ts");
+  const ts = new Date().toISOString();
+  const rows: [string, string, string, string, string, string][] = [
+    ["a2-smzdm-ai", "rss-smzdm", "什么值得买导购资讯", "ai", "info", "free"],
+    ["a2-ithome-vps", "rss-ithome", "白名单外的 VPS 测评", "vps", "info", "free"],
+    ["a2-ithome-tech", "rss-ithome", "昇腾芯片发布重大突破", "tech", "info", "free"],
+    ["a2-verified-ai", "rss-nodeseek", "免费领取 AI 额度", "ai", "freebie", "free"],
+  ];
+  try {
+    for (const [externalId, sourceId, title, category, kind, obtain] of rows) {
+      db.run(
+        `INSERT INTO items(source_id, external_id, url, url_key, title, category, kind, score, base_score, is_free, obtain, ai_keep, status, published_at, first_seen_at, last_seen_at)
+         VALUES(?, ?, ?, ?, ?, ?, ?, 90, 90, 1, ?, 1, 'active', ?, ?, ?)`,
+        sourceId, externalId, `https://example.com/a2/${externalId}`, `example.com/a2/${externalId}`, title, category, kind, obtain, ts, ts, ts,
+      );
+    }
+    const info = await itemIds("preset=info");
+    assert.deepEqual(info.ids, ["a2-ithome-tech"]);
+    const explicit = await itemIds("preset=info&category=vps");
+    assert.deepEqual(explicit.ids, ["a2-ithome-vps"]);
+    const verified = await itemIds("preset=verified");
+    assert.ok(verified.ids.includes("a2-verified-ai"));
+
+    // 列表、导出与 RSS 共用 buildItemsQuery：排除源必须参数化绑定
+    const query = buildItemsQuery({ preset: "info" }, [], false);
+    assert.ok(query.where.some((clause) => clause.includes("source_id NOT IN (?)")), query.where.join(" AND "));
+    assert.ok(query.params.includes("rss-smzdm"));
+  } finally {
+    db.run("DELETE FROM items WHERE external_id LIKE 'a2-%'");
     db.run("DELETE FROM settings WHERE key = 'channels'");
   }
 });
