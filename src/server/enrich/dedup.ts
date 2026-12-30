@@ -74,16 +74,26 @@ function isValidKey(key: string): boolean {
   return utf8ByteLength(key) >= 4;
 }
 
+const APOSTROPHE_RE = /[’‘`]/g;
+
+/** 只截 TG 促销模板尾巴：出现明确促销标记/日期尾巴时才截，避免误切正常副标题里的 | */
+function stripPromoTail(title: string): string {
+  const hasPromoMark = /[🏷⏩🎁]/u.test(title) || /\bEnds\s+on\b|\bSA\s*\/\s*TW\b/i.test(title);
+  if (!hasPromoMark) return title;
+  const cut = /[🏷⏩🎁]|\bSA\s*\/\s*TW\b|\bEnds\s+on\b|｜/iu.exec(title);
+  return cut && cut.index > 0 ? title.slice(0, cut.index).trim() : title;
+}
+
 function extractLatinKey(text: string): string {
-  const words = (text.match(/[A-Za-z][A-Za-z0-9:'!.-]{1,}/g) ?? [])
-    .map((w) => w.replace(/[.'!-]+$/, "").toLowerCase())
+  const words = (text.replace(APOSTROPHE_RE, "'").match(/[A-Za-z][A-Za-z0-9:'!.-]{1,}/g) ?? [])
+    .map((w) => w.replace(/[.'!:-]+$/, "").replace(/'s$/i, "").toLowerCase())
     .filter((w) => w.length > 1 && !MERGE_STOP.has(w));
   if (!words.length) return "";
   return [...new Set(words)].slice(0, 4).join(" ");
 }
 
 function extractCjkFromBook(text: string): string {
-  const withoutLatin = text.replace(/[A-Za-z][A-Za-z0-9:'!.-]*/g, " ");
+  const withoutLatin = text.replace(APOSTROPHE_RE, "'").replace(/[A-Za-z][A-Za-z0-9:'!.-]*/g, " ");
   const cleaned = withoutLatin.replace(/[^一-鿿㐀-䶿0-9]+/g, "").trim();
   // 《游戏Alpha》《游戏Beta》去掉英文后只剩通用词「游戏」，当 key 会把不同作品并成一簇
   if (/^(?:游戏|免费|福利|活动|喜加一|限免|限时|领取|白嫖)+$/.test(cleaned)) return "";
@@ -207,6 +217,7 @@ function cleanEnglishForMerge(raw: string): string {
  * - 单条《斗阵骑士 Knightica》会同时返回 ["knightica", "斗阵骑士"]，从而打通纯英文与纯中文报道。
  */
 export function extractMergeKeys(title: string): string[] {
+  title = stripPromoTail(title);
   const keys: string[] = [];
   const push = (k: string) => {
     if (isValidKey(k) && !keys.includes(k)) keys.push(k);
