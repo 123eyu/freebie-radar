@@ -16,6 +16,7 @@ import {
   ThumbsUp,
   X,
 } from "lucide-react";
+import { cleanDisplaySummary } from "../lib/displaySummary.ts";
 import { FRICTION_HINT, FRICTION_LABEL, KIND_LABEL, OBTAIN_HINT, OBTAIN_LABEL, categoryLabelForKind, deadlineCountdown, expiresLabel, extractBlockCandidates, formatItemTime } from "../lib/sources.ts";
 import type { Item } from "../types.ts";
 import { ItemClassificationEditor, type ClassificationPatch } from "./ItemClassificationEditor.tsx";
@@ -47,15 +48,22 @@ export function formatLocalDateTime(iso: string | null | undefined): string {
   return `${pick("year")}-${pick("month")}-${pick("day")} ${pick("hour")}:${pick("minute")}`;
 }
 
-/** 列表行是否展示截止倒计时：限免/好价/免费/有条件领取的条目才有意义。 */
+/** 只有福利/好价才有领取意义上的截止时间；存量资讯/信息的 expires_at 不渲染倒计时。 */
+function isOfferKind(item: Pick<Item, "kind">): boolean {
+  return item.kind === "freebie" || item.kind === "deal";
+}
+
 function hasDeadlineBadge(item: Item): boolean {
-  return (
-    item.kind === "freebie" ||
-    item.kind === "deal" ||
-    item.is_free === 1 ||
-    item.obtain === "free" ||
-    item.obtain === "conditional"
-  );
+  return isOfferKind(item);
+}
+
+function relatedTooltip(item: Pick<Item, "kind">): string {
+  return isOfferKind(item) ? t("同一福利被多个源报道，点击看全部来源") : t("展开查看合并的相关条目");
+}
+
+function relatedBadge(item: Pick<Item, "kind" | "dupCount">): string {
+  const n = item.dupCount ?? 1;
+  return isOfferKind(item) ? t("{n} 个来源", { n }) : t("{n} 篇相关", { n });
 }
 
 export function CodeChip({ code, onCopy }: { code: string; onCopy: (code: string) => void }) {
@@ -268,8 +276,11 @@ export function CompactRow({
   canLike?: boolean;
 }) {
   const deadline = hasDeadlineBadge(item) ? deadlineCountdown(item.expires_at) : null;
-  const exp = deadline ?? expiresLabel(item.expires_at);
+  const exp = isOfferKind(item) ? (deadline ?? expiresLabel(item.expires_at)) : null;
   const scoreDisplay = resolveDisplayScore(item);
+  const isEditorialRow = item.kind === "news" || item.kind === "info" || item.kind === "opensource";
+  const displaySummary = cleanDisplaySummary(item.summary, item.title);
+  const aiReason = item.ai?.reason ?? "";
   const codes = Array.isArray(item.codes) ? item.codes : [];
   const matched = Array.isArray(item.matched) ? item.matched : [];
   const aiRejected = item.ai?.keep === false;
@@ -359,11 +370,11 @@ export function CompactRow({
                   e.stopPropagation();
                   onToggleRelated?.(item.id);
                 }}
-                title={t("同一福利被多个源报道，点击看全部来源")}
+                title={relatedTooltip(item)}
                 className="inline-flex items-center gap-1 rounded bg-brand-subtle px-1.5 py-0.5 text-[11px] font-medium text-accent transition-colors hover:bg-brand-border/50"
               >
                 <Layers size={11} aria-hidden="true" />
-                {expanded ? t("收起") : t("{n} 个来源", { n: item.dupCount ?? 1 })}
+                {expanded ? t("收起") : relatedBadge(item)}
               </button>
             )}
             {item.blockedBy && (
@@ -395,7 +406,25 @@ export function CompactRow({
             <RelativeTime item={item} />
           </span>
         </div>
-        {showSummary && item.ai?.reason && <p title={item.ai.reason} className="row-summary mt-1 text-[12px] leading-relaxed text-ink-500">{item.ai.reason}</p>}
+        {(isEditorialRow || showSummary) && displaySummary && (
+          <p
+            title={displaySummary}
+            className={
+              "row-summary mt-1 " +
+              (isEditorialRow
+                ? "line-clamp-2 text-[13px] leading-relaxed text-ink-700"
+                : "text-[12px] leading-relaxed text-ink-500")
+            }
+          >{displaySummary}</p>
+        )}
+        {showSummary && !displaySummary && aiReason && (
+          <p title={aiReason} className="row-summary mt-1 text-[12px] leading-relaxed text-ink-500">{aiReason}</p>
+        )}
+        {isEditorialRow && showSummary && displaySummary && aiReason && (
+          <p className="mt-0.5 line-clamp-1 text-[11px] text-ink-400">
+            <span className="font-medium">{t("AI 判定：")}</span>{aiReason}
+          </p>
+        )}
       </div>
 
       {/* 右端：兑换码 & 快捷操作 & 相对时间 */}
@@ -526,8 +555,9 @@ export function ItemCard({
   priority?: boolean;
 }) {
   const deadline = hasDeadlineBadge(item) ? deadlineCountdown(item.expires_at) : null;
-  const exp = deadline ?? expiresLabel(item.expires_at);
+  const exp = isOfferKind(item) ? (deadline ?? expiresLabel(item.expires_at)) : null;
   const scoreDisplay = resolveDisplayScore(item);
+  const displaySummary = cleanDisplaySummary(item.summary, item.title);
   const codes = Array.isArray(item.codes) ? item.codes : [];
   const matched = Array.isArray(item.matched) ? item.matched : [];
   const aiRejected = item.ai?.keep === false;
@@ -632,8 +662,8 @@ export function ItemCard({
           {item.title}
         </h3>
 
-        {item.summary && (
-          <p className="mt-1.5 line-clamp-2 text-[13px] leading-relaxed text-ink-600">{item.summary}</p>
+        {displaySummary && (
+          <p className="mt-1.5 line-clamp-2 text-[13px] leading-relaxed text-ink-600">{displaySummary}</p>
         )}
 
         {(matched.length > 0 || codes.length > 0 || item.ai?.reason || (item.dupCount ?? 1) > 1) && (
@@ -654,10 +684,10 @@ export function ItemCard({
                   e.stopPropagation();
                   onToggleRelated?.(item.id);
                 }}
-                title={t("同一福利被多个源报道，点击看全部来源")}
+                title={relatedTooltip(item)}
                 className="rounded bg-brand-subtle px-1.5 py-0.5 font-medium text-accent hover:bg-ink-200/70"
               >
-                {expanded ? t("收起") : t("{n} 个来源", { n: item.dupCount ?? 1 })}
+                {expanded ? t("收起") : relatedBadge(item)}
               </button>
             )}
             {item.ai?.reason && (
@@ -745,7 +775,7 @@ export function ItemCard({
             onClick={(e) => e.stopPropagation()}
           >
             <div className="mb-1 text-[11px] font-medium text-ink-500">
-              {t("其他 {n} 条来源报道", { n: relatedItems.length })}
+              {isOfferKind(item) ? t("其他 {n} 条来源报道", { n: relatedItems.length }) : t("同一事件的相关条目（{n} 条）", { n: relatedItems.length })}
             </div>
             <ul className="space-y-1">
               {relatedItems.map((r) => (
@@ -804,7 +834,9 @@ export function ItemDetailDrawer({
   /** 公开站登录用户、以及自建站（单用户，写 items 全局列）显示点赞；公开站访客不显示 */
   canLike?: boolean;
 }) {
-  const exp = expiresLabel(item.expires_at);
+  const offerKind = isOfferKind(item);
+  const exp = offerKind ? expiresLabel(item.expires_at) : null;
+  const drawerSummary = cleanDisplaySummary(item.summary, item.title);
   const publishedMs = item.published_at ? new Date(item.published_at).getTime() : NaN;
   const firstSeenMs = new Date(item.first_seen_at).getTime();
   const showCollectedTime =
@@ -942,11 +974,17 @@ export function ItemDetailDrawer({
               </span>
             )}
           </div>
+            {!offerKind && (item.dupCount ?? 1) > 1 && (
+              <span className="rounded bg-brand-subtle px-2 py-0.5 font-medium text-accent">
+                {t("{n} 篇相关", { n: item.dupCount ?? 1 })}
+              </span>
+            )}
 
           <h2 className="text-[17px] leading-snug font-semibold text-ink-950">{item.title}</h2>
           {onClassificationSave && item.manualClassification !== undefined && !loading && !error && <ItemClassificationEditor key={item.id} item={item} onSave={onClassificationSave} />}
 
           {/* 透明门槛事实卡（AwesomeFree 范式）：首屏一眼看清门槛、价值、时效与来源 */}
+          {offerKind && (
           <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-ink-200 bg-ink-200 text-[12px]">
             <div className="bg-canvas p-2.5">
               <dt className="text-[11px] text-ink-500">{t("获取门槛")}</dt>
@@ -992,12 +1030,13 @@ export function ItemDetailDrawer({
               </dd>
             </div>
           </dl>
+          )}
           <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 px-1 font-mono text-[11px] tabular-nums text-ink-500">
             <span>{t("发布时间")} {formatLocalDateTime(item.published_at ?? item.first_seen_at)}</span>
             {showCollectedTime && <span>{t("收录时间")} {formatLocalDateTime(item.first_seen_at)}</span>}
           </div>
 
-          {item.ai?.reason && (
+          {item.ai?.reason && (offerKind || Boolean(onClassificationSave)) && (
             <div
               className={
                 "rounded-lg border text-[12px] " +
@@ -1069,17 +1108,17 @@ export function ItemDetailDrawer({
             </div>
           )}
 
-          {item.summary && (
+          {drawerSummary && (
             <div>
               <div className="mb-1 text-[12px] font-medium text-ink-500">{t("摘要")}</div>
-              <p className="text-[13px] leading-relaxed whitespace-pre-wrap text-ink-700">{item.summary}</p>
+              <p className="text-[13px] leading-relaxed whitespace-pre-wrap text-ink-700">{drawerSummary}</p>
             </div>
           )}
 
           {item.content && item.content !== item.summary && (
             <div className="rounded-lg border border-ink-200 bg-surface-hover p-3.5">
               <div className="mb-1.5 text-[12px] font-medium text-ink-500">{t("正文快照（原帖被删也能留档）")}</div>
-              <p className="max-h-[260px] overflow-auto text-[13px] leading-relaxed whitespace-pre-wrap text-ink-700">
+              <p className={offerKind ? "max-h-[260px] overflow-auto text-[13px] leading-relaxed whitespace-pre-wrap text-ink-700" : "text-[13px] leading-relaxed whitespace-pre-wrap text-ink-700"}>
                 {item.content}
               </p>
             </div>
@@ -1175,7 +1214,7 @@ export function ItemDetailDrawer({
               }}
               className="drawer-cta inline-flex min-h-10 w-full items-center justify-center gap-1.5 rounded-lg px-4 text-[13px] font-medium text-on-solid"
             >
-              {item.kind === "news" || item.kind === "info" ? t("查看原文详情") : t("打开原帖领取")} <ArrowUpRight size={14} />
+              {offerKind ? t("打开原帖领取") : t("阅读原文")} <ArrowUpRight size={14} />
             </a>
           </div>
         </div>

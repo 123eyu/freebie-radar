@@ -70,8 +70,8 @@ const drawer = findDrawer();
 const drawerEls = jsxElements(drawer);
 
 function findCta(): ts.JsxElement {
-  const ctas = drawerEls.filter((el) => text(el.openingElement.tagName) === "a" && /打开原帖领取|查看原文详情/.test(text(el)));
-  assert.equal(ctas.length, 1, "详情抽屉里应当只有唯一一个「打开原帖领取 / 查看原文详情」主 CTA");
+  const ctas = drawerEls.filter((el) => text(el.openingElement.tagName) === "a" && /打开原帖领取|阅读原文/.test(text(el)));
+  assert.equal(ctas.length, 1, "详情抽屉里应当只有唯一一个「打开原帖领取 / 阅读原文」主 CTA");
   return ctas[0]!;
 }
 

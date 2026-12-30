@@ -562,7 +562,9 @@ export function FeedWorkspace({ controller }: { controller: FeedController }) {
                       {relatedOpen === item.id && relatedMap[item.id] ? (
                         <div className="pop-enter border-b border-ink-100 bg-surface-hover px-3.5 py-2 sm:px-6">
                           <div className="mb-1 text-[11px] font-medium text-ink-500">
-                            {t("同一事件 / 福利的其他 {n} 条来源报道", { n: relatedMap[item.id]!.length })}
+                            {(item.kind === "freebie" || item.kind === "deal")
+                              ? t("同一事件 / 福利的其他 {n} 条来源报道", { n: relatedMap[item.id]!.length })
+                              : t("同一事件的相关条目（{n} 条）", { n: relatedMap[item.id]!.length })}
                           </div>
                           <ul className="space-y-1 border-l-2 border-brand-border pl-3">
                             {relatedMap[item.id]!.map((r) => (
