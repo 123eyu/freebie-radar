@@ -3,7 +3,6 @@ name: Docker
 on:
   push:
     tags: ["v*"]
-    branches: [main]
     paths-ignore:
       - "docs/**"
       - "**/*.md"
@@ -68,9 +67,9 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: zichuanlan/freebie-radar
-          # latest 跟主干；tag 推送额外打 v1.1.1 与 42add37 这类短 SHA
+          # 只在打 v* tag（或手动触发）时发布：tag 同时打版本号、latest 与短 SHA
           tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=latest
             type=ref,event=tag
             type=sha,prefix=,format=short
           labels: |
