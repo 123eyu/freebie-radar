@@ -1,4 +1,5 @@
 import type { Hono } from "hono";
+import { getTopicsConfig } from "../topics.ts";
 import {
   adminAlias,
   CATEGORY_DESC,
@@ -90,6 +91,7 @@ import type {
 
 /** 条目读路径（列表/详情/关联/导出/统计/热点/分类口径）与自建站个人状态写入口（/api/self/*）。 */
 export function registerItemsRoutes(app: Hono) {
+  app.get("/api/topics", (c) => c.json(getTopicsConfig()));
   app.get("/api/items", (c) => {
     // FEED_TIMING=1 时给这一条请求打分段计时（默认关，零开销）
     const timing = feedTimingStart();
@@ -110,7 +112,7 @@ export function registerItemsRoutes(app: Hono) {
     const viewer: Viewer = { isPublic: scope.publicMode, userId: scope.userId, hideGlobalState: globalStateHidden(id) };
     // 有效排序要在频道默认值补齐之后才算得准（preset 可能给默认 sort），不能只读 q.sort 的裸值。
     // 个性化重排只在「按分数」视图生效：newest / oldest / expiring / price_asc 一律与改动前逐条一致。
-    const effectiveSort = applyChannelQuery(q, getChannels()).sort ?? "newest";
+    const effectiveSort = q.topic ? (q.sort === "latest" || q.sort === "newest" ? "newest" : "score") : applyChannelQuery(q, getChannels()).sort ?? "newest";
     // 有登录用户就用真实 userId（个人状态在 user_item_states、曝光在 user_push_logs），
     // 与 applyUserStates 的展示口径一致；没登录的自建站才有「全局个人状态」这回事，
     // 用 SELFHOST_USER_ID(0) 当哨兵，personalize 内部切到 items / digests。

@@ -32,6 +32,8 @@ import { listBotItems } from "../bot-items.ts";
 import { registerSecurity, registerPublicCache, limitUserAction, adminHostAllowed, clientAddress } from "../security.ts";
 import { generateInitialPassword, hashPassword, validateLocalUsername, validatePassword } from "../password.ts";
 import { reconcileSourceCategory, getSourceHints, getManualClassification } from "../source-settings.ts";
+import { getTopicsConfig } from "../topics.ts";
+import { TOPIC_KIND_MODE_KINDS } from "../../shared/topics.ts";
 import { getClassificationSettings, readClassificationAudit, saveClassificationSettings } from "../classification-settings.ts";
 import {
   buildPreferenceProfile,
@@ -1411,10 +1413,41 @@ export function buildItemsQuery(
   includeBlocked: boolean,
   scope: QueryScope = { userId: null, publicMode: false },
 ) {
-  const q = applyChannelQuery(input, getChannels(), "server");
+  // 主题阅读查询与福利频道隔离：不走频道默认 kind/category/排除源，改由主题规则决定。
+  const topicId = input.topic;
+  const q = topicId
+    ? { ...input, preset: undefined }
+    : applyChannelQuery(input, getChannels(), "server");
   const where: string[] = [];
   const params: SqlValue[] = [];
-
+  if (topicId) {
+    const topic = getTopicsConfig().items.find((item) => item.id === topicId);
+    if (!topic) {
+      where.push("1 = 0");
+    } else {
+      q.kind = TOPIC_KIND_MODE_KINDS[topic.kindMode].join(",");
+      q.hideRejected = "1";
+      if (!q.maxAgeDays && !q.since) {
+        q.maxAgeDays = "14";
+        where.push("COALESCE(published_at, first_seen_at) >= ?");
+        params.push(new Date(Date.now() - 14 * 86_400_000).toISOString());
+      }
+      const include: string[] = [];
+      if (topic.sourceIds?.length) {
+        include.push(`source_id IN (${topic.sourceIds.map(() => "?").join(",")})`);
+        params.push(...topic.sourceIds);
+      }
+      for (const kw of topic.keywords ?? []) {
+        include.push("topic_kw_match(COALESCE(title,''), ?) = 1");
+        params.push(kw);
+      }
+      where.push(include.length ? `(${include.join(" OR ")})` : "1 = 0");
+      for (const kw of topic.excludeKeywords ?? []) {
+        where.push("instr(lower(COALESCE(title,'') || char(10) || COALESCE(summary,'')), lower(?)) = 0");
+        params.push(kw);
+      }
+    }
+  }
   const status = q.status ?? "active";
   // 软删（items.deleted_at 非空）的条目从**所有正常视图**消失：列表、统计、导出、RSS、日报。
   // 这是软删的核心不变量 —— 少了它，被 retention 软删的「用户关闭」条目会继续出现在列表里，

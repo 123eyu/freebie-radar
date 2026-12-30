@@ -1,4 +1,5 @@
 import type { Hono } from "hono";
+import { saveTopicsConfig } from "../topics.ts";
 import {
   adminAlias,
   BACKOFF_THRESHOLD_FAILS,
@@ -241,6 +242,14 @@ export function registerAdminRoutes(app: Hono) {
     const result = resetChannels(body);
     if (!result.ok) return c.json({ error: result.error, ...(result.version === undefined ? {} : { version: result.version }) }, result.conflict ? 409 : 400);
     return c.json({ channels: result.channels, defaultChannels: DEFAULT_CHANNELS, version: result.version });
+  });
+
+  // ---- 主题阅读配置（写接口需管理权限；读走公开的 /api/topics）----
+  app.put("/api/admin/topics", async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const result = saveTopicsConfig(body);
+    if (!result.ok) return c.json({ error: result.error, ...(result.version === undefined ? {} : { version: result.version }) }, result.conflict ? 409 : 400);
+    return c.json({ ...result.config, version: result.version });
   });
   // ---- 屏蔽词管理 ----
   /**

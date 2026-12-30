@@ -5,6 +5,7 @@ import { config } from "./config.ts";
 import { noteQuery, slowQueryEnabled } from "./slowlog.ts";
 import { bankcardPeriodicMergeKey } from "./enrich/dedup.ts";
 import { hasAnyFriction, resolveItemFrictionCsv } from "./enrich/friction.ts";
+import { topicKwMatch } from "../shared/topics.ts";
 
 let db: DatabaseSync | null = null;
 let dbGeneration = 0;
@@ -1070,6 +1071,9 @@ export function getDb(): DatabaseSync {
       kind: typeof kind === "string" ? kind : null,
       category: typeof category === "string" ? category : null,
     }),
+  );
+  db.function("topic_kw_match", { deterministic: true }, (text, keyword) =>
+    topicKwMatch(text, keyword) ? 1 : 0,
   );
   return db;
 }
