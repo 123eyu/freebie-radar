@@ -63,19 +63,29 @@ export function decodeEntities(s: string): string {
     });
 }
 
-/** 粗暴但够用的 HTML → 纯文本。 */
+/** 先解码实体再剥标签：Google News RSS 的双重编码 `&lt;a href=&quot;...&quot;&gt;` 解码后才会被剥掉。 */
 export function cleanText(input: string | null | undefined, maxLength = 400): string {
   if (!input) return "";
-  const text = decodeEntities(
-    String(input)
-      .replace(/<script[\s\S]*?<\/script>/gi, " ")
-      .replace(/<style[\s\S]*?<\/style>/gi, " ")
-      .replace(/<br\s*\/?>/gi, " ")
-      .replace(/<\/p>/gi, " ")
-      .replace(/<[^>]+>/g, " ")
-      .replace(/\s+/g, " "),
-  ).trim();
+  const text = decodeEntities(String(input))
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<br\s*\/?>/gi, " ")
+    .replace(/<\/p>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
   return text.length > maxLength ? `${text.slice(0, maxLength)}…` : text;
+}
+
+/** 保守剥掉中文资讯标题尾部媒体名后缀（只剥一层；前缀不足 8 字或无匹配原样返回）。 */
+const MEDIA_TITLE_SUFFIX_RE = /\s+[-–—]\s+([^\s\-–—]{2,12})$/;
+const MEDIA_TAIL_WORD_RE = /(?:网|报|社|新闻|客户端|电视台|TV)$/i;
+
+export function stripMediaTitleSuffix(title: string): string {
+  const m = MEDIA_TITLE_SUFFIX_RE.exec(title);
+  if (!m || !MEDIA_TAIL_WORD_RE.test(m[1]!)) return title;
+  const head = title.slice(0, m.index).trim();
+  return head.length >= 8 ? head : title;
 }
 
 export type ParseDateOptions = {

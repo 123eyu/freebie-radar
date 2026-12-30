@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { classify, demoteOfflineCategory, enrichItem, isOfflineWorthy, scoreItem } from "../src/server/enrich/index.ts";
-import { cleanText, guessExpiry, normalizeUrl, parseDate, urlKey } from "../src/server/enrich/normalize.ts";
+import { cleanText, guessExpiry, normalizeUrl, parseDate, stripMediaTitleSuffix, urlKey } from "../src/server/enrich/normalize.ts";
 
 test("URL 规范化：追踪参数、片段、尾斜杠都不影响去重键", () => {
   const a = "https://Example.com/deal/1?utm_source=x&utm_medium=y&b=2#top";
@@ -165,5 +165,84 @@ test("屏蔽词：关键词、正则与源作用域", () => {
   assert.equal(isBlocked({ title: "国际油价跌破 90", source_id: "v2ex-free" }, rules), false);
   assert.equal(matchBlockRules({ title: "Epic 免费领游戏", source_id: "epic-free" }, rules), null);
   assert.ok(PRESET_NOISE_PATTERNS.length >= 10);
+});
+
+test("清洗：先解码再剥标签，双重编码的 RSS 链接不留裸标签与 href", () => {
+  const encoded = cleanText("&lt;a href=&quot;https://news.google.com/rss/articles/xxx&quot;&gt;重要新闻标题&lt;/a&gt;");
+  assert.equal(encoded, "重要新闻标题");
+  assert.ok(!encoded.includes("<") && !encoded.includes("href="));
+  const raw = cleanText('<a href="https://example.com/p">正文内容</a>');
+  assert.equal(raw, "正文内容");
+  assert.ok(!raw.includes("<") && !raw.includes("href="));
+  assert.equal(cleanText("<script>alert(1)</script>第一段<br>第二段<style>.x{}</style>"), "第一段 第二段");
+  // &amp;lt; 只解码一次，不能被二次解码成 '<'
+  const double = cleanText("&amp;lt;span&amp;gt;");
+  assert.equal(double, "&lt;span&gt;");
+  assert.ok(!double.includes("<") && !double.includes("href="));
+  const long = cleanText(`&lt;a href=&quot;https://x.com&quot;&gt;${"a".repeat(500)}&lt;/a&gt;`, 10);
+  assert.equal(long, `${"a".repeat(10)}…`);
+  assert.ok(!long.includes("<") && !long.includes("href="));
+});
+
+test("标题后缀：只剥一层媒体名后缀，不碰福利标题的正常副标题", () => {
+  const base = "多部门联合发布新一轮促消费政策措施";
+  for (const suffix of [" - 央视网", " - 中新网", " - 澎湃新闻", " — 界面新闻", " - 新华网", " - 央视新闻客户端", " - 北京电视台", " - CCTV"]) {
+    assert.equal(stripMediaTitleSuffix(base + suffix), base, suffix);
+  }
+  assert.equal(
+    stripMediaTitleSuffix("Epic Games - Another Crab's Treasure"),
+    "Epic Games - Another Crab's Treasure",
+    "尾词不是媒体名后缀时绝不剥",
+  );
+  assert.equal(stripMediaTitleSuffix("短标题 - 央视网"), "短标题 - 央视网", "前缀不足 8 字不剥");
+  assert.equal(stripMediaTitleSuffix(`${base} - 央视网 - 某报`), `${base} - 央视网`, "只剥一层");
+});
+
+test("过期时间：最终 kind 非 freebie/deal 时一律为 null，福利/好价仍保留", () => {
+  const now = new Date().toISOString();
+  const info = enrichItem(
+    {
+      externalId: "exp-info",
+      url: "https://example.com/2028-plan",
+      title: "目标2028或2029全面建成算力网络",
+      summary: "报道称项目将在 3 天后截止申报，目标2028或2029。",
+      publishedAt: now,
+      kindHint: "info",
+      expiresAt: new Date(Date.now() + 1096 * 86_400_000).toISOString(),
+    },
+    "rss-ithome",
+  );
+  assert.ok(info);
+  assert.equal(info.kind, "info");
+  assert.equal(info.expiresAt, null, "存量 info 的 expiresAt 也必须清为 null");
+
+  const news = enrichItem(
+    {
+      externalId: "exp-news",
+      url: "https://example.com/tonight",
+      title: "白宫讲话今晚结束，相关法案进入表决",
+      summary: "该消息 3 天后截止讨论。",
+      publishedAt: now,
+      kindHint: "news",
+    },
+    "cctv-news",
+  );
+  assert.ok(news);
+  assert.equal(news.kind, "news");
+  assert.equal(news.expiresAt, null);
+
+  const freebie = enrichItem(
+    {
+      externalId: "exp-freebie",
+      url: "https://example.com/free",
+      title: "免费领取 7 天会员，3 天后截止",
+      summary: "限时领取，先到先得。",
+      publishedAt: now,
+    },
+    "v2ex-free",
+  );
+  assert.ok(freebie);
+  assert.ok(freebie.kind === "freebie" || freebie.kind === "deal", `应识别为福利/好价，实际 ${freebie.kind}`);
+  assert.ok(freebie.expiresAt, "福利/好价必须保留推断出的截止时间");
 });
 

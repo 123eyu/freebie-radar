@@ -132,7 +132,8 @@ test("static-run: 离线 fixture 输出合法 feed.json / rss.xml 并正确去�
   assert.ok(epicXmlItem, "RSS 应包含斗阵骑士条目");
   assert.ok(epicXmlItem.guid["#text"].startsWith("radar-"));
   assert.ok(epicXmlItem.pubDate.includes("2026"));
-  assert.ok(epicXmlItem.description.includes("&lt;tag&gt;"), "description HTML 应正确转义 <tag>");
+  assert.ok(!epicXmlItem.description.includes("<tag>") && !epicXmlItem.description.includes("&lt;tag&gt;"), "已解码的 HTML 标签应被剥除，不留进 RSS description");
+  assert.ok(epicXmlItem.description.includes("包含特殊字符"), "摘要正文应保留");
   assert.ok(epicXmlItem.description.includes("&amp;"), "description HTML 应正确转义 &");
   assert.ok(epicXmlItem.description.includes("]]&gt;") || epicXmlItem.description.includes("]]&amp;gt;") || epicXmlItem.description.includes("]]>"), "CDATA 边界 ]]> 不得破坏 XML");
   assert.ok(!epicXmlItem.description.includes("\u001b"), "控制字符 ESC 应被剥除");

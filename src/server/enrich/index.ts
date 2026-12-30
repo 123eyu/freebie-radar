@@ -1,4 +1,4 @@
-import { cleanText, guessExpiry, normalizeUrl, sanitizeImageUrl, urlKey } from "./normalize.ts";
+import { cleanText, guessExpiry, normalizeUrl, sanitizeImageUrl, stripMediaTitleSuffix, urlKey } from "./normalize.ts";
 import type { RawItem } from "../collectors/types.ts";
 import { extractCodes } from "./codes.ts";
 import { extractPrice } from "./pricing.ts";
@@ -728,7 +728,7 @@ export function enrichItem(
   sourceId: string,
   hints?: SourceHints,
 ): EnrichedItem | null {
-  const title = cleanText(raw.title, 200);
+  const title = stripMediaTitleSuffix(cleanText(raw.title, 200));
   if (!title) return null;
   const summary = cleanText(raw.summary ?? "", 400);
   const url = normalizeUrl(raw.url);
@@ -783,6 +783,8 @@ export function enrichItem(
     isFree: priceInfo.isFree,
   });
   kind = evidenced.kind;
+  // 最终 kind 之后兜底：只有福利/好价保留截止时间，资讯/信息/开源等一律不挂倒计时（含 raw.expiresAt 存量值）
+  const finalExpiresAt = kind === "freebie" || kind === "deal" ? expiresAt : null;
   obtain = (evidenced.obtain ?? obtain) as ObtainMode;
   category = categoryForSource(sourceId, (evidenced.category ?? category) as Category, hints);
   const { score, reason } = scoreItem({
@@ -792,14 +794,14 @@ export function enrichItem(
     sourceId,
     category,
     tags,
-    expiresAt,
+    expiresAt: finalExpiresAt,
     isFree: priceInfo.isFree,
     price: priceInfo.price,
     codes,
     kind,
   });
 
-  const expired = Boolean(expiresAt && new Date(expiresAt).getTime() < Date.now());
+  const expired = Boolean(finalExpiresAt && new Date(finalExpiresAt).getTime() < Date.now());
 
   return {
     ...raw,
@@ -813,7 +815,7 @@ export function enrichItem(
     urlKey: raw.urlKeySuffix ? urlKey(url) + "|" + raw.urlKeySuffix : urlKey(url),
     category,
     tags,
-    expiresAt,
+    expiresAt: finalExpiresAt,
     baseScore: score,
     score,
     imageUrl: sanitizeImageUrl(raw.imageUrl, url),
