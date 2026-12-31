@@ -252,6 +252,10 @@ export const SEEDS: SourceSeed[] = [
   { id: "rss-slickdeals", name: "Slickdeals（需过盾）", kind: "rss", enabled: false, intervalSec: 3600, config: { feeds: [{ id: "slickdeals", url: "https://slickdeals.net/newsearch.php?rss=1&searcharea=deals&searchin=first", limit: 30 }] } },
   { id: "rss-appinn", name: "小众软件 Appinn", kind: "rss", enabled: false, config: { feeds: [{ id: "appinn", url: "https://www.appinn.com/feed/", limit: 20 }] } },
   { id: "rss-sspai", name: "少数派", kind: "rss", enabled: false, config: { feeds: [{ id: "sspai", url: "https://sspai.com/feed", limit: 20 }] } },
+  { id: "rss-landian", name: "蓝点网 · 科技快讯", kind: "rss", enabled: false, intervalSec: 600, config: { kindHint: "info", categoryHint: "tech", feeds: [{ id: "landian", url: "https://www.landiannews.com/feed", limit: 30, kindHint: "info", categoryHint: "tech" }] } },
+  { id: "rss-geekpark", name: "极客公园", kind: "rss", enabled: false, intervalSec: 900, config: { kindHint: "info", categoryHint: "tech", feeds: [{ id: "geekpark", url: "https://www.geekpark.net/rss", limit: 30, kindHint: "info", categoryHint: "tech" }] } },
+  { id: "rss-thedecoder", name: "The Decoder · AI 前沿", kind: "rss", enabled: false, intervalSec: 900, config: { kindHint: "info", categoryHint: "ai", feeds: [{ id: "thedecoder", url: "https://the-decoder.com/feed/", limit: 30, kindHint: "info", categoryHint: "ai" }] } },
+  { id: "rss-9to5mac", name: "9to5Mac · 苹果与数码", kind: "rss", enabled: false, intervalSec: 900, config: { kindHint: "info", categoryHint: "hardware", feeds: [{ id: "9to5mac", url: "https://9to5mac.com/feed/", limit: 30, kindHint: "info", categoryHint: "hardware" }] } },
   // === 重要新闻（央视新闻 / 中新网 / 国际权威中文媒体，直入「重要新闻」频道，严禁导购/社区源混入）===
   {
     id: "cctv-news",

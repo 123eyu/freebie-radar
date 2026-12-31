@@ -33,7 +33,7 @@ import { registerSecurity, registerPublicCache, limitUserAction, adminHostAllowe
 import { generateInitialPassword, hashPassword, validateLocalUsername, validatePassword } from "../password.ts";
 import { reconcileSourceCategory, getSourceHints, getManualClassification } from "../source-settings.ts";
 import { getTopicsConfig } from "../topics.ts";
-import { TOPIC_KIND_MODE_KINDS } from "../../shared/topics.ts";
+import { TOPIC_KIND_MODE_KINDS, resolveTopicExcludeSourceIds, topicIncludeSql } from "../../shared/topics.ts";
 import { getClassificationSettings, readClassificationAudit, saveClassificationSettings } from "../classification-settings.ts";
 import {
   buildPreferenceProfile,
@@ -1427,24 +1427,27 @@ export function buildItemsQuery(
     } else {
       q.kind = TOPIC_KIND_MODE_KINDS[topic.kindMode].join(",");
       q.hideRejected = "1";
+      // 推荐（hot）默认看近 3 天热议，最新（latest）默认看近 14 天，避免推荐页全是十几天前的旧文
+      const topicWindowDays = (input.sort === "latest" || input.sort === "newest") ? 14 : 3;
       if (!q.maxAgeDays && !q.since) {
-        q.maxAgeDays = "14";
+        q.maxAgeDays = String(topicWindowDays);
         where.push("COALESCE(published_at, first_seen_at) >= ?");
-        params.push(new Date(Date.now() - 14 * 86_400_000).toISOString());
+        params.push(new Date(Math.floor(Date.now() / 60_000) * 60_000 - topicWindowDays * 86_400_000).toISOString());
       }
-      const include: string[] = [];
-      if (topic.sourceIds?.length) {
-        include.push(`source_id IN (${topic.sourceIds.map(() => "?").join(",")})`);
-        params.push(...topic.sourceIds);
+      // 含福利/好价的主题自动排除已过期条目，防止展示“几日前已截止”的失效羊毛
+      if (topic.kindMode === "deals" || topic.kindMode === "all") {
+        where.push("(kind NOT IN ('freebie','deal') OR expires_at IS NULL OR expires_at > ?)");
+        params.push(new Date().toISOString());
       }
-      for (const kw of topic.keywords ?? []) {
-        include.push("topic_kw_match(COALESCE(title,''), ?) = 1");
-        params.push(kw);
-      }
-      where.push(include.length ? `(${include.join(" OR ")})` : "1 = 0");
+      where.push(topicIncludeSql(topic, (value) => params.push(value)));
       for (const kw of topic.excludeKeywords ?? []) {
         where.push("instr(lower(COALESCE(title,'') || char(10) || COALESCE(summary,'')), lower(?)) = 0");
         params.push(kw);
+      }
+      const excludeSourceIds = resolveTopicExcludeSourceIds(topic);
+      if (excludeSourceIds.length) {
+        where.push(`source_id NOT IN (${excludeSourceIds.map(() => "?").join(",")})`);
+        params.push(...excludeSourceIds);
       }
     }
   }

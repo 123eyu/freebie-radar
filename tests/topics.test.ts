@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { Hono } from "hono";
-import { DEFAULT_TOPICS_CONFIG, topicKwMatch, validateTopicsConfig, type TopicDef } from "../src/shared/topics.ts";
+import { cloneTopicsConfig, DEFAULT_NEWS_EXCLUDE_SOURCE_IDS, DEFAULT_TOPICS_CONFIG, resolveTopicExcludeSourceIds, topicKwMatch, topicKeywordsMatchAny, validateTopicsConfig, type TopicDef } from "../src/shared/topics.ts";
 import { filterSources, readLocalTopics, resolveInitialHome, writeLocalTopics } from "../src/web/src/lib/topics.ts";
 
 /* ------------------------------------------------------------------ *
@@ -73,6 +73,44 @@ test("无源且无关键词报中文错误，order 按数组下标归一化，de
   }
 });
 
+test("excludeSourceIds 校验：去空白去重、[] 保留、上限 50、非数组/非字符串报错", () => {
+  const good = validateTopicsConfig({ items: [okTopic({ excludeSourceIds: [" rss-smzdm ", "tg-cn-deals", "rss-smzdm"] })] });
+  assert.equal(good.ok, true);
+  if (good.ok) assert.deepEqual(good.config.items[0]!.excludeSourceIds, ["rss-smzdm", "tg-cn-deals"]);
+
+  const empty = validateTopicsConfig({ items: [okTopic({ excludeSourceIds: [] })] });
+  assert.equal(empty.ok, true);
+  if (empty.ok) {
+    assert.deepEqual(empty.config.items[0]!.excludeSourceIds, []);
+    assert.deepEqual(resolveTopicExcludeSourceIds(empty.config.items[0]!), []);
+  }
+
+  const tooMany = validateTopicsConfig({ items: [okTopic({ excludeSourceIds: Array.from({ length: 51 }, (_, i) => `s${i}`) })] });
+  assert.equal(tooMany.ok, false);
+  assert.equal(tooMany.ok ? "" : tooMany.error, "主题「探针」的排除来源最多 50 个");
+  for (const bad of ["rss-smzdm", [{ toString: null }], [""]]) {
+    assert.equal(validateTopicsConfig({ items: [okTopic({ excludeSourceIds: bad })] }).ok, false);
+  }
+  assert.deepEqual(resolveTopicExcludeSourceIds({ sourceIds: ["rss-smzdm"], kindMode: "news" }), ["tg-cn-deals"]);
+  assert.deepEqual(resolveTopicExcludeSourceIds({ sourceIds: [], kindMode: "news" }), [...DEFAULT_NEWS_EXCLUDE_SOURCE_IDS]);
+  assert.deepEqual(resolveTopicExcludeSourceIds({ sourceIds: [], kindMode: "all" }), []);
+});
+
+
+test("sourceKeywordOnly 校验：布尔值保留（含 false），非布尔报错，cloneTopicsConfig 不丢字段", () => {
+  const good = validateTopicsConfig({ items: [okTopic({ sourceKeywordOnly: true }), okTopic({ id: "probe2", sourceKeywordOnly: false })] });
+  assert.equal(good.ok, true);
+  if (good.ok) {
+    assert.equal(good.config.items[0]!.sourceKeywordOnly, true);
+    assert.equal(good.config.items[1]!.sourceKeywordOnly, false);
+    const cloned = cloneTopicsConfig(good.config);
+    assert.equal(cloned.items[0]!.sourceKeywordOnly, true);
+    assert.equal(cloned.items[1]!.sourceKeywordOnly, false);
+  }
+  const bad = validateTopicsConfig({ items: [okTopic({ sourceKeywordOnly: "yes" })] });
+  assert.equal(bad.ok, false);
+  assert.equal(bad.ok ? "" : bad.error, "主题「探针」的仅按来源筛选开关不合法");
+});
 /* ------------------------------------------------------------------ *
  * 2. 英文关键词词边界与中文子串
  * ------------------------------------------------------------------ */
@@ -222,6 +260,11 @@ before(async () => {
     { id: 10, sourceId: "rss-qbitai", title: "AI 噪音消息", kind: "noise" },
     { id: 11, sourceId: "rss-qbitai", title: "AI 被判拒", kind: "news", aiKeep: 0 },
     { id: 12, sourceId: "rss-qbitai", title: "AI 老消息", kind: "news", ageDays: 15 },
+    { id: 13, sourceId: "rss-smzdm", title: "什么值得买 AI 显卡优惠汇总", kind: "info" },
+    { id: 14, sourceId: "tg-cn-deals", title: "TG 中文优惠频道 AI 好价推送", kind: "info" },
+    { id: 101, sourceId: "src-intersect-a", title: "INTERSECTKW 命中 A 源报道", kind: "news" },
+    { id: 102, sourceId: "src-intersect-a", title: "A 源其他新闻", kind: "news" },
+    { id: 103, sourceId: "src-intersect-b", title: "INTERSECTKW 在 B 源的独立快讯", kind: "news" },
   ];
   for (const row of rows) insertItem(db, row);
 
@@ -299,4 +342,73 @@ test("sort=latest 按时间倒序、sort=hot 按综合分排序", async () => {
   assert.equal(latest.length, 3);
   const hot = await titles("topic=probe&sort=hot");
   assert.equal(hot.length, 3);
+});
+
+test("topicKeywordsMatchAny 预编译批量匹配与单词匹配结果一致", () => {
+  const kws = ["AI", "OpenAI", "大模型", "Kimi"];
+  const samples = ["AI 模型发布", "Email 客户端", "OpenAI 新模型", "支持 OpenAIs 插件", "Kimi 更新", "月之暗面大模型", "普通新闻"];
+  for (const s of samples) {
+    const expectHit = kws.some((k) => topicKwMatch(s, k));
+    assert.equal(topicKeywordsMatchAny(s, JSON.stringify(kws)), expectHit, `sample: ${s}`);
+    assert.equal(topicKeywordsMatchAny(s, JSON.stringify(kws)), expectHit, "第二次走缓存仍一致");
+  }
+});
+
+test("/api/items?topic=probe 资讯默认排除导购源，excludeSourceIds 与显式包含来源可覆盖", async () => {
+  const baseItem = { id: "probe", name: "探针主题", sourceIds: ["rss-qbitai"], keywords: ["Kimi", "大模型", "AI"], excludeKeywords: ["不想要"], kindMode: "news" };
+  const smzdm = "什么值得买 AI 显卡优惠汇总";
+  const tg = "TG 中文优惠频道 AI 好价推送";
+  const put = async (items: unknown[]) => {
+    const version = ((await (await app.request("/api/topics")).json()) as { version: number }).version;
+    const res = await app.request("/api/admin/topics", {
+      method: "PUT", headers: adminHeaders, body: JSON.stringify({ defaultHome: "topics", defaultTopicId: "probe", items, expectedVersion: version }),
+    });
+    assert.equal(res.status, 200);
+  };
+
+  const initial = await titles("topic=probe&sort=hot");
+  assert.ok(!initial.includes(smzdm) && !initial.includes(tg), "默认排除 smzdm 与 tg-cn-deals");
+
+  await put([{ ...baseItem, excludeSourceIds: [] }]);
+  const cleared = await titles("topic=probe&sort=hot");
+  assert.ok(cleared.includes(smzdm) && cleared.includes(tg), "excludeSourceIds=[] 允许两源进入主题");
+
+  await put([{ ...baseItem, excludeSourceIds: ["rss-smzdm"] }]);
+  const partial = await titles("topic=probe&sort=hot");
+  assert.ok(!partial.includes(smzdm) && partial.includes(tg), "只排除 smzdm");
+
+  await put([{ ...baseItem, sourceIds: ["rss-qbitai", "rss-smzdm"], excludeSourceIds: ["rss-smzdm", "tg-cn-deals"] }]);
+  const included = await titles("topic=probe&sort=hot");
+  assert.ok(included.includes(smzdm) && !included.includes(tg), "显式包含来源优先于排除列表");
+
+  await put([baseItem]);
+});
+
+test("/api/items?topic= 交集模式：sourceKeywordOnly 仅在勾选来源内匹配关键词，空来源不退化为空结果", async () => {
+  const put = async (item: Record<string, unknown>) => {
+    const version = ((await (await app.request("/api/topics")).json()) as { version: number }).version;
+    const res = await app.request("/api/admin/topics", {
+      method: "PUT", headers: adminHeaders,
+      body: JSON.stringify({ defaultHome: "topics", defaultTopicId: "intersect-probe", items: [item], expectedVersion: version }),
+    });
+    assert.equal(res.status, 200);
+  };
+  const base = { id: "intersect-probe", name: "交集探针", sourceIds: ["src-intersect-a"], keywords: ["INTERSECTKW"], kindMode: "news" };
+  const aHit = "INTERSECTKW 命中 A 源报道";
+  const aOther = "A 源其他新闻";
+  const bHit = "INTERSECTKW 在 B 源的独立快讯";
+
+  await put(base);
+  assert.deepEqual((await titles("topic=intersect-probe&sort=latest")).sort(), [aHit, aOther, bHit].sort(), "默认并集：来源全收 + 关键词补充");
+
+  await put({ ...base, sourceKeywordOnly: false });
+  assert.deepEqual((await titles("topic=intersect-probe&sort=latest")).sort(), [aHit, aOther, bHit].sort(), "显式 false 仍为并集");
+
+  await put({ ...base, sourceKeywordOnly: true });
+  assert.deepEqual(await titles("topic=intersect-probe&sort=latest"), [aHit], "交集模式：只返回 A 源且命中关键词的条目");
+
+  await put({ ...base, sourceIds: [], sourceKeywordOnly: true });
+  assert.deepEqual((await titles("topic=intersect-probe&sort=latest")).sort(), [aHit, bHit].sort(), "仅关键词时即使开启交集开关仍全站匹配");
+
+  await put({ id: "probe", name: "探针主题", sourceIds: ["rss-qbitai"], keywords: ["Kimi", "大模型", "AI"], excludeKeywords: ["不想要"], kindMode: "news" });
 });

@@ -181,3 +181,10 @@ test("ItemDetailDrawer 管理员可见 AI 判定，福利保留四宫格与紧�
   assert.ok(html.includes("max-h-[260px]"), "福利仍保留紧凑滚动快照");
   assert.ok(html.includes("天后截止"));
 });
+
+test("cleanDisplaySummary 剥掉存量截断未闭合标签尾巴与 Markdown 粗体星号", () => {
+  const s1 = cleanDisplaySummary('人工智能法草案提请初审 <a href="https://news.google.com/rss/articles/xxx', "别的标题");
+  assert.ok(!s1.includes("<a") && !s1.includes("href") && s1.includes("人工智能法草案"), s1);
+  const s2 = cleanDisplaySummary('正文摘要内容 **重点加粗** 末尾 <img src="https://img.ithome.com/newsuploadfiles/2026/', "标题");
+  assert.ok(!s2.includes("<img") && !s2.includes("**") && s2.includes("重点加粗"), s2);
+});

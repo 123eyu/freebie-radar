@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { ArrowDown, ArrowUp, Pencil, Plus, RotateCcw, Save, Trash2, X } from "lucide-react";
-import { TOPIC_KIND_MODES, type DefaultHome, type TopicDef, type TopicKindMode, type TopicsConfig } from "../../../../shared/topics.ts";
+import { DEFAULT_NEWS_EXCLUDE_SOURCE_IDS, TOPIC_KIND_MODES, type DefaultHome, type TopicDef, type TopicKindMode, type TopicsConfig } from "../../../../shared/topics.ts";
 import { t } from "../../lib/i18n.ts";
 import { SourceMultiSelect, type SourceOption } from "./SourceMultiSelect.tsx";
 
@@ -82,21 +82,27 @@ export function TopicEditorModal(props: TopicEditorModalProps) {
   const { mode, topic, isLocal, sources, serverConfig, localTopics, onClose } = props;
   const [name, setName] = useState("");
   const [sourceIds, setSourceIds] = useState<string[]>([]);
+  const [excludeSourceIds, setExcludeSourceIds] = useState<string[]>([]);
   const [keywords, setKeywords] = useState<string[]>([]);
   const [excludeKeywords, setExcludeKeywords] = useState<string[]>([]);
   const [kindMode, setKindMode] = useState<TopicKindMode>("news");
   const [defaultSort, setDefaultSort] = useState<"hot" | "latest">("hot");
+  const [minScore, setMinScore] = useState<number>(55);
   const [setAsDefaultTopic, setSetAsDefaultTopic] = useState(false);
+  const [sourceKeywordOnly, setSourceKeywordOnly] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
     if (mode !== "editor") return;
     setName(topic?.name ?? "");
     setSourceIds(topic?.sourceIds ? [...topic.sourceIds] : []);
+    setExcludeSourceIds(topic?.excludeSourceIds ? [...topic.excludeSourceIds] : (topic?.kindMode === "news" ? [...DEFAULT_NEWS_EXCLUDE_SOURCE_IDS] : []));
     setKeywords(topic?.keywords ? [...topic.keywords] : []);
     setExcludeKeywords(topic?.excludeKeywords ? [...topic.excludeKeywords] : []);
     setKindMode(topic?.kindMode ?? "news");
     setDefaultSort(topic?.defaultSort ?? "hot");
+    setMinScore(typeof topic?.minScore === "number" ? topic.minScore : 55);
+    setSourceKeywordOnly(Boolean(topic?.sourceKeywordOnly));
     setSetAsDefaultTopic(false);
     setError("");
   }, [mode, topic]);
@@ -123,10 +129,13 @@ export function TopicEditorModal(props: TopicEditorModalProps) {
       id: topic?.id ?? `topic-${Date.now().toString(36)}`,
       name: trimmed,
       ...(sourceIds.length ? { sourceIds } : {}),
+      excludeSourceIds,
       ...(keywords.length ? { keywords } : {}),
       ...(excludeKeywords.length ? { excludeKeywords } : {}),
       kindMode,
       defaultSort,
+      minScore,
+      sourceKeywordOnly,
       order: topic?.order ?? 0,
     };
   };
@@ -181,7 +190,7 @@ export function TopicEditorModal(props: TopicEditorModalProps) {
                 <div className="inline-flex rounded-md border border-ink-200 bg-surface p-0.5">
                   {(["feed", "topics"] as const).map((home) => (
                     <button key={home} type="button" onClick={() => props.onDefaultHome(home)} className={`rounded px-2.5 py-1 ${serverConfig.defaultHome === home ? "bg-accent font-medium text-white" : "text-ink-600"}`}>
-                      {home === "feed" ? t("福利工作台") : t("主题阅读")}
+                      {home === "feed" ? t("资源流") : t("主题阅读")}
                     </button>
                   ))}
                 </div>
@@ -209,6 +218,19 @@ export function TopicEditorModal(props: TopicEditorModalProps) {
                 <label className="mb-1 block text-[12px] font-medium text-ink-700">{t("包含来源")}</label>
                 <SourceMultiSelect sources={sources} value={sourceIds} onChange={setSourceIds} />
                 <p className="mt-1 text-[11px] text-ink-400">{t("选中来源的全部报道都会进入主题，与下方关键词取并集。")}</p>
+              </div>
+              <div>
+                <label className="flex cursor-pointer items-center gap-2 text-[12px] text-ink-700">
+                  <input type="checkbox" checked={sourceKeywordOnly} onChange={(event) => setSourceKeywordOnly(event.target.checked)} className="accent-accent" />
+                  {t("仅在勾选来源内按下方关键词筛选")}
+                </label>
+                <p className="mt-1 text-[11px] text-ink-400">{t("勾选后：只在上方勾选的来源里挑标题命中关键词的报道，避免综合站的其他新闻混入；不勾则为「来源全收 + 关键词补充」。")}</p>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-[12px] font-medium text-ink-700">{t("排除来源（可选）")}</label>
+                <SourceMultiSelect sources={sources} value={excludeSourceIds} onChange={setExcludeSourceIds} />
+                <p className="mt-1 text-[11px] text-ink-400">{t("选中来源的报道不会进入主题；资讯主题出厂默认排除什么值得买和 TG 中文优惠频道，可自行增删或清空。")}</p>
               </div>
 
               <KeywordChips
@@ -245,6 +267,15 @@ export function TopicEditorModal(props: TopicEditorModalProps) {
                     </button>
                   ))}
                 </div>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-[12px] font-medium text-ink-700">{t("最低质量分（过滤低分灌水，0-100，默认 55）")}</label>
+                <div className="flex items-center gap-3">
+                  <input type="number" min={0} max={100} value={minScore} onChange={(e) => setMinScore(Math.max(0, Math.min(100, Number(e.target.value) || 0)))} className="h-9 w-24 rounded-md border border-ink-200 bg-surface px-2.5 text-[13px] text-ink-900" />
+                  <input type="range" min={0} max={95} step={5} value={minScore} onChange={(e) => setMinScore(Number(e.target.value))} className="flex-1 accent-accent" />
+                </div>
+                <p className="mt-1 text-[11px] text-ink-400">{t("分数越高越严格，只保留高分大新闻；想内容更多就调低一些。")}</p>
               </div>
 
               {!isLocal && (

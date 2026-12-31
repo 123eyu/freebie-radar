@@ -1,5 +1,6 @@
 import type { Hono } from "hono";
 import { getTopicsConfig } from "../topics.ts";
+import { buildTopicPulse, resolveTopicDef } from "../topic-pulse.ts";
 import {
   adminAlias,
   CATEGORY_DESC,
@@ -90,8 +91,16 @@ import type {
 } from "./shared.ts";
 
 /** 条目读路径（列表/详情/关联/导出/统计/热点/分类口径）与自建站个人状态写入口（/api/self/*）。 */
+
 export function registerItemsRoutes(app: Hono) {
   app.get("/api/topics", (c) => c.json(getTopicsConfig()));
+  app.get("/api/topics/pulse", (c) => {
+    const topicId = (c.req.query("topicId") ?? "").trim();
+    const spec = c.req.query("spec");
+    const topic = resolveTopicDef(topicId, spec);
+    if (!topic) return c.json({ error: "主题不存在或规则无效" }, 404);
+    return c.json(buildTopicPulse(topic, c.req.query("hours")));
+  });
   app.get("/api/items", (c) => {
     // FEED_TIMING=1 时给这一条请求打分段计时（默认关，零开销）
     const timing = feedTimingStart();

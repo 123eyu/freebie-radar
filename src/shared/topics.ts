@@ -1,7 +1,7 @@
 /**
  * 「主题阅读」配置的唯一定义源，前端与服务端共用。
  *
- * 主题规则 = 包含来源（sourceIds）+ 标题关键词（keywords）的 OR 并集，
+ * 主题规则 = 包含来源（sourceIds）+ 标题关键词（keywords）的 OR 并集（sourceKeywordOnly=true 时取交集），
  * 再按 kindMode 限定内容形态、按 excludeKeywords 从标题/摘要剔除。
  */
 
@@ -13,9 +13,14 @@ export interface TopicDef {
   name: string;
   sourceIds?: string[];
   keywords?: string[];
+  /** 排除的数据源 ID；undefined=未配置（news 走默认排除），[]=显式不排除 */
+  excludeSourceIds?: string[];
   excludeKeywords?: string[];
   kindMode: TopicKindMode;
   defaultSort?: "hot" | "latest";
+  minScore?: number;
+  /** true = 仅在 sourceIds 内匹配 keywords（两者都非空时取交集而非并集）；默认 false 保持来源全收+关键词补充。 */
+  sourceKeywordOnly?: boolean;
   order: number;
 }
 
@@ -26,6 +31,46 @@ export interface TopicsConfig {
 }
 
 export const TOPIC_KIND_MODES: readonly TopicKindMode[] = ["news", "opensource", "deals", "all"];
+
+/** 资讯主题出厂默认排除的数据源：导购站与 TG 优惠聚合大量文章 kind=info，不属于行业资讯。 */
+export const DEFAULT_NEWS_EXCLUDE_SOURCE_IDS: readonly string[] = ["rss-smzdm", "tg-cn-deals"];
+
+/** 三态语义：undefined=未配置走 news 出厂默认，[]=显式不排除，非空=自定义排除；用户显式包含的来源优先，永不被排除。 */
+export function resolveTopicExcludeSourceIds(topic: Pick<TopicDef, "sourceIds" | "excludeSourceIds" | "kindMode">): string[] {
+  const base = topic.excludeSourceIds !== undefined
+    ? topic.excludeSourceIds
+    : (topic.kindMode === "news" ? [...DEFAULT_NEWS_EXCLUDE_SOURCE_IDS] : []);
+  const included = new Set(topic.sourceIds ?? []);
+  const out: string[] = [];
+  for (const id of base) {
+    if (!included.has(id) && !out.includes(id)) out.push(id);
+  }
+  return out;
+}
+
+/** 构造主题「包含条件」SQL 片段并同步追加参数；sourceKeywordOnly=true 时来源与关键词取交集，否则并集。 */
+export function topicIncludeSql(
+  topic: Pick<TopicDef, "sourceIds" | "keywords" | "sourceKeywordOnly">,
+  pushParam: (value: string) => void,
+): string {
+  const sourceIds = topic.sourceIds ?? [];
+  const kws = (topic.keywords ?? []).map((k) => k.trim()).filter(Boolean);
+  const hasSrc = sourceIds.length > 0;
+  const hasKw = kws.length > 0;
+  if (!hasSrc && !hasKw) return "1 = 0";
+  const srcCond = hasSrc ? `source_id IN (${sourceIds.map(() => "?").join(",")})` : "";
+  const kwCond = hasKw
+    ? `((${kws.map(() => "instr(lower(COALESCE(title,'')), ?) > 0").join(" OR ")}) AND topic_kw_match_any(COALESCE(title,''), ?) = 1)`
+    : "";
+  if (hasSrc) for (const id of sourceIds) pushParam(id);
+  if (hasKw) {
+    // 先用 SQLite 内建 C 函数 instr 粗筛候选，再单次 JS 精筛词边界，避免几十万次 JS 调用慢查询
+    for (const kw of kws) pushParam(kw.toLowerCase());
+    pushParam(JSON.stringify(kws));
+  }
+  if (hasSrc && hasKw) return `(${srcCond} ${topic.sourceKeywordOnly === true ? "AND" : "OR"} ${kwCond})`;
+  return srcCond || kwCond;
+}
 
 /** 各形态对应的 items.kind 集合（与服务端 taxonomy 的 kind 词表一致，不含 noise）。 */
 export const TOPIC_KIND_MODE_KINDS: Record<TopicKindMode, readonly string[]> = {
@@ -41,16 +86,18 @@ export const DEFAULT_TOPICS_CONFIG: TopicsConfig = {
     {
       id: "ai",
       name: "AI 综合",
-      sourceIds: ["rss-qbitai", "rss-huggingface-blog"],
-      keywords: ["AI", "人工智能", "大模型", "LLM", "Agent", "智能体"],
+      sourceIds: ["rss-qbitai", "rss-ithome", "rss-landian", "rss-geekpark", "rss-thedecoder", "rss-tmtpost", "linuxdo-news", "rss-hnrss", "rss-deepflood", "rss-nodeseek"],
+      keywords: ["AI", "人工智能", "大模型", "LLM", "Agent", "智能体", "OpenAI", "Claude", "GPT", "Gemini", "DeepSeek", "Qwen", "Grok", "Anthropic", "AIGC"],
+      sourceKeywordOnly: true,
       kindMode: "news",
       order: 0,
     },
     {
       id: "llm",
       name: "大模型追踪",
-      sourceIds: ["rss-openai-blog"],
-      keywords: ["OpenAI", "GPT", "Claude", "Anthropic", "Gemini", "DeepSeek", "Qwen", "千问", "Kimi", "月之暗面", "Grok", "GLM", "智谱", "豆包"],
+      sourceIds: ["rss-qbitai", "rss-thedecoder", "rss-landian", "rss-ithome", "rss-tmtpost", "rss-geekpark", "linuxdo-news", "rss-deepflood", "rss-nodeseek"],
+      keywords: ["OpenAI", "GPT", "Claude", "Anthropic", "Gemini", "DeepSeek", "Qwen", "千问", "Kimi", "月之暗面", "Grok", "GLM", "智谱", "豆包", "Llama", "Sora", "Mistral"],
+      sourceKeywordOnly: true,
       kindMode: "news",
       order: 1,
     },
@@ -58,23 +105,25 @@ export const DEFAULT_TOPICS_CONFIG: TopicsConfig = {
       id: "free-ai",
       name: "免费额度",
       sourceIds: [],
-      keywords: ["免费额度", "免费API", "白嫖", "限免", "赠送", "试用", "free tier", "credits"],
+      keywords: ["免费额度", "免费API", "免费 API", "API额度", "免费调用", "免费试用", "credits", "赠送"],
+      excludeKeywords: ["喜加一", "Epic限免", "Steam限免", "限免游戏"],
       kindMode: "all",
       order: 2,
     },
     {
       id: "oss",
       name: "开源工具",
-      sourceIds: ["rss-github-changelog"],
-      keywords: ["开源", "GitHub", "开源框架", "开源模型"],
+      sourceIds: ["rss-github-changelog", "rss-openalternative"],
+      keywords: ["开源", "GitHub", "开源框架", "开源模型", "开源项目"],
       kindMode: "all",
       order: 3,
     },
     {
       id: "digital",
       name: "数码硬件",
-      sourceIds: ["rss-ifanr"],
-      keywords: ["显卡", "GPU", "芯片", "英伟达", "NVIDIA", "AMD", "手机", "iPhone"],
+      sourceIds: ["rss-ithome", "rss-ifanr", "rss-landian", "rss-geekpark", "rss-9to5mac"],
+      keywords: ["显卡", "GPU", "芯片", "英伟达", "NVIDIA", "AMD", "手机", "iPhone", "iOS", "华为", "小米", "骁龙", "联发科", "折叠屏", "笔记本", "平板", "耳机", "相机", "Apple", "iPad", "Mac"],
+      sourceKeywordOnly: true,
       kindMode: "news",
       order: 4,
     },
@@ -99,6 +148,7 @@ export function cloneTopicsConfig(config: TopicsConfig): TopicsConfig {
       ...(item.sourceIds ? { sourceIds: [...item.sourceIds] } : {}),
       ...(item.keywords ? { keywords: [...item.keywords] } : {}),
       ...(item.excludeKeywords ? { excludeKeywords: [...item.excludeKeywords] } : {}),
+      ...(item.excludeSourceIds ? { excludeSourceIds: [...item.excludeSourceIds] } : {}),
     })),
   };
 }
@@ -122,6 +172,47 @@ export function topicKwMatch(text: unknown, keyword: unknown): boolean {
   }
 }
 
+const REGEX_CACHE = new Map<string, Array<{ re?: RegExp; lower: string }>>();
+const MAX_REGEX_CACHE = 128;
+
+/** 批量关键词一次调用匹配：预编译正则缓存避免逐行 new RegExp，供 SQL 函数单次调用。 */
+export function topicKeywordsMatchAny(text: unknown, keywordsJson: unknown): boolean {
+  if (typeof text !== "string" || typeof keywordsJson !== "string" || !text) return false;
+  try {
+    let rules = REGEX_CACHE.get(keywordsJson);
+    if (!rules) {
+      const arr = JSON.parse(keywordsJson);
+      if (!Array.isArray(arr)) return false;
+      rules = [];
+      for (const raw of arr) {
+        if (typeof raw !== "string") continue;
+        const kw = raw.trim();
+        if (!kw) continue;
+        if (CJK_PATTERN.test(kw)) {
+          rules.push({ lower: kw.toLowerCase() });
+        } else {
+          const escaped = kw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const prefix = /^[A-Za-z0-9]/.test(kw) ? "(?<![A-Za-z0-9])" : "";
+          const suffix = /[A-Za-z0-9]$/.test(kw) ? "(?![A-Za-z0-9])" : "";
+          rules.push({ re: new RegExp(prefix + escaped + suffix, "i"), lower: kw.toLowerCase() });
+        }
+      }
+      if (REGEX_CACHE.size >= MAX_REGEX_CACHE) {
+        const oldest = REGEX_CACHE.keys().next().value;
+        if (oldest !== undefined) REGEX_CACHE.delete(oldest);
+      }
+      REGEX_CACHE.set(keywordsJson, rules);
+    }
+    const lowerText = text.toLowerCase();
+    for (const r of rules) {
+      if (r.re ? r.re.test(text) : lowerText.includes(r.lower)) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 type ValidationResult = { ok: true; config: TopicsConfig } | { ok: false; error: string };
 
 function readStringList(
@@ -130,10 +221,11 @@ function readStringList(
   label: string,
   maxCount: number,
   maxLength: number,
+  unit = "项",
 ): { ok: true; list?: string[] } | { ok: false; error: string } {
   if (value === undefined) return { ok: true };
   if (!Array.isArray(value)) return { ok: false, error: `主题「${label}」的${field}必须是字符串数组` };
-  if (value.length > maxCount) return { ok: false, error: `主题「${label}」的${field}最多 ${maxCount} 项` };
+  if (value.length > maxCount) return { ok: false, error: `主题「${label}」的${field}最多 ${maxCount} ${unit}` };
   const list: string[] = [];
   for (const item of value) {
     if (typeof item !== "string") return { ok: false, error: `主题「${label}」的${field}必须是字符串数组` };
@@ -186,12 +278,20 @@ export function validateTopicsConfig(input: unknown): ValidationResult {
     if (item.defaultSort !== undefined && item.defaultSort !== "hot" && item.defaultSort !== "latest") {
       return { ok: false, error: `主题「${name}」的默认排序不合法` };
     }
+    if (item.minScore !== undefined && (typeof item.minScore !== "number" || !Number.isInteger(item.minScore) || item.minScore < 0 || item.minScore > 100)) {
+      return { ok: false, error: `主题「${name}」的最低质量分需为 0-100 整数` };
+    }
+    if (item.sourceKeywordOnly !== undefined && typeof item.sourceKeywordOnly !== "boolean") {
+      return { ok: false, error: `主题「${name}」的仅按来源筛选开关不合法` };
+    }
     const sourceIds = readStringList(item.sourceIds, "包含来源", name, MAX_SOURCE_IDS, MAX_SOURCE_ID_LENGTH);
     if (!sourceIds.ok) return sourceIds;
     const keywords = readStringList(item.keywords, "关键词", name, MAX_KEYWORDS, MAX_KEYWORD_LENGTH);
     if (!keywords.ok) return keywords;
     const excludeKeywords = readStringList(item.excludeKeywords, "排除关键词", name, MAX_KEYWORDS, MAX_KEYWORD_LENGTH);
     if (!excludeKeywords.ok) return excludeKeywords;
+    const excludeSourceIds = readStringList(item.excludeSourceIds, "排除来源", name, MAX_SOURCE_IDS, MAX_SOURCE_ID_LENGTH, "个");
+    if (!excludeSourceIds.ok) return excludeSourceIds;
 
     if (!sourceIds.list?.length && !keywords.list?.length) {
       return { ok: false, error: `主题「${name}」请至少选择一个来源或添加一个关键词` };
@@ -202,10 +302,13 @@ export function validateTopicsConfig(input: unknown): ValidationResult {
       name,
       kindMode: kindMode as TopicKindMode,
       ...(item.defaultSort === "hot" || item.defaultSort === "latest" ? { defaultSort: item.defaultSort } : {}),
+      ...(typeof item.minScore === "number" ? { minScore: item.minScore } : {}),
+      ...(typeof item.sourceKeywordOnly === "boolean" ? { sourceKeywordOnly: item.sourceKeywordOnly } : {}),
       order: index,
       ...(sourceIds.list ? { sourceIds: sourceIds.list } : {}),
       ...(keywords.list ? { keywords: keywords.list } : {}),
       ...(excludeKeywords.list ? { excludeKeywords: excludeKeywords.list } : {}),
+      ...(excludeSourceIds.list ? { excludeSourceIds: excludeSourceIds.list } : {}),
     });
   }
 

@@ -31,7 +31,11 @@ export function cleanDisplaySummary(summary: string | null | undefined, title: s
   if (!summary) return "";
   const cleaned = decodeDisplayEntities(String(summary))
     .replace(/<[^>]+>/g, " ")
+    .replace(/(?:<a\b|<img\b|<p\b|<span\b|<div\b|<br\b)[^>]*$/i, " ")
+    .replace(/\*\*/g, "")
     .replace(/\s+/g, " ")
+    .trim()
+    .replace(/\s*(?:<[^>]*|https?:\/\/\S*)$/i, "")
     .trim();
   if (!cleaned || /^https?:\/\/\S+$/i.test(cleaned)) return "";
   const c = compact(cleaned);

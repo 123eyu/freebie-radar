@@ -147,8 +147,8 @@ export function AppShell({ controller }: { controller: FeedController }) {
             <button
               type="button"
               onClick={() => { const next = tab === "topics" ? "feed" : "topics"; writeLastHome(next); handleTab(next); }}
-            aria-label={tab === "topics" ? t("切换回福利工作台") : t("切换到主题阅读")}
-            title={tab === "topics" ? t("切换回福利工作台") : t("切换到主题阅读")}
+            aria-label={tab === "topics" ? t("切换回资源流") : t("切换到主题阅读")}
+            title={tab === "topics" ? t("切换回资源流") : t("切换到主题阅读")}
             aria-pressed={tab === "topics"}
             className={ICON_BTN + (tab === "topics" ? " text-accent bg-brand-subtle" : "")}
           >
