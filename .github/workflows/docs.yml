@@ -21,7 +21,8 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+  build:
+    if: github.repository == 'ZiChuanLan/Resource-radar'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -49,8 +50,9 @@ jobs:
           path: docs/.vitepress/dist
 
   deploy:
+  deploy:
     needs: build
-    runs-on: ubuntu-latest
+    if: github.repository == 'ZiChuanLan/Resource-radar'
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
