@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Copy, Loader2, RefreshCw, ShieldCheck } from "lucide-react";
 import { adminFetch } from "../../lib/api.ts";
+import { DefaultHomeSetting } from "./DefaultHomeSetting.tsx";
 import { t } from "../../lib/i18n.ts";
 import { DraftSaveBar } from "../DraftSaveBar.tsx";
 import type { Access, FeedToken } from "./siteTypes.ts";
@@ -81,6 +82,7 @@ export function SiteAccessTab({
 
   return (
     <div className="space-y-4">
+      <DefaultHomeSetting onNotify={onNotify} />
       <DraftSaveBar
         dirty={dirty}
         saving={saving}

@@ -1,5 +1,6 @@
 import { all } from "./db.ts";
-import { TitleDeduper, type DedupeEntry } from "./enrich/dedup.ts";
+import { TitleDeduper, extractMergeKeys, getTitleAliasMap, type DedupeEntry } from "./enrich/dedup.ts";
+import { refreshTitleAliasMap } from "./enrich/alias.ts";
 import { cleanText, stripMediaTitleSuffix } from "./enrich/normalize.ts";
 import { tokenize } from "./hot.ts";
 import { getTopicsConfig } from "./topics.ts";
@@ -34,6 +35,8 @@ export interface TopicPulseItem {
   latestAt: string;
   spark: number[];
   reports: TopicPulseLink[];
+  engagement: number;
+  commentCount: number;
 }
 
 export interface TopicPulseTimelinePoint {
@@ -64,6 +67,7 @@ type PulseRow = DedupeEntry & {
   ai_quality: number | null;
   ts: string;
   tsMs: number;
+  raw?: string | null;
 };
 
 export function cleanPulseSummary(summary: string | null | undefined, title: string): string {
@@ -74,10 +78,20 @@ export function cleanPulseSummary(summary: string | null | undefined, title: str
     .replace(/\s+/g, " ")
     .trim();
   if (!s) return "";
+  // 纯链接/镜像地址串（HN 自帖常见）不作为正文摘要展示
+  if (s.replace(/https?:\/\/\S+/gi, "").replace(/[\s,，、·|/:-]+/g, "").length < 8) return "";
   const c = s.replace(/\s+/g, "");
   const t = title.replace(/\s+/g, "");
   if (!c || c === t || c.includes(t) || (t.length >= 6 && t.includes(c))) return "";
-  const clean = s.replace(/^free_models\s*[:：]\s*/i, "").replace(/\s+→\s*\S+$/g, "").trim();
+  const clean = s
+    .replace(/^\s*(?:https?:\/\/\S+\s*[,，、]?\s*)+/, "")
+    .replace(/^free_models\s*[:：]\s*/i, "")
+    .replace(/\s*原帖链接\s*[:：]\s*$/i, "")
+    .replace(/^HN\s*热议(?:\s*·\s*\d+\s*分)?(?:\s*·\s*\d+\s*评论)?(?:\s*·\s*|$)/i, "")
+    .replace(/^HN\s*热议[^·]*·\s*/i, "")
+    .replace(/\s*·\s*$/, "")
+    .replace(/\s+→\s*\S+$/g, "")
+    .trim();
   return clean.length > 180 ? clean.slice(0, 180).trimEnd() + "…" : clean;
 }
 
@@ -115,35 +129,202 @@ export function buildTopicPulseWhere(topic: TopicDef, sinceMs: number, minScore:
 }
 
 /** 纯函数：把候选行聚簇成事件并计算热度/趋势/走势（nowMs 注入便于测试与复现）。 */
-export function computePulseClusters(rows: PulseRow[], hours: number, nowMs: number): TopicPulseItem[] {
+/** 安全解析 items.raw 中的社区互动数（HN 点赞/评论 + 微博转发/评论/点赞），单条封顶 100000 防异常值。 */
+export function parseItemEngagement(rawJson: string | null | undefined): { points: number; comments: number; engagement: number } {
+  const empty = { points: 0, comments: 0, engagement: 0 };
+  if (!rawJson) return empty;
+  let obj: unknown;
+  try { obj = JSON.parse(rawJson); } catch { return empty; }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return empty;
+  const r = obj as Record<string, unknown>;
+  const num = (v: unknown): number => typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.min(100000, Math.floor(v)) : 0;
+  const points = num(r.points) + num(r.attitudes);
+  const comments = num(r.num_comments) + num(r.comments) + num(r.reposts);
+  return { points, comments, engagement: Math.min(100000, points + comments) };
+}
+
+const CROSS_LANGUAGE_WINDOW_MS = 36 * 3_600_000;
+
+const CROSS_LANG_STOP = new Set([
+  "the", "and", "for", "with", "from", "new", "now", "this", "that", "has", "have", "said", "says", "report",
+  "reportedly", "according", "after", "over", "into", "about", "their", "they", "will", "would", "could",
+  "what", "why", "how", "who", "when", "where", "but", "not", "all", "one", "two", "via", "its", "his", "her",
+  "our", "your", "you", "are", "was", "were", "been", "more", "most", "than", "then", "also", "just", "like",
+  "still", "back", "next", "last", "week", "year", "days", "hours", "month", "time", "free", "deal", "sale",
+  "offer", "giveaway", "claim", "get", "grab", "discount", "limit", "official", "latest", "update", "beta",
+  "test", "mode", "tool", "tools", "model", "models", "app", "apps", "api", "ai", "llm", "news", "info",
+  "blog", "post", "story", "stories", "thread", "comments", "comment", "people", "users", "user", "company",
+  "million", "billion", "percent", "used", "uses", "using", "train", "training", "answers", "access",
+  "rights", "permanently", "cut", "covertly", "secretly", "leak", "sparks", "community", "debate", "behind",
+  "work", "job", "jobs", "employees", "employee", "related", "through", "using", "answer", "through",
+]);
+
+const CROSS_LANG_ENTITY_ALIAS: Record<string, string> = {
+  spacexsi: "spacex", spacex: "spacex", anthropic: "anthropic", claude: "claude", grok: "grok",
+  openai: "openai", chatgpt: "chatgpt", gpt: "gpt", musk: "musk", elon: "elon", tesla: "tesla",
+  google: "google", gemini: "gemini", deepmind: "deepmind", microsoft: "microsoft", apple: "apple",
+  iphone: "iphone", nvidia: "nvidia", meta: "meta", llama: "llama", amazon: "amazon", xai: "xai",
+  deepseek: "deepseek", qwen: "qwen", kimi: "kimi", minimax: "minimax", mistral: "mistral",
+  openrouter: "openrouter", github: "github", codex: "codex", opus: "opus", sonnet: "sonnet",
+  haiku: "haiku", sora: "sora", cursor: "cursor", linux: "linux", windows: "windows", android: "android",
+  "马斯克": "musk", "埃隆": "elon", "特斯拉": "tesla", "谷歌": "google", "微软": "microsoft",
+  "苹果": "apple", "英伟达": "nvidia", "亚马逊": "amazon", "蚂蚁": "ant", "阿里": "alibaba",
+  "腾讯": "tencent", "字节": "bytedance", "百度": "baidu", "华为": "huawei", "小米": "xiaomi",
+};
+
+interface EntityProfile {
+  entities: Set<string>;
+  versions: Map<string, string>;
+  mergeKeys: Set<string>;
+}
+
+function extractEntityProfile(title: string): EntityProfile {
+  const lower = title.toLowerCase();
+  const entities = new Set<string>();
+  const versions = new Map<string, string>();
+  const add = (raw: string) => {
+    const key = CROSS_LANG_ENTITY_ALIAS[raw] ?? raw;
+    if (key.length >= 3 && !CROSS_LANG_STOP.has(key)) entities.add(key);
+  };
+
+  // 带版本号的产品名（GPT-5 / Claude 4.5 / GPT6.3 / iPhone 16）先抽出版本，供冲突保护比对
+  const rest = lower.replace(/([a-z][a-z0-9]{1,})[-\s]?(\d+(?:\.\d+)+|\d+)/g, (_, name: string, ver: string) => {
+    const key = CROSS_LANG_ENTITY_ALIAS[name] ?? name;
+    if (key.length >= 3 && !CROSS_LANG_STOP.has(key)) {
+      entities.add(key);
+      versions.set(key, ver);
+    }
+    return " ";
+  });
+  for (const m of rest.matchAll(/[a-z][a-z0-9+#.-]{2,}/g)) add(m[0].replace(/[.+-]+$/, ""));
+  for (const [cn, en] of Object.entries(CROSS_LANG_ENTITY_ALIAS)) {
+    if (/[\u4e00-\u9fff]/.test(cn) && lower.includes(cn)) entities.add(en);
+  }
+  const issue = /第\s*(\d+)\s*[款期]/.exec(lower);
+  if (issue) versions.set("issue", issue[1]!);
+
+  const aliasMap = getTitleAliasMap();
+  const mergeKeys = new Set(extractMergeKeys(title).map((k) => aliasMap?.get(k) ?? k));
+  return { entities, versions, mergeKeys };
+}
+
+/**
+ * 跨语言同事件补并：标题去重的原始簇里，中文报道保留中文主体而英文报道抽出英文实体，
+ * 常导致同一事件（如「SpaceX 用 Claude 训练 Grok」中英文报道）被拆成多簇。
+ * 以实体交集做 complete-linkage（簇间任意两条都必须满足 36h 窗口、无版本冲突、至少有共同实体），
+ * 且至少一对共享 ≥2 个实体（或共享去重指纹）才合并，避免「Claude」单实体把无关报道串成一团。
+ */
+export function mergeCrossLanguageGroups<T extends PulseRow>(groups: T[][]): T[][] {
+  const profiles = new Map<number, EntityProfile>();
+  for (const g of groups) for (const r of g) if (!profiles.has(r.id)) profiles.set(r.id, extractEntityProfile(r.title));
+
+  const sharedEntities = (a: EntityProfile, b: EntityProfile): number => {
+    let n = 0;
+    for (const e of a.entities) if (b.entities.has(e)) n += 1;
+    return n;
+  };
+  const sharedMergeKey = (a: EntityProfile, b: EntityProfile): boolean => {
+    for (const k of a.mergeKeys) if (b.mergeKeys.has(k)) return true;
+    return false;
+  };
+  const pairCompatible = (a: T, b: T): boolean => {
+    if (Math.abs(a.tsMs - b.tsMs) > CROSS_LANGUAGE_WINDOW_MS) return false;
+    const pa = profiles.get(a.id)!;
+    const pb = profiles.get(b.id)!;
+    for (const [k, v] of pa.versions) {
+      const vb = pb.versions.get(k);
+      if (vb && vb !== v) return false;
+    }
+    return sharedEntities(pa, pb) >= 2 || sharedMergeKey(pa, pb);
+  };
+  const canMerge = (a: T[], b: T[]): boolean => {
+    for (const x of a) for (const y of b) if (!pairCompatible(x, y)) return false;
+    for (const x of a) for (const y of b) {
+      const pa = profiles.get(x.id)!;
+      const pb = profiles.get(y.id)!;
+      if (sharedEntities(pa, pb) >= 3 || (sharedEntities(pa, pb) >= 1 && sharedMergeKey(pa, pb))) return true;
+    }
+    return false;
+  };
+
+  const clusters = groups.filter((g) => g.length > 0);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    // 候选短路：先按实体共现筛出可能合并的簇对，避免全量 O(N²) 两两比对
+    const byEntity = new Map<string, Set<number>>();
+    clusters.forEach((g, i) => {
+      for (const r of g) for (const e of profiles.get(r.id)!.entities) {
+        let set = byEntity.get(e);
+        if (!set) byEntity.set(e, (set = new Set()));
+        set.add(i);
+      }
+    });
+    const candidates = new Set<string>();
+    for (const indices of byEntity.values()) {
+      const list = [...indices];
+      for (let x = 0; x < list.length; x += 1) for (let y = x + 1; y < list.length; y += 1) {
+        candidates.add(`${Math.min(list[x]!, list[y]!)}-${Math.max(list[x]!, list[y]!)}`);
+      }
+    }
+    outer: for (const key of candidates) {
+      const [i, j] = key.split("-").map(Number) as [number, number];
+      if (!clusters[i] || !clusters[j]) continue;
+      if (canMerge(clusters[i]!, clusters[j]!)) {
+        clusters[i] = [...clusters[i]!, ...clusters[j]!];
+        clusters.splice(j, 1);
+        changed = true;
+        break outer;
+      }
+    }
+  }
+  return clusters;
+}
+export function computePulseClusters(rows: PulseRow[], hours: number, nowMs: number, options?: { preferZhTitle?: boolean }): TopicPulseItem[] {
   if (!rows.length) return [];
   const windowMs = hours * 3_600_000;
   const currStart = nowMs - windowMs;
   const deduper = new TitleDeduper<PulseRow>(rows);
-  const groups = new Map<number, PulseRow[]>();
+  const rawGroups = new Map<number, PulseRow[]>();
   for (const r of rows) {
     const root = deduper.rootOf(r);
     const key = root >= 0 ? root : r.id;
-    const g = groups.get(key);
+    const g = rawGroups.get(key);
     if (g) g.push(r);
-    else groups.set(key, [r]);
+    else rawGroups.set(key, [r]);
   }
+  const groups = mergeCrossLanguageGroups([...rawGroups.values()]);
 
   const out: TopicPulseItem[] = [];
-  for (const [key, members] of groups) {
+  for (const [key, members] of groups.entries()) {
     const curr = members.filter((m) => m.tsMs >= currStart);
     if (!curr.length) continue;
     const prev = members.filter((m) => m.tsMs < currStart);
     curr.sort((a, b) => b.tsMs - a.tsMs);
-    const byScore = [...curr].sort((a, b) => (b.score - a.score) || (b.tsMs - a.tsMs));
+    const preferZhTitle = options?.preferZhTitle === true;
+    const zhPool = preferZhTitle
+      ? (curr.some((r) => /[\u4e00-\u9fff]/.test(r.title)) ? curr : members)
+      : [];
+    const zhLeads = zhPool.filter((r) => /[\u4e00-\u9fff]/.test(r.title));
+    const byScore = [...(zhLeads.length ? zhLeads : curr)].sort((a, b) => (b.score - a.score) || (b.tsMs - a.tsMs));
     const lead = byScore[0]!;
+    const heatScore = Math.max(...curr.map((r) => r.score));
 
     const sourceSet = new Set(curr.map((r) => r.source_id));
     const sourceCount = sourceSet.size;
     const itemCount = curr.length;
     const latestMs = curr[0]!.tsMs;
     const freshBoost = nowMs - latestMs < 2 * 3_600_000 ? 15 : nowMs - latestMs < 6 * 3_600_000 ? 8 : 0;
-    const heat = Math.round(Math.min(999, (sourceCount - 1) * 22 + itemCount * 7 + lead.score * 1.3 + freshBoost));
+    let engagement = 0;
+    let commentCount = 0;
+    for (const r of curr) {
+      const e = parseItemEngagement(r.raw);
+      engagement += e.engagement;
+      commentCount += e.comments;
+    }
+    const engagementBoost = engagement >= 10 ? Math.min(36, Math.round(Math.log10(engagement) * 16)) : 0;
+    const heatRaw = Math.round(Math.min(999, sourceCount * 38 + Math.min(itemCount, 20) * 8 + Math.min(heatScore, 95) * 0.9 + engagementBoost + freshBoost));
+    const heat = preferZhTitle && !/[\u4e00-\u9fff]/.test(lead.title) ? Math.round(heatRaw * 0.72) : heatRaw;
     const prevSrcCount = new Set(prev.map((p) => p.source_id)).size;
     const deltaPct = prevSrcCount >= 2 && sourceCount > prevSrcCount
       ? Math.min(99, Math.round(((sourceCount - prevSrcCount) / prevSrcCount) * 100))
@@ -182,14 +363,17 @@ export function computePulseClusters(rows: PulseRow[], hours: number, nowMs: num
         source_id: r.source_id,
         publishedAt: new Date(r.tsMs).toISOString(),
       })),
+      engagement,
+      commentCount,
     });
   }
 
-  out.sort((a, b) => Number(b.sourceCount >= 2) - Number(a.sourceCount >= 2) || b.heat - a.heat || Date.parse(b.latestAt) - Date.parse(a.latestAt));
+  out.sort((a, b) => b.heat - a.heat || Date.parse(b.latestAt) - Date.parse(a.latestAt));
   return out;
 }
 
 const PULSE_TTL_MS = 60_000;
+let aliasMapLoaded = false;
 const pulseCache = new Map<string, { at: number; data: TopicPulseResponse }>();
 
 export function resolveTopicDef(topicId: string, specRaw?: string): TopicDef | null {
@@ -216,12 +400,13 @@ export function buildTopicPulse(topic: TopicDef, hoursRaw?: unknown): TopicPulse
   // 拉两倍窗口：前一半用于对比涨跌；限 1200 行保证内存聚簇毫秒级完成；最低 score 55 过滤灌水低质内容。
   const sinceMs = nowMs - hours * 2 * 3_600_000;
   const { clause, params } = buildTopicPulseWhere(topic, sinceMs, 55);
+  if (!aliasMapLoaded) { refreshTitleAliasMap(); aliasMapLoaded = true; }
   const rawRows = all<{
-    id: number; title: string; summary: string | null; image_url: string | null; url: string; url_key: string | null;
-    source_id: string; category: string | null; kind: string | null; score: number; ai_quality: number | null;
+    id: number; title: string; summary: string | null; image_url: string | null; url: string; url_key: string | null; raw: string | null;
+    source_id: string; category: string | null; kind: string | null; score: number; ai_quality: number | null; canonical_id: number | null;
     published_at: string | null; first_seen_at: string;
   }>(
-    `SELECT id, title, summary, image_url, url, url_key, source_id, category, kind, score, ai_quality, published_at, first_seen_at
+    `SELECT id, title, summary, image_url, url, url_key, raw, source_id, category, kind, score, ai_quality, canonical_id, published_at, first_seen_at
        FROM items WHERE ${clause}
        ORDER BY datetime(REPLACE(COALESCE(published_at, first_seen_at), '/', '-')) DESC
        LIMIT 1200`,
@@ -234,13 +419,14 @@ export function buildTopicPulse(topic: TopicDef, hoursRaw?: unknown): TopicPulse
     const ms = Date.parse(iso) || Date.parse(rawTs) || nowMs;
     return {
       ...r,
+      canonicalId: r.canonical_id,
       ts: r.published_at || r.first_seen_at,
       publishedAt: r.published_at || r.first_seen_at,
       tsMs: ms,
     };
   });
 
-  const clusters = computePulseClusters(rows, hours, nowMs).slice(0, 60);
+  const clusters = computePulseClusters(rows, hours, nowMs, { preferZhTitle: topic.preferZhTitle === true }).slice(0, 60);
 
   // 24 个等宽时间桶的真实热度时间轴（含独立来源数）
   const windowMs = hours * 3_600_000;

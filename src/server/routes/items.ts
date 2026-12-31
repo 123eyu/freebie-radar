@@ -1,6 +1,7 @@
 import type { Hono } from "hono";
 import { getTopicsConfig } from "../topics.ts";
 import { buildTopicPulse, resolveTopicDef } from "../topic-pulse.ts";
+import { getSourceIcon } from "../source-icon.ts";
 import {
   adminAlias,
   CATEGORY_DESC,
@@ -100,6 +101,14 @@ export function registerItemsRoutes(app: Hono) {
     const topic = resolveTopicDef(topicId, spec);
     if (!topic) return c.json({ error: "主题不存在或规则无效" }, 404);
     return c.json(buildTopicPulse(topic, c.req.query("hours")));
+  });
+  app.get("/api/source-icon", async (c) => {
+    const icon = await getSourceIcon(c.req.query("sourceId"));
+    if (!icon) return c.body(null, 204, { "Cache-Control": "public, max-age=600" });
+    return c.body(new Uint8Array(icon.bytes), 200, {
+      "Content-Type": icon.contentType,
+      "Cache-Control": "public, max-age=86400",
+    });
   });
   app.get("/api/items", (c) => {
     // FEED_TIMING=1 时给这一条请求打分段计时（默认关，零开销）

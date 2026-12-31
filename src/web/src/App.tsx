@@ -117,7 +117,7 @@ export function App() {
         )}
 
         {/* 主内容区 */}
-        <main className={tab === "feed" || tab === "topics" ? "workspace-content min-w-0 flex-1" : "workspace-content min-w-0 flex-1 px-3.5 py-3.5 sm:px-6 sm:py-5"}>
+        <main className={tab === "topics" ? "workspace-content topics-workspace min-w-0 flex-1" : tab === "feed" ? "workspace-content min-w-0 flex-1" : "workspace-content min-w-0 flex-1 px-3.5 py-3.5 sm:px-6 sm:py-5"}>
           {/* 懒加载的面板首次进入时给一个轻量占位，避免整页闪白 */}
           {(ADMIN_TABS.has(tab) || tab === "admin") && protectedMode && adminReady && (
             <AdminStatusBar onLogout={() => setAdminAuthed(false)} />

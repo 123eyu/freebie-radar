@@ -668,6 +668,10 @@ export function setTitleAliasMap(map: ReadonlyMap<string, string> | null): void 
   titleAliasMap = map && map.size ? map : null;
 }
 
+export function getTitleAliasMap(): ReadonlyMap<string, string> | null {
+  return titleAliasMap;
+}
+
 export class TitleDeduper<T extends DedupeEntry> {
   private parent: number[];
   private seenRoots = new Set<number>();

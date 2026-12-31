@@ -221,3 +221,131 @@ test("sourceKeywordOnly 交集模式：热点榜只在勾选来源内匹配关�
   const srcIdx = params.indexOf("pulse-a");
   assert.deepEqual(params.slice(srcIdx, srcIdx + 3), ["pulse-a", "pulsekw", JSON.stringify(["PULSEKW"])], "参数顺序先来源后关键词");
 });
+
+test("cleanPulseSummary 清理 HN 元数据尾巴；热点榜默认按 heat 单调降序", async () => {
+  const { cleanPulseSummary } = await import("../src/server/topic-pulse.ts");
+  assert.equal(cleanPulseSummary("HN 热议 · 3090 分 · 813 评论 · 原文讨论 Claude 新特性 · 原帖链接：", "另一条标题"), "原文讨论 Claude 新特性");
+  assert.equal(cleanPulseSummary("HN 热议 · 1240 分 · 428 评论 · 原帖链接：", "Show HN: Local LLM"), "");
+  const res = await app.request("/api/topics/pulse?topicId=llm&hours=24");
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as { items: { heat: number }[] };
+  assert.ok(body.items.length >= 1);
+  for (let i = 1; i < body.items.length; i++) {
+    assert.ok(body.items[i - 1]!.heat >= body.items[i]!.heat, "热点榜按展示热度单调降序");
+  }
+});
+
+test("cleanPulseSummary 剥除纯镜像 URL 串与开头裸链接前缀", async () => {
+  const { cleanPulseSummary } = await import("../src/server/topic-pulse.ts");
+  assert.equal(cleanPulseSummary("https://archive.ph/G6gAj , https://unwall.app/www.nytimes.com/2026/12/30/a", "SpaceX used Anthropic AI to train Grok"), "");
+  assert.equal(cleanPulseSummary("https://example.com/a 员工改用个人账号继续训练报道", "SpaceX used"), "员工改用个人账号继续训练报道");
+});
+
+const pulseRow = (id: number, title: string, sourceId: string, hoursAgo: number, extra: Record<string, unknown> = {}) => {
+  const tsMs = Date.now() - hoursAgo * 3_600_000;
+  return {
+    id,
+    title,
+    summary: null,
+    url: `https://example.com/p/${id}`,
+    url_key: `example.com/p/${id}`,
+    image_url: null,
+    source_id: sourceId,
+    category: "ai",
+    kind: "info",
+    score: 85,
+    ai_quality: null,
+    canonicalId: null,
+    ts: new Date(tsMs).toISOString(),
+    tsMs,
+    ...extra,
+  };
+};
+
+test("canonicalId 跨语言强制聚簇并让多源热度与指标重算", async () => {
+  const { computePulseClusters } = await import("../src/server/topic-pulse.ts");
+  const rows = [
+    pulseRow(801, "马斯克被曝利用 Anthropic 模型训练 Grok 遭封禁", "rss-ithome", 2, { canonicalId: 777 }),
+    pulseRow(802, "SpaceX covertly used Anthropic AI to train Grok", "rss-hnrss", 3, { canonicalId: 777 }),
+    pulseRow(803, "OpenAI 公布全新推理模型路线图", "rss-qbitai", 2),
+  ];
+  const clusters = computePulseClusters(rows, 24, Date.now());
+  assert.equal(clusters.length, 2, "canonical_id 相同的中英文报道聚为一簇");
+  const merged = clusters.find((c) => c.reports.some((r) => r.id === 801))!;
+  assert.equal(merged.sourceCount, 2);
+  assert.equal(merged.itemCount, 2);
+  assert.equal(merged.engagement, 0);
+  assert.ok(merged.heat > clusters.find((c) => c.sourceCount === 1)!.heat, "多源簇热度高于单源簇");
+});
+
+test("mergeCrossLanguageGroups：实体桥接跨语言合并，但拦截版本冲突与泛实体误合并", async () => {
+  const { mergeCrossLanguageGroups } = await import("../src/server/topic-pulse.ts");
+  const groups = [
+    [
+      pulseRow(810, "纽约时报报道 SpaceX 用 Claude 回答训练 Grok，Anthropic 封禁后双方仍保持算力合作", "rss-deepflood", 2),
+      pulseRow(811, "SpaceX covertly used Anthropic AI to train Grok", "rss-hnrss", 2),
+    ],
+    [pulseRow(812, "Claude 4.5 发布 1M 上下文与新工具", "rss-ithome", 2)],
+    [pulseRow(813, "Claude 4.6 发布 2M 上下文与新工具", "rss-qbitai", 2)],
+    [pulseRow(814, "Claude 偷偷采集电脑指纹，Anthropic 遭用户起诉", "rss-geekpark", 2)],
+  ];
+  const merged = mergeCrossLanguageGroups(groups);
+  assert.equal(merged.length, 4, "仅同一 SpaceX/Grok 事件的中英文报道合并，其余三簇保持独立");
+  assert.equal(merged.find((g) => g.some((r) => r.id === 810))?.length, 2);
+  assert.equal(merged.find((g) => g.some((r) => r.id === 812))?.length, 1, "不同版本不合并");
+  assert.equal(merged.find((g) => g.some((r) => r.id === 814))?.length, 1, "仅共享泛实体 Anthropic/Claude 不合并");
+});
+
+test("标题别名表在热点榜聚簇时生效", async () => {
+  const db = await import("../src/server/db.ts");
+  const { refreshTitleAliasMap } = await import("../src/server/enrich/alias.ts");
+  const { computePulseClusters } = await import("../src/server/topic-pulse.ts");
+  db.run(
+    `INSERT OR REPLACE INTO title_aliases(alias, canonical) VALUES(?, ?)`,
+    "somethingsomething训练风波", "spacex grok anthropic训练风波",
+  );
+  refreshTitleAliasMap();
+  const rows = [
+    pulseRow(820, "SpaceX Grok Anthropic 训练风波", "rss-ithome", 2),
+    pulseRow(821, "SomethingSomething 训练风波", "rss-nodeseek", 2),
+  ];
+  const clusters = computePulseClusters(rows, 24, Date.now());
+  assert.equal(clusters.length, 1, "别名映射到同一主键后合并");
+  assert.equal(clusters[0]!.sourceCount, 2);
+});
+
+test("preferZhTitle 开关：纯英文未合并簇按 0.72 折算热度并让中文簇排在前面", async () => {
+  const { computePulseClusters } = await import("../src/server/topic-pulse.ts");
+  const nowMs = Date.now();
+  const rows = [
+    pulseRow(830, "Anthropic ships Claude 4.5 with 1M context and new agent tooling", "hn-ai-discuss", 2, {
+      score: 90,
+      raw: JSON.stringify({ hn: true, points: 900, num_comments: 400 }),
+    }),
+    pulseRow(831, "玉渊潭天：智谱等国产大模型企业正推进国产芯片适配工作", "rss-qbitai", 2, { score: 82 }),
+  ];
+  const zh = computePulseClusters(rows, 24, nowMs, { preferZhTitle: true });
+  assert.equal(zh.length, 2);
+  assert.match(zh[0]!.title, /[\u4e00-\u9fff]/, "中文簇排在前面");
+  assert.ok(zh[0]!.heat > zh[1]!.heat, "折算后中文热度高于英文簇");
+  for (let i = 1; i < zh.length; i += 1) assert.ok(zh[i - 1]!.heat >= zh[i]!.heat, "展示热度严格单调降序");
+
+  const raw = computePulseClusters(rows, 24, nowMs, { preferZhTitle: false });
+  assert.equal(raw[0]!.leadId, 830, "关闭开关时英文高分帖仍排第一");
+  assert.ok(raw[0]!.heat > zh[1]!.heat, "开关生效于折算而非写死分数");
+});
+
+test("preferZhTitle 同簇优先取中文标题作为代表卡片，且 heat 质量分输入仍用组内最高分", async () => {
+  const { computePulseClusters } = await import("../src/server/topic-pulse.ts");
+  const nowMs = Date.now();
+  const rows = [
+    pulseRow(840, "SpaceX covertly used Anthropic AI to train Grok", "rss-hnrss", 2, { score: 92 }),
+    pulseRow(841, "纽约时报报道 SpaceX 用 Claude 回答训练 Grok，Anthropic 封禁后双方仍保持算力合作", "rss-deepflood", 3, { score: 78 }),
+  ];
+  const withZh = computePulseClusters(rows, 24, nowMs, { preferZhTitle: true });
+  const withoutZh = computePulseClusters(rows, 24, nowMs, { preferZhTitle: false });
+  assert.equal(withZh.length, 1, "中英文同事件合并为一簇");
+  assert.equal(withZh[0]!.leadId, 841);
+  assert.match(withZh[0]!.title, /[\u4e00-\u9fff]/, "代表标题为中文报道");
+  assert.equal(withZh[0]!.heat, withoutZh[0]!.heat, "换中文 lead 不改变组内最高质量分输入");
+});

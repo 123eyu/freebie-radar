@@ -36,6 +36,7 @@ import { steamCollector } from "./steam.ts";
 import { cheapsharkCollector } from "./cheapshark.ts";
 import { openrouterCollector } from "./openrouter.ts";
 import { bskyCollector } from "./bsky.ts";
+import { hnCollector } from "./hn.ts";
 import { cctvCollector } from "./cctv.ts";
 import { cookieIngestCollector } from "./cookie.ts";
 import { ngaCollector } from "./nga.ts";
@@ -51,7 +52,7 @@ export { getSourceHints } from "../source-settings.ts";
 
 export const COLLECTORS: Collector[] = [
   mockCollector, linuxdoCollector, v2exCollector, githubCollector, rssCollector, telegramCollector,
-  gamerpowerCollector, epicCollector, gogCollector, steamCollector, cheapsharkCollector, bskyCollector, openrouterCollector, cctvCollector, cookieIngestCollector,
+  gamerpowerCollector, epicCollector, gogCollector, steamCollector, cheapsharkCollector, bskyCollector, hnCollector, openrouterCollector, cctvCollector, cookieIngestCollector,
   ngaCollector, biliCollector, weiboCollector, itadCollector, smzdmDealsCollector,
 ];
 const BY_KIND = new Map(COLLECTORS.map((c) => [c.kind, c]));
@@ -247,6 +248,7 @@ export const SEEDS: SourceSeed[] = [
   { id: "tg-cn-deals", name: "TG · 中文科技/VPS/羊毛", kind: "telegram", enabled: false, intervalSec: 300, config: { channels: ["zaihuapd", "zaihuanews", "v2ex_channel", "appinnfeed"] } },
   { id: "bsky-gamedeals", name: "Bluesky · 游戏限免大号", kind: "bsky", enabled: false, intervalSec: 1800, config: { actors: ["freegamefindings.bsky.social", "freegamealert.bsky.social", "wario64.bsky.social", "cheapassgamer.com", "dekudeals.com", "steamdb.bsky.social"], limitPerActor: 10 } },
   { id: "bsky-plugins", name: "Bluesky · 免费插件与综合", kind: "bsky", enabled: false, intervalSec: 1800, config: { actors: ["plugindeals.net", "frugalfreebies.bsky.social", "freebies.bsky.social"], limitPerActor: 10 } },
+  { id: "hn-ai-discuss", name: "Hacker News · AI 热议讨论", kind: "hn", enabled: false, intervalSec: 900, config: { queries: ["AI", "LLM", "Claude", "OpenAI", "Anthropic"], frontpage: true, minPoints: 50, maxAgeHours: 72, limitPerQuery: 20 } },
   { id: "rss-hip2save", name: "Hip2Save · 美国优惠", kind: "rss", enabled: false, intervalSec: 3600, config: { feeds: [{ id: "hip2save", url: "https://hip2save.com/feed/", limit: 30 }] } },
   { id: "rss-vonbeau", name: "VonBeau · 免费样品（需过盾）", kind: "rss", enabled: false, intervalSec: 3600, config: { feeds: [{ id: "vonbeau", url: "https://www.vonbeau.com/feed/", limit: 30 }] } },
   { id: "rss-slickdeals", name: "Slickdeals（需过盾）", kind: "rss", enabled: false, intervalSec: 3600, config: { feeds: [{ id: "slickdeals", url: "https://slickdeals.net/newsearch.php?rss=1&searcharea=deals&searchin=first", limit: 30 }] } },

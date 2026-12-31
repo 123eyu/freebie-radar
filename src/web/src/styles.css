@@ -81,6 +81,29 @@
   --shadow-drawer: -8px 0 32px rgba(17, 19, 24, 0.08), -1px 0 0 rgba(17, 19, 24, 0.06);
 }
 
+:root {
+  /* 主题热点榜独立语义色：与全站 accent 解耦，液态玻璃深色的 accent 是中性灰 */
+  /* 主题热点榜默认皮肤：靛紫 indigo（与全站 accent 解耦） */
+  --topic-heat: #4f46e5;
+  --topic-heat-strong: #4338ca;
+  --topic-heat-soft: rgba(79, 70, 229, 0.10);
+  --topic-heat-border: rgba(79, 70, 229, 0.26);
+  --topic-cool: #0284c7;
+  --topic-cool-soft: rgba(2, 132, 199, 0.10);
+  --topic-gold: #4338ca;
+  --topic-gold-soft: rgba(67, 56, 202, 0.09);
+  --topic-spark: #6366f1;
+  --topic-heat-2: #3b82f6;
+  --topic-burst: #e11d48;
+  --topic-burst-soft: rgba(225, 29, 72, 0.10);
+  --topic-bar-1: #4f46e5;
+  --topic-bar-2: #6366f1;
+  --topic-bar-3: #818cf8;
+  --topic-bar-4: #2563eb;
+  --topic-bar-5: #3b82f6;
+  --topic-bar-6: #a5b4fc;
+}
+
 /*
  * 深色主题：只覆盖语义 token，组件不改。
  * 选择 `html[data-theme="dark"]` 而不是 prefers-color-scheme，是为了让「跟随系统 / 手动」两种来源
@@ -158,6 +181,26 @@ html[data-theme="dark"] {
   --color-scrollbar-thumb-hover: #646f80;
 
   --shadow-drawer: -8px 0 32px rgb(0 0 0 / 0.55), -1px 0 0 rgb(255 255 255 / 0.06);
+  /* 热点榜深色语义色：靛紫 indigo + 清亮天蓝 */
+  --topic-heat: #818cf8;
+  --topic-heat-strong: #a5b4fc;
+  --topic-heat-soft: rgba(129, 140, 248, 0.13);
+  --topic-heat-border: rgba(129, 140, 248, 0.30);
+  --topic-cool: #38bdf8;
+  --topic-cool-soft: rgba(56, 189, 248, 0.12);
+  --topic-gold: #a5b4fc;
+  --topic-gold-soft: rgba(165, 180, 252, 0.10);
+  --topic-spark: #818cf8;
+  --topic-heat-2: #60a5fa;
+  --topic-burst: #fb7185;
+  --topic-burst-soft: rgba(251, 113, 133, 0.14);
+  --topic-bar-1: #818cf8;
+  --topic-bar-2: #a5b4fc;
+  --topic-bar-3: #6366f1;
+  --topic-bar-4: #60a5fa;
+  --topic-bar-5: #4f46e5;
+  --topic-bar-6: #c7d2fe;
+
 }
 
 /*
@@ -539,6 +582,7 @@ html[data-theme="dark"] .category-glyph {
 @media (min-width: 1024px) {
   .workspace-rail { position: sticky; top: 0; height: 100dvh; overflow-y: auto; }
   .workspace-content { max-width: 1360px; width: 100%; margin-inline: auto; }
+  .workspace-content.topics-workspace { max-width: 2240px; }
 }
 @media (max-width: 639px) {
   .page-heading { padding: 18px 0; gap: 12px; }
@@ -1640,3 +1684,15 @@ html[data-palette="liquid-glass"] .backdrop-enter {
     animation: none !important;
   }
 }
+
+/* 主题热点榜：选中胶囊与走势图色阶统一走独立语义色，不依赖全站 accent */
+.topic-chip-active {
+  background: var(--topic-heat-soft);
+  color: var(--topic-heat);
+  border-color: var(--topic-heat-border);
+}
+.topic-heat-text { color: var(--topic-heat-strong); }
+.topic-heat-fill { background: linear-gradient(90deg, var(--topic-heat), var(--topic-heat-2, var(--topic-spark))); }
+.topic-chart-stop-1 { stop-color: var(--topic-heat); }
+.topic-chart-stop-2 { stop-color: var(--topic-spark); }
+

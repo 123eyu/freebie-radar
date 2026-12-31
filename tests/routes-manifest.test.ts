@@ -88,6 +88,7 @@ test("manifest：五类路由判定表（公开只读 / me / self / bot / 管理
     ["GET", "/api/taxonomy", "public"],
     ["GET", "/api/topics", "public"],
     ["GET", "/api/source-quality", "public"],
+    ["GET", "/api/source-icon", "public"],
     ["GET", "/api/rss", "public"],
     ["GET", "/api/external/providers", "public"],
     ["GET", "/api/external/search", "public"],

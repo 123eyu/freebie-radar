@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Plus, Settings2 } from "lucide-react";
-import { DEFAULT_TOPICS_CONFIG, type DefaultHome, type TopicDef, type TopicsConfig } from "../../../../shared/topics.ts";
+import { DEFAULT_TOPICS_CONFIG, type TopicDef, type TopicsConfig } from "../../../../shared/topics.ts";
 import { adminAuthHeaders } from "../../lib/auth.ts";
 import { t } from "../../lib/i18n.ts";
 import { readLastTopicId, readLocalTopics, writeLastTopicId, writeLocalTopics } from "../../lib/topics.ts";
@@ -69,11 +69,11 @@ export function TopicsHome({ sources, adminReady, onOpenItem, onRequireAuth, not
 
   const activeEntry = allTopics.find((entry) => entry.topic.id === activeId) ?? null;
 
-  const saveServerConfig = async (next: TopicsConfig, extra?: { defaultTopicId?: string | null; defaultHome?: DefaultHome }): Promise<boolean> => {
+  const saveServerConfig = async (next: TopicsConfig, extra?: { defaultTopicId?: string | null }): Promise<boolean> => {
     if (!serverConfig) return false;
     const body = {
       items: next.items,
-      defaultHome: extra?.defaultHome ?? next.defaultHome,
+      defaultHome: next.defaultHome,
       ...(extra?.defaultTopicId === null ? {} : { defaultTopicId: extra?.defaultTopicId ?? next.defaultTopicId }),
       expectedVersion: serverConfig.version,
     };
@@ -170,8 +170,8 @@ export function TopicsHome({ sources, adminReady, onOpenItem, onRequireAuth, not
 
   return (
     <div className="w-full">
-      {/* 主题栏：与下方 1060px 画布严格左右对齐，透明底融入液态玻璃，底部细线分隔 */}
-      <div className="mx-auto w-full max-w-[1060px] px-3.5 pt-3 sm:px-6">
+      {/* 主题栏：与下方热点榜画布严格左右对齐，透明底融入液态玻璃，底部细线分隔 */}
+      <div className="w-full px-3.5 pt-3 sm:px-6">
       <div className="flex items-center gap-2 border-b border-ink-200/70 pb-2.5">
         <div className="no-scrollbar flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto">
           {allTopics.map(({ topic, local }) => (
@@ -207,7 +207,7 @@ export function TopicsHome({ sources, adminReady, onOpenItem, onRequireAuth, not
       </div>
 
       {configError && (
-        <div role="alert" className="mx-auto mt-4 flex max-w-[1100px] items-center justify-between rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-[13px] text-rose-700">
+        <div role="alert" className="mx-3.5 mt-4 flex items-center justify-between rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-[13px] text-rose-700 sm:mx-6">
           <span>{configError}</span>
           <button type="button" onClick={reloadConfig} className="font-medium underline">{t("重试")}</button>
         </div>
@@ -222,7 +222,7 @@ export function TopicsHome({ sources, adminReady, onOpenItem, onRequireAuth, not
           onOpenItem={onOpenItem}
         />
       ) : (
-        <div className="mx-auto max-w-[1100px] px-6 py-16 text-center text-[13px] text-ink-400">{t("载入中…")}</div>
+        <div className="px-6 py-16 text-center text-[13px] text-ink-400">{t("载入中…")}</div>
       )}
 
       <TopicEditorModal
@@ -243,7 +243,6 @@ export function TopicsHome({ sources, adminReady, onOpenItem, onRequireAuth, not
           void saveServerConfig({ ...DEFAULT_TOPICS_CONFIG, defaultHome: serverConfig?.defaultHome ?? "feed" });
           setEditorMode(null);
         }}
-        onDefaultHome={(home) => { if (serverConfig) void saveServerConfig(serverConfig, { defaultHome: home }); }}
         adminReady={adminReady}
       />
     </div>

@@ -21,6 +21,8 @@ export interface TopicDef {
   minScore?: number;
   /** true = 仅在 sourceIds 内匹配 keywords（两者都非空时取交集而非并集）；默认 false 保持来源全收+关键词补充。 */
   sourceKeywordOnly?: boolean;
+  /** true = 中文阅读优先：簇内优先取中文标题作为代表卡片标题；若簇代表标题仍为纯英文（未合并进中文报道），其最终展示热度 heat 按 0.72 折算后再参与排序（保证排序与展示数字严格一致、绝不倒挂）。 */
+  preferZhTitle?: boolean;
   order: number;
 }
 
@@ -86,8 +88,9 @@ export const DEFAULT_TOPICS_CONFIG: TopicsConfig = {
     {
       id: "ai",
       name: "AI 综合",
-      sourceIds: ["rss-qbitai", "rss-ithome", "rss-landian", "rss-geekpark", "rss-thedecoder", "rss-tmtpost", "linuxdo-news", "rss-hnrss", "rss-deepflood", "rss-nodeseek"],
+      sourceIds: ["rss-qbitai", "rss-ithome", "rss-landian", "rss-geekpark", "rss-thedecoder", "rss-tmtpost", "linuxdo-news", "rss-hnrss", "rss-deepflood", "rss-nodeseek", "hn-ai-discuss"],
       keywords: ["AI", "人工智能", "大模型", "LLM", "Agent", "智能体", "OpenAI", "Claude", "GPT", "Gemini", "DeepSeek", "Qwen", "Grok", "Anthropic", "AIGC"],
+      preferZhTitle: true,
       sourceKeywordOnly: true,
       kindMode: "news",
       order: 0,
@@ -95,8 +98,9 @@ export const DEFAULT_TOPICS_CONFIG: TopicsConfig = {
     {
       id: "llm",
       name: "大模型追踪",
-      sourceIds: ["rss-qbitai", "rss-thedecoder", "rss-landian", "rss-ithome", "rss-tmtpost", "rss-geekpark", "linuxdo-news", "rss-deepflood", "rss-nodeseek"],
+      sourceIds: ["rss-qbitai", "rss-thedecoder", "rss-landian", "rss-ithome", "rss-tmtpost", "rss-geekpark", "linuxdo-news", "rss-deepflood", "rss-nodeseek", "hn-ai-discuss"],
       keywords: ["OpenAI", "GPT", "Claude", "Anthropic", "Gemini", "DeepSeek", "Qwen", "千问", "Kimi", "月之暗面", "Grok", "GLM", "智谱", "豆包", "Llama", "Sora", "Mistral"],
+      preferZhTitle: true,
       sourceKeywordOnly: true,
       kindMode: "news",
       order: 1,
@@ -123,6 +127,7 @@ export const DEFAULT_TOPICS_CONFIG: TopicsConfig = {
       name: "数码硬件",
       sourceIds: ["rss-ithome", "rss-ifanr", "rss-landian", "rss-geekpark", "rss-9to5mac"],
       keywords: ["显卡", "GPU", "芯片", "英伟达", "NVIDIA", "AMD", "手机", "iPhone", "iOS", "华为", "小米", "骁龙", "联发科", "折叠屏", "笔记本", "平板", "耳机", "相机", "Apple", "iPad", "Mac"],
+      preferZhTitle: true,
       sourceKeywordOnly: true,
       kindMode: "news",
       order: 4,
@@ -284,6 +289,9 @@ export function validateTopicsConfig(input: unknown): ValidationResult {
     if (item.sourceKeywordOnly !== undefined && typeof item.sourceKeywordOnly !== "boolean") {
       return { ok: false, error: `主题「${name}」的仅按来源筛选开关不合法` };
     }
+    if (item.preferZhTitle !== undefined && typeof item.preferZhTitle !== "boolean") {
+      return { ok: false, error: `主题「${name}」的中文阅读优先开关不合法` };
+    }
     const sourceIds = readStringList(item.sourceIds, "包含来源", name, MAX_SOURCE_IDS, MAX_SOURCE_ID_LENGTH);
     if (!sourceIds.ok) return sourceIds;
     const keywords = readStringList(item.keywords, "关键词", name, MAX_KEYWORDS, MAX_KEYWORD_LENGTH);
@@ -304,6 +312,7 @@ export function validateTopicsConfig(input: unknown): ValidationResult {
       ...(item.defaultSort === "hot" || item.defaultSort === "latest" ? { defaultSort: item.defaultSort } : {}),
       ...(typeof item.minScore === "number" ? { minScore: item.minScore } : {}),
       ...(typeof item.sourceKeywordOnly === "boolean" ? { sourceKeywordOnly: item.sourceKeywordOnly } : {}),
+      ...(typeof item.preferZhTitle === "boolean" ? { preferZhTitle: item.preferZhTitle } : {}),
       order: index,
       ...(sourceIds.list ? { sourceIds: sourceIds.list } : {}),
       ...(keywords.list ? { keywords: keywords.list } : {}),

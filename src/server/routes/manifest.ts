@@ -62,6 +62,7 @@ export const ROUTE_MANIFEST: readonly RouteRule[] = [
   { class: "public", methods: ["GET"], match: "/api/topics", note: "主题阅读配置" },
   { class: "public", methods: ["GET"], match: "/api/topics/pulse", note: "主题热点脉冲榜（公开只读）" },
   { class: "public", methods: ["GET"], match: "/api/source-quality", note: "来源质量" },
+  { class: "public", methods: ["GET"], match: "/api/source-icon", note: "来源站点图标（同源缓存代理）" },
   { class: "public", methods: ["GET"], match: "/api/rss", note: "RSS（登录墙 token 校验在 handler 内）" },
   { class: "public", methods: ["GET"], match: "/api/external/providers", note: "外部检索源简表" },
   { class: "public", methods: ["GET"], match: "/api/external/search", note: "外部检索（handler 内滑动窗口限流）" },

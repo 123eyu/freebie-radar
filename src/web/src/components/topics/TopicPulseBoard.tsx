@@ -1,9 +1,10 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { ArrowUpRight, ChevronDown, Flame, Loader2, RefreshCw, Sparkles, TrendingUp, X } from "lucide-react";
+import { ArrowUpRight, ChevronDown, Flame, Loader2, MessageSquare, RefreshCw, Sparkles, TrendingUp, X } from "lucide-react";
 import { sourceName } from "../../lib/sourceNames.ts";
 import { categoryLabelForPreset, timeAgo } from "../../lib/sources.ts";
 import { t } from "../../lib/i18n.ts";
 import type { Item } from "../../types.ts";
+import { SourceIcon } from "./SourceIcon.tsx";
 
 export interface PulseLink {
   id: number;
@@ -28,10 +29,12 @@ export interface PulseItem {
   latestAt: string;
   spark: number[];
   reports: PulseLink[];
+  engagement: number;
+  commentCount: number;
 }
 
 function comparePulseHot(a: PulseItem, b: PulseItem): number {
-  return Number(b.sourceCount >= 2) - Number(a.sourceCount >= 2) || b.heat - a.heat;
+  return b.heat - a.heat || Date.parse(b.latestAt) - Date.parse(a.latestAt);
 }
 
 interface PulseResponse {
@@ -54,14 +57,18 @@ interface Props {
 }
 
 const HOUR_OPTIONS = [24, 48, 168] as const;
-// 靛蓝主色固定用于曲线/热度图表：液态玻璃主题把 --color-accent 设为中性灰白，固定靛蓝在黑白玻璃与浅灰底上都有清晰的色彩表现
-const CHART = "#6366f1";
+const HEAT = "var(--topic-heat)";
+const HEAT_STRONG = "var(--topic-heat-strong)";
+const SPARK = "var(--topic-spark)";
+const COOL = "var(--topic-cool)";
+const COOL_SOFT = "var(--topic-cool-soft)";
+const BURST = "var(--topic-burst)";
+const BURST_SOFT = "var(--topic-burst-soft)";
+const GOLD = "var(--topic-gold)";
+const WARM_BAR = ["var(--topic-bar-1)", "var(--topic-bar-2)", "var(--topic-bar-3)", "var(--topic-bar-4)", "var(--topic-bar-5)", "var(--topic-bar-6)"];
 const SURFACE = "var(--color-surface)";
 const BORDER = "var(--color-ink-200)";
 
-function pillBg(): string {
-  return "color-mix(in srgb, currentColor 13%, transparent)";
-}
 
 /** Catmull-Rom 平滑三次贝塞尔路径。 */
 function smoothLinePath(pts: readonly (readonly [number, number])[]): string {
@@ -82,8 +89,14 @@ function smoothLinePath(pts: readonly (readonly [number, number])[]): string {
   return d;
 }
 
+
+/** 小卡走势：仅当 12 个桶里有 ≥2 个非零桶时画曲线，否则显示峰值信息，不画假平直线。 */
 function Sparkline({ values, width = 96, height = 30 }: { values: number[]; width?: number; height?: number }) {
   const id = useId().replace(/:/g, "");
+  const active = values.filter((v) => v > 0);
+  if (active.length < 2) {
+    return <span className="inline-flex w-[76px] shrink-0 items-center justify-end text-right text-[10px] tabular-nums text-ink-400">{t("峰值")} {Math.max(0, ...values)} {t("篇")}</span>;
+  }
   const nums = values.length >= 2 ? values : [0, ...(values.length ? values : [0])];
   const min = Math.min(...nums);
   const max = Math.max(...nums);
@@ -101,18 +114,18 @@ function Sparkline({ values, width = 96, height = 30 }: { values: number[]; widt
     <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} className="shrink-0 overflow-visible" aria-hidden="true">
       <defs>
         <linearGradient id={`sg-${id}`} x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor={CHART} stopOpacity="0.28" />
-          <stop offset="100%" stopColor={CHART} stopOpacity="0.01" />
+          <stop offset="0%" className="topic-chart-stop-1" stopOpacity="0.28" />
+          <stop offset="100%" className="topic-chart-stop-2" stopOpacity="0.02" />
         </linearGradient>
       </defs>
       <path d={area} fill={`url(#sg-${id})`} />
-      <path d={d} fill="none" stroke={CHART} strokeWidth="1.7" strokeLinecap="round" />
-      <circle cx={last[0]} cy={last[1]} r="2.3" fill={CHART} />
+      <path d={d} fill="none" stroke={SPARK} strokeWidth="1.7" strokeLinecap="round" />
+      <circle cx={last[0]} cy={last[1]} r="2.3" fill={SPARK} />
     </svg>
   );
 }
 
-/** 侧栏粘性热度走势曲线（带 hover 竖线与浮动提示，固定靛蓝）。 */
+/** 侧栏粘性热度走势曲线（暖橙 → 琥珀渐变，带 hover 竖线与峰值标注）。 */
 function PulseTimelineChart({ points }: { points: { label: string; count: number; sources: number }[] }) {
   const gid = useId().replace(/:/g, "");
   const [hover, setHover] = useState<number | null>(null);
@@ -136,7 +149,8 @@ function PulseTimelineChart({ points }: { points: { label: string; count: number
   });
   const d = smoothLinePath(pts);
   const area = `${d} L${pts[pts.length - 1]![0].toFixed(1)},${H} L${pts[0]![0].toFixed(1)},${H} Z`;
-  const peak = points.reduce((a, b) => (b.count > a.count ? b : a), points[0]!);
+  const peakIdx = points.reduce((best, p, i) => (p.count > points[best]!.count ? i : best), 0);
+  const peak = points[peakIdx]!;
 
   const tailN = Math.max(2, Math.floor(points.length / 4));
   const recentAvg = points.slice(-tailN).reduce((s, p) => s + p.count, 0) / tailN;
@@ -150,10 +164,10 @@ function PulseTimelineChart({ points }: { points: { label: string; count: number
     <section className="panel rounded-xl p-4">
       <div className="mb-2 flex items-center justify-between gap-2 text-[12px]">
         <span className="flex items-center gap-1.5 font-semibold text-ink-800">
-          <TrendingUp size={13} style={{ color: CHART }} />
+          <TrendingUp size={13} style={{ color: HEAT }} />
           {t("讨论热度走势")}
         </span>
-        <span style={{ backgroundColor: pillBg() }} className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${trendUp ? "text-orange-500" : "text-ink-500"}`}>{trendText}</span>
+        <span style={{ backgroundColor: trendUp ? "var(--topic-heat-soft)" : "var(--color-surface-muted)", color: trendUp ? HEAT : "var(--color-ink-500)" }} className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${trendUp ? "" : ""}`}>{trendText}</span>
       </div>
 
       <div
@@ -168,14 +182,15 @@ function PulseTimelineChart({ points }: { points: { label: string; count: number
         <svg viewBox={`0 0 ${W} ${H}`} className="h-[84px] w-full overflow-visible" preserveAspectRatio="none" aria-hidden="true">
           <defs>
             <linearGradient id={`tg-${gid}`} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor={CHART} stopOpacity="0.34" />
-              <stop offset="100%" stopColor={CHART} stopOpacity="0.02" />
+              <stop offset="0%" className="topic-chart-stop-1" stopOpacity="0.34" />
+              <stop offset="100%" className="topic-chart-stop-2" stopOpacity="0.02" />
             </linearGradient>
           </defs>
           <path d={area} fill={`url(#tg-${gid})`} />
-          <path d={d} fill="none" stroke={CHART} strokeWidth="2" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
+          <path d={d} fill="none" stroke={HEAT} strokeWidth="2" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
+          <circle cx={pts[peakIdx]![0]} cy={pts[peakIdx]![1]} r="3" fill={HEAT} stroke={SURFACE} strokeWidth="1.5" vectorEffect="non-scaling-stroke" />
           {hover !== null && (
-            <circle cx={pts[hover]![0]} cy={pts[hover]![1]} r="3.5" fill={SURFACE} stroke={CHART} strokeWidth="2" vectorEffect="non-scaling-stroke" />
+            <circle cx={pts[hover]![0]} cy={pts[hover]![1]} r="3.5" fill={SURFACE} stroke={HEAT} strokeWidth="2" vectorEffect="non-scaling-stroke" />
           )}
         </svg>
         {hover !== null && (
@@ -192,45 +207,21 @@ function PulseTimelineChart({ points }: { points: { label: string; count: number
       </div>
       <div className="mt-2 flex items-center justify-between text-[11px] text-ink-400">
         <span>{t("峰值")} {peak.label}</span>
-        <span className="font-medium text-ink-600">{peak.count} {t("篇")}</span>
+        <span className="font-medium" style={{ color: HEAT_STRONG }}>{peak.count} {t("篇")}</span>
       </div>
     </section>
   );
 }
 
-const DOT_PALETTE = [
-  "bg-indigo-500", "bg-emerald-600", "bg-sky-600", "bg-rose-500",
-  "bg-amber-600", "bg-violet-600", "bg-teal-600", "bg-blue-600",
-];
-const BAR_HEX = ["#6366f1", "#10b981", "#0ea5e9", "#f43f5e", "#f59e0b", "#8b5cf6"];
-
-function dotColor(srcId: string): string {
-  let h = 0;
-  for (let i = 0; i < srcId.length; i++) h = (h * 31 + srcId.charCodeAt(i)) >>> 0;
-  return DOT_PALETTE[h % DOT_PALETTE.length]!;
-}
-
-function dotLabel(srcId: string): string {
-  const name = sourceName(srcId) || srcId;
-  const clean = name.replace(/^(TG|RSS)\s*[·\-]\s*/i, "").trim();
-  const ascii = clean.match(/[A-Za-z0-9]+/g);
-  if (ascii && ascii[0] && clean.length > 0 && /^[A-Za-z]/.test(clean)) return ascii[0]!.slice(0, 2).toUpperCase();
-  return clean.slice(0, 1) || "源";
-}
-
-function SourceDots({ sourceIds, compact = false }: { sourceIds: string[]; compact?: boolean }) {
+/** 真实站点 favicon 叠排（同源缓存代理），超出数量显示 +N。 */
+function SourceIcons({ sourceIds, compact = false }: { sourceIds: string[]; compact?: boolean }) {
+  const size = compact ? 16 : 20;
   const shown = sourceIds.slice(0, compact ? 3 : 4);
-  const ringStyle = { ["--tw-ring-color" as string]: SURFACE };
   return (
-    <span className="inline-flex items-center" aria-hidden="true">
+    <span className="inline-flex items-center">
       {shown.map((sid, i) => (
-        <span
-          key={`${sid}-${i}`}
-          title={sourceName(sid)}
-          style={ringStyle}
-          className={`${compact ? "h-5 w-5 text-[10px]" : "h-6 w-6 text-[11px]"} inline-flex items-center justify-center rounded-full font-semibold text-white ring-2 ${i > 0 ? "-ml-1.5" : ""} ${dotColor(sid)}`}
-        >
-          {dotLabel(sid)}
+        <span key={`${sid}-${i}`} title={sourceName(sid)} className={i > 0 ? (compact ? "-ml-1" : "-ml-1.5") : ""} style={{ position: "relative", zIndex: shown.length - i }}>
+          <SourceIcon sourceId={sid} size={size} />
         </span>
       ))}
       {sourceIds.length > shown.length && (
@@ -240,12 +231,34 @@ function SourceDots({ sourceIds, compact = false }: { sourceIds: string[]; compa
   );
 }
 
+/** 社区互动数格式化：<1000 原样，≥1000 显示一位小数 k。 */
+export function formatCommunityCount(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  if (n < 1000) return String(Math.floor(n));
+  if (n < 10000) return `${(n / 1000).toFixed(1)}k`;
+  return `${(n / 10000).toFixed(1)}万`;
+}
+
+function EngagementBadge({ engagement }: { engagement: number }) {
+  if (engagement <= 0) return null;
+  return (
+    <span
+      className="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-semibold tabular-nums"
+      style={{ backgroundColor: COOL_SOFT, color: COOL }}
+      title={t("来自社区讨论帖的点赞、评论与转发合计")}
+    >
+      <MessageSquare size={11} />
+      {formatCommunityCount(engagement)} {t("社区互动")}
+    </span>
+  );
+}
+
 function DeltaBadge({ pct }: { pct: number | null }) {
   if (pct === null) return null;
   if (Math.abs(pct) < 3) return <span className="rounded-full bg-surface-muted px-2 py-0.5 text-[11px] text-ink-400">—</span>;
   const up = pct > 0;
   return (
-    <span style={{ backgroundColor: pillBg() }} className={`rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums ${up ? "text-orange-500" : "text-emerald-500"}`}>
+    <span style={{ backgroundColor: up ? "var(--topic-heat-soft)" : "var(--color-surface-muted)", color: up ? HEAT_STRONG : "var(--color-ink-500)" }} className="rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums">
       {up ? "↑" : "↓"} {Math.abs(pct)}%
     </span>
   );
@@ -253,11 +266,10 @@ function DeltaBadge({ pct }: { pct: number | null }) {
 
 function TrendTagBadge({ tag }: { tag: PulseItem["trendTag"] }) {
   if (!tag) return null;
-  if (tag === "爆") return <span style={{ backgroundColor: pillBg() }} className="shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[11px] font-semibold text-rose-500">{t("爆")}</span>;
-  if (tag === "热") return <span style={{ backgroundColor: pillBg() }} className="shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[11px] font-semibold text-orange-500">{t("热议")}</span>;
-  return <span style={{ backgroundColor: pillBg() }} className="shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[11px] font-semibold text-sky-500">{t("新")}</span>;
+  if (tag === "爆") return <span style={{ backgroundColor: BURST_SOFT, color: BURST }} className="shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[11px] font-semibold">{t("爆")}</span>;
+  if (tag === "热") return <span style={{ backgroundColor: "var(--topic-heat-soft)", color: HEAT }} className="shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[11px] font-semibold">{t("热议")}</span>;
+  return <span style={{ backgroundColor: COOL_SOFT, color: COOL }} className="shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[11px] font-semibold">{t("新")}</span>;
 }
-
 export function TopicPulseBoard({ topicId, topicName, localSpec, onOpenItem }: Props) {
   const [hours, setHours] = useState<number>(24);
   const [sort, setSort] = useState<"hot" | "latest">("hot");
@@ -383,11 +395,19 @@ export function TopicPulseBoard({ topicId, topicName, localSpec, onOpenItem }: P
     return (
       <article
         key={it.key}
-        className={`panel flex flex-col justify-between transition-transform hover:-translate-y-0.5 ${isLead ? "p-5 sm:p-6" : "p-5"}`}
+        className={`panel relative flex flex-col justify-between overflow-hidden transition-transform hover:-translate-y-0.5 ${isLead ? "p-5 sm:p-6" : "p-5"}`}
+        style={isLead
+          ? { borderColor: "var(--topic-heat-border)", backgroundImage: "linear-gradient(90deg, var(--topic-heat), transparent)", backgroundRepeat: "no-repeat", backgroundPosition: "top left", backgroundSize: "100% 2px" }
+          : undefined}
       >
         <div>
           <div className="flex items-center justify-between gap-2">
-            <span className={`font-mono text-[11px] font-bold tracking-widest ${isLead ? "text-accent" : "text-ink-400"}`}>NO.{String(index + 1).padStart(2, "0")}</span>
+            <span
+              className="inline-flex items-center rounded-md px-2 py-0.5 text-[12px] font-bold tracking-wide tabular-nums"
+              style={isLead
+                ? { backgroundColor: "var(--topic-heat-soft)", color: HEAT }
+                : { backgroundColor: "var(--topic-gold-soft)", color: index === 1 ? HEAT : GOLD }}
+            >{isLead ? t("头条") : `NO.${index + 1}`}</span>
             <div className="flex items-center gap-1.5">
               <TrendTagBadge tag={it.trendTag} />
               <DeltaBadge pct={it.deltaPct} />
@@ -420,7 +440,7 @@ export function TopicPulseBoard({ topicId, topicName, localSpec, onOpenItem }: P
 
           {isLead && it.reports[0] && (
             <div className="mt-3 flex items-center gap-2 text-[12px]">
-              <span className="shrink-0 font-semibold text-accent">{t("最新进展")}</span>
+              <span className="shrink-0 font-semibold" style={{ color: HEAT_STRONG }}>{t("最新进展")}</span>
               <span className="truncate text-ink-700" title={it.reports[0].title}>{it.reports[0].title}</span>
             </div>
           )}
@@ -429,9 +449,13 @@ export function TopicPulseBoard({ topicId, topicName, localSpec, onOpenItem }: P
         <div className="mt-4 border-t border-ink-100 pt-3">
           <div className="flex items-center justify-between gap-2">
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <SourceDots sourceIds={sourceIdsOf(it)} compact={!isLead} />
-                {isLead && <span className="truncate text-[11px] text-ink-500">{sourceName(it.reports[0]?.source_id ?? "")} {t("等")}</span>}
+              <div className="flex flex-wrap items-center gap-1.5 overflow-hidden">
+                <SourceIcons sourceIds={sourceIdsOf(it)} compact={!isLead} />
+                <span className="truncate text-[12px] text-ink-700">
+                  {sourceIdsOf(it).slice(0, isLead ? 3 : 2).map((id) => sourceName(id).split("·")[0]!.trim()).join("、")}
+                  {it.sourceCount > (isLead ? 3 : 2) ? ` ${t("等")}` : ""}
+                </span>
+                <EngagementBadge engagement={it.engagement} />
               </div>
               <div className="mt-1 text-[11px] text-ink-500">
                 <strong className="font-semibold text-ink-700">{it.sourceCount}</strong> {t("个独立来源")} · {it.itemCount} {t("篇报道")}
@@ -446,9 +470,6 @@ export function TopicPulseBoard({ topicId, topicName, localSpec, onOpenItem }: P
             </div>
           </div>
 
-          <div className="mt-2 h-1 w-full overflow-hidden rounded-full bg-surface-muted">
-            <div className="h-full rounded-full transition-all" style={{ width: `${Math.max(5, Math.round((it.heat / globalMaxHeat) * 100))}%`, backgroundColor: CHART, opacity: 0.8 }} />
-          </div>
 
           <div className="mt-2.5 flex items-center justify-between text-[11px]">
             <button type="button" onClick={() => toggleExpand(it.key)} className="inline-flex items-center gap-1 text-ink-500 hover:text-accent">
@@ -483,7 +504,7 @@ export function TopicPulseBoard({ topicId, topicName, localSpec, onOpenItem }: P
           <section className="panel p-4 sm:p-5">
             <div className="mb-2.5 flex items-center justify-between">
               <div className="flex items-center gap-2 text-[13px] font-semibold text-ink-900">
-                <Flame size={14} style={{ color: CHART }} /> {t("当前热点")}
+                <Flame size={14} style={{ color: HEAT }} /> {t("当前热点")}
               </div>
               <button type="button" onClick={() => setSort("hot")} className="text-[12px] font-medium text-accent hover:underline">{t("完整热度榜")} →</button>
             </div>
@@ -495,7 +516,7 @@ export function TopicPulseBoard({ topicId, topicName, localSpec, onOpenItem }: P
                     <button type="button" onClick={() => toggleExpand(it.key)} className="truncate text-left text-[13px] font-semibold text-ink-900 hover:text-accent">{it.title}</button>
                   </div>
                   <div className="flex shrink-0 items-center gap-2 text-[12px] text-ink-500">
-                    <span className="font-semibold text-ink-800">{it.heat}</span> {t("热度")}
+                    <span className="font-semibold" style={{ color: HEAT_STRONG }}>{it.heat}</span> {t("热度")}
                   </div>
                 </li>
               ))}
@@ -539,13 +560,9 @@ export function TopicPulseBoard({ topicId, topicName, localSpec, onOpenItem }: P
   };
 
   return (
-    <div className="mx-auto w-full max-w-[1060px] px-3.5 pb-12 pt-4 sm:px-6">
+    <div className="w-full px-3.5 pb-12 pt-4 sm:px-6">
       <header className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <div>
-          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-accent">
-            <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: CHART }} aria-hidden="true" />
-            {t("实时热度")}
-          </div>
           <h1 className="mt-1 text-[23px] font-extrabold tracking-tight text-ink-950">{topicName} · {t("热点榜")}</h1>
           <p className="mt-0.5 text-[12px] text-ink-500">
             {hoursLabel} · {t("讨论最多的")} {data?.totalClusters ?? sortedItems.length} {t("件事")}
@@ -561,7 +578,7 @@ export function TopicPulseBoard({ topicId, topicName, localSpec, onOpenItem }: P
                 type="button"
                 onClick={() => { manualHoursRef.current = true; setAutoRelaxed(false); setHours(h); }}
                 aria-pressed={hours === h}
-                className={`rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors ${hours === h ? "bg-brand-subtle text-accent" : "text-ink-500 hover:text-ink-900"}`}
+                className={`rounded-md border px-2.5 py-1 text-[12px] font-medium transition-colors ${hours === h ? "topic-chip-active" : "border-transparent text-ink-500 hover:text-ink-900"}`}
               >
                 {h === 168 ? t("近 7 天") : t("近 {h} 小时", { h })}
               </button>
@@ -571,14 +588,14 @@ export function TopicPulseBoard({ topicId, topicName, localSpec, onOpenItem }: P
             <button
               type="button"
               onClick={() => setSort("hot")}
-              className={`rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors ${sort === "hot" ? "bg-brand-subtle text-accent" : "text-ink-500 hover:text-ink-900"}`}
+              className={`rounded-md border px-2.5 py-1 text-[12px] font-medium transition-colors ${sort === "hot" ? "topic-chip-active" : "border-transparent text-ink-500 hover:text-ink-900"}`}
             >
               {t("热点热度")}
             </button>
             <button
               type="button"
               onClick={() => setSort("latest")}
-              className={`rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors ${sort === "latest" ? "bg-brand-subtle text-accent" : "text-ink-500 hover:text-ink-900"}`}
+              className={`rounded-md border px-2.5 py-1 text-[12px] font-medium transition-colors ${sort === "latest" ? "topic-chip-active" : "border-transparent text-ink-500 hover:text-ink-900"}`}
             >
               {t("最新发布")}
             </button>
@@ -668,7 +685,7 @@ export function TopicPulseBoard({ topicId, topicName, localSpec, onOpenItem }: P
                               </div>
                               <div className="w-12 shrink-0 text-right">
                                 <div className="text-[17px] font-extrabold leading-tight tabular-nums text-ink-950">{it.heat}</div>
-                                <div className={`text-[10px] font-medium tabular-nums ${it.deltaPct === null ? "text-sky-500" : it.deltaPct > 0 ? "text-orange-500" : it.deltaPct < 0 ? "text-emerald-500" : "text-ink-400"}`}>
+                                <div className={`text-[10px] font-medium tabular-nums ${it.deltaPct === null ? "" : it.deltaPct > 0 ? "" : it.deltaPct < 0 ? "text-emerald-500" : "text-ink-400"}`} style={it.deltaPct === null ? { color: COOL } : it.deltaPct > 0 ? { color: HEAT } : undefined}>
                                   {it.deltaPct === null ? t("新") : it.deltaPct > 0 ? `↑${it.deltaPct}%` : it.deltaPct < 0 ? `↓${Math.abs(it.deltaPct)}%` : "—"}
                                 </div>
                               </div>
@@ -697,17 +714,18 @@ export function TopicPulseBoard({ topicId, topicName, localSpec, onOpenItem }: P
                         )}
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5">
-                        {topWords.map((item) => {
+                        {topWords.map((item, idx) => {
                           const active = wordFilter === item.w;
                           return (
                             <button
                               key={item.w}
                               type="button"
                               onClick={() => setWordFilter(active ? null : item.w)}
-                              className={`rounded-full px-2.5 py-1 text-[12px] transition-all ${active ? "bg-[var(--color-accent)] font-semibold text-white" : "bg-surface-muted text-ink-700 hover:text-accent"}`}
+                              className={`rounded-full border px-2.5 py-1 text-[12px] transition-all ${active ? "topic-chip-active font-semibold" : idx < 3 ? "border-[var(--topic-heat-border)] font-medium" : "border-transparent bg-surface-muted text-ink-700 hover:border-[var(--topic-heat-border)]"}`}
+              style={active ? undefined : idx < 3 ? { backgroundColor: "var(--topic-heat-soft)", color: "var(--topic-heat)" } : undefined}
                             >
                               {item.w}
-                              <span className={`ml-1 text-[10px] ${active ? "text-white/80" : "text-ink-400"}`}>{item.n}</span>
+                              <span className={`ml-1 text-[10px] ${active ? "opacity-80" : idx < 3 ? "opacity-75" : "text-ink-400"}`}>{item.n}</span>
                             </button>
                           );
                         })}
@@ -722,15 +740,16 @@ export function TopicPulseBoard({ topicId, topicName, localSpec, onOpenItem }: P
                       </div>
                       <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-surface-muted">
                         {topSources.map((s, i) => (
-                          <div key={s.source_id} style={{ width: `${(s.count / totalSrcCount) * 100}%`, backgroundColor: BAR_HEX[i % BAR_HEX.length] }} />
+                          <div key={s.source_id} style={{ width: `${(s.count / totalSrcCount) * 100}%`, backgroundColor: WARM_BAR[i % WARM_BAR.length] }} />
                         ))}
                       </div>
                       <ul className="mt-2.5 space-y-1.5">
                         {topSources.slice(0, 5).map((s, i) => (
                           <li key={s.source_id} className="flex items-center gap-2 text-[11px]">
-                            <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ backgroundColor: BAR_HEX[i % BAR_HEX.length] }} />
-                            <span className="min-w-0 flex-1 truncate text-ink-600">{sourceName(s.source_id)}</span>
-                            <span className="font-mono text-ink-500">{s.count}</span>
+                            <SourceIcon sourceId={s.source_id} size={16} />
+                            <span className="min-w-0 flex-1 truncate text-ink-600">{sourceName(s.source_id).split("·")[0]!.trim()}</span>
+                            <span className="font-mono tabular-nums text-ink-700">{s.count}</span>
+                            <span className="w-9 text-right font-mono tabular-nums text-ink-400">{Math.round((s.count / totalSrcCount) * 100)}%</span>
                           </li>
                         ))}
                       </ul>

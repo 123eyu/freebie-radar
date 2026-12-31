@@ -73,11 +73,10 @@ export interface TopicEditorModalProps {
   onDelete: (topic: TopicDef, isLocal: boolean) => void;
   onMove: (topic: TopicDef, isLocal: boolean, direction: -1 | 1) => void;
   onResetFactory: () => void;
-  onDefaultHome: (home: DefaultHome) => void;
   adminReady: boolean;
 }
 
-/** 主题编辑弹窗 + 主题管理视图（新建/编辑/排序/删除/恢复出厂/默认主页）。 */
+/** 主题编辑弹窗 + 主题管理视图（新建/编辑/排序/删除/恢复出厂）。 */
 export function TopicEditorModal(props: TopicEditorModalProps) {
   const { mode, topic, isLocal, sources, serverConfig, localTopics, onClose } = props;
   const [name, setName] = useState("");
@@ -90,6 +89,7 @@ export function TopicEditorModal(props: TopicEditorModalProps) {
   const [minScore, setMinScore] = useState<number>(55);
   const [setAsDefaultTopic, setSetAsDefaultTopic] = useState(false);
   const [sourceKeywordOnly, setSourceKeywordOnly] = useState(false);
+  const [preferZhTitle, setPreferZhTitle] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -103,6 +103,7 @@ export function TopicEditorModal(props: TopicEditorModalProps) {
     setDefaultSort(topic?.defaultSort ?? "hot");
     setMinScore(typeof topic?.minScore === "number" ? topic.minScore : 55);
     setSourceKeywordOnly(Boolean(topic?.sourceKeywordOnly));
+    setPreferZhTitle(Boolean(topic?.preferZhTitle));
     setSetAsDefaultTopic(false);
     setError("");
   }, [mode, topic]);
@@ -136,6 +137,7 @@ export function TopicEditorModal(props: TopicEditorModalProps) {
       defaultSort,
       minScore,
       sourceKeywordOnly,
+      ...(preferZhTitle ? { preferZhTitle: true } : {}),
       order: topic?.order ?? 0,
     };
   };
@@ -185,16 +187,6 @@ export function TopicEditorModal(props: TopicEditorModalProps) {
                 ))}
                 {allTopics.length === 0 && <p className="px-3 py-6 text-center text-[12px] text-ink-400">{t("还没有主题，点右上角新建")}</p>}
               </div>
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-ink-200 bg-surface-muted/60 px-3 py-2.5 text-[12px]">
-                <span className="text-ink-600">{t("新访客默认打开")}</span>
-                <div className="inline-flex rounded-md border border-ink-200 bg-surface p-0.5">
-                  {(["feed", "topics"] as const).map((home) => (
-                    <button key={home} type="button" onClick={() => props.onDefaultHome(home)} className={`rounded px-2.5 py-1 ${serverConfig.defaultHome === home ? "bg-accent font-medium text-white" : "text-ink-600"}`}>
-                      {home === "feed" ? t("资源流") : t("主题阅读")}
-                    </button>
-                  ))}
-                </div>
-              </div>
               <button type="button" onClick={props.onResetFactory} className="inline-flex items-center gap-1 text-[12px] text-ink-500 hover:text-accent">
                 <RotateCcw size={12} /> {t("恢复出厂全站主题（不删除浏览器个人主题）")}
               </button>
@@ -225,6 +217,12 @@ export function TopicEditorModal(props: TopicEditorModalProps) {
                   {t("仅在勾选来源内按下方关键词筛选")}
                 </label>
                 <p className="mt-1 text-[11px] text-ink-400">{t("勾选后：只在上方勾选的来源里挑标题命中关键词的报道，避免综合站的其他新闻混入；不勾则为「来源全收 + 关键词补充」。")}</p>
+              </div>
+              <div>
+                <label className="flex cursor-pointer items-center gap-2 text-[12px] text-ink-700">
+                  <input type="checkbox" checked={preferZhTitle} onChange={(event) => setPreferZhTitle(event.target.checked)} className="accent-accent" />
+                  {t("优先展示中文报道（纯英文未合并讨论适当靠后）")}
+                </label>
               </div>
 
               <div>

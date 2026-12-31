@@ -787,7 +787,7 @@ export function enrichItem(
   const finalExpiresAt = kind === "freebie" || kind === "deal" ? expiresAt : null;
   obtain = (evidenced.obtain ?? obtain) as ObtainMode;
   category = categoryForSource(sourceId, (evidenced.category ?? category) as Category, hints);
-  const { score, reason } = scoreItem({
+  let { score, reason } = scoreItem({
     title,
     summary,
     publishedAt: raw.publishedAt ?? null,
@@ -800,6 +800,12 @@ export function enrichItem(
     codes,
     kind,
   });
+  // HN 讨论帖自带真实点赞数：按对数平滑映射基础分，避免规则低分被 pulse minScore 误杀或虚高爆表
+  if (raw.raw && typeof raw.raw === "object" && (raw.raw as Record<string, unknown>).hn === true) {
+    const points = Math.max(0, Number((raw.raw as Record<string, unknown>).points ?? 0) || 0);
+    score = 58 + Math.min(17, Math.round(Math.log10(points + 1) * 6));
+    reason += ` · HN ${points} 分`;
+  }
 
   const expired = Boolean(finalExpiresAt && new Date(finalExpiresAt).getTime() < Date.now());
 

@@ -3,6 +3,7 @@ import { after, before, test } from "node:test";
 import { Hono } from "hono";
 import { cloneTopicsConfig, DEFAULT_NEWS_EXCLUDE_SOURCE_IDS, DEFAULT_TOPICS_CONFIG, resolveTopicExcludeSourceIds, topicKwMatch, topicKeywordsMatchAny, validateTopicsConfig, type TopicDef } from "../src/shared/topics.ts";
 import { filterSources, readLocalTopics, resolveInitialHome, writeLocalTopics } from "../src/web/src/lib/topics.ts";
+import { readFileSync } from "node:fs";
 
 /* ------------------------------------------------------------------ *
  * 1. 配置校验
@@ -411,4 +412,22 @@ test("/api/items?topic= 交集模式：sourceKeywordOnly 仅在勾选来源内�
   assert.deepEqual((await titles("topic=intersect-probe&sort=latest")).sort(), [aHit, bHit].sort(), "仅关键词时即使开启交集开关仍全站匹配");
 
   await put({ id: "probe", name: "探针主题", sourceIds: ["rss-qbitai"], keywords: ["Kimi", "大模型", "AI"], excludeKeywords: ["不想要"], kindMode: "news" });
+});
+
+test("新访客默认主页入口已迁入管理后台：主题弹窗移除，后台保存带全量配置与 expectedVersion", () => {
+  const root = new URL("../", import.meta.url);
+  const modal = readFileSync(new URL("src/web/src/components/topics/TopicEditorModal.tsx", root), "utf8");
+  const home = readFileSync(new URL("src/web/src/components/topics/TopicsHome.tsx", root), "utf8");
+  assert.ok(!modal.includes("新访客默认打开"), "主题弹窗不应再出现全站默认主页入口");
+  assert.ok(!modal.includes("onDefaultHome"), "主题弹窗不应再接收 onDefaultHome");
+  assert.ok(!home.includes("onDefaultHome"), "TopicsHome 不应再传递 onDefaultHome");
+
+  const setting = readFileSync(new URL("src/web/src/components/site/DefaultHomeSetting.tsx", root), "utf8");
+  const access = readFileSync(new URL("src/web/src/components/site/SiteAccessTab.tsx", root), "utf8");
+  assert.ok(access.includes("DefaultHomeSetting"), "访问控制页应渲染 DefaultHomeSetting");
+  assert.ok(setting.includes('adminFetch("/api/topics"'), "读取完整配置");
+  assert.ok(setting.includes('adminFetch("/api/admin/topics"'), "通过管理接口全量保存");
+  assert.ok(setting.includes("expectedVersion"), "保存必须带 expectedVersion");
+  assert.ok(setting.includes("...config") && setting.includes("items"), "保存必须带全量 items 字段，不能清空主题列表");
+  assert.ok(setting.includes("409") && setting.includes("配置已被其他页面修改"), "409 版本冲突提示");
 });
